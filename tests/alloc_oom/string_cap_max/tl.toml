@@ -1,0 +1,12 @@
+# Known-answer allocation test: build with `tlc --no-verify`, link with
+# `std/os/rt/tl_rt_posix.c`, expected exit code is stated in `main.tl`'s header.
+
+[package]
+name = "string_cap_max"
+version = "0.1.0"
+kind = "bin"
+entry = "main.tl"
+
+[dependencies]
+lang = { path = "../../../lang" }
+std = { path = "../../../std" }

@@ -1,0 +1,25 @@
+# Pure Tactile synthetic kernel certificate benchmark generators (`bench/kernel/tl.toml`).
+
+[package]
+name = "bench_kernel"
+version = "0.1.0"
+kind = "lib"
+entry = "probes.tl"
+
+[dependencies]
+door = { path = "../../door" }
+export = { path = "../../export" }
+ir = { path = "../../ir" }
+kernel = { path = "../../kernel" }
+lang = { path = "../../lang" }
+machine = { path = "../../machine" }
+pcb = { path = "../../pcb" }
+std = { path = "../../std" }
+tactics = { path = "../../tactics" }
+tactics_api = { path = "../../tactics_api" }
+tcb = { path = "../../tcb" }
+term = { path = "../../term" }
+
+[proof]
+tactics = ["tactics"]
+default = "tactics::crush"

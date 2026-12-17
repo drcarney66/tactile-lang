@@ -1,0 +1,129 @@
+# Tactile 5-stage oracle deterministic step budgets & monotonic test-tree ratchets.
+#
+# Consumed by `tools/test_runner/runner.tl` (`BudgetsManifest`, `load_budgets_manifest`) and
+# `tools/policy/ratchets.tl`.
+#
+# Budgets gate STRICTLY on deterministic step counts (`KernelView` + `Steps` ticks) measured cold
+# with `--proof-store ""`. Wall-clock durations are advisory telemetry only and never decide
+# pass/fail (`StepBudgetCheck::within_budget`).
+#
+# Calibration equivalence (`[calibration]`): at 1,000 steps/us (`steps_per_us_x1000 = 1000000`),
+# `median_law_steps = 250000` equals the calibrated 250 us median proof target.
+
+default_step_budget = 250000
+median_law_steps = 250000
+max_law_steps = 2000000
+max_file_steps = 10000000
+single_test_timeout_secs = 20
+advisory_median_law_us = 250
+
+[calibration]
+machine_id = "reference-a64-darwin"
+target_arch = "aarch64-macos"
+steps_per_us_x1000 = 1000000
+insns_per_step_x1000 = 4000
+calibration_iters = 100000
+measured_ns = 100000
+
+[L0_prim]
+median_law_steps = 150000
+max_law_steps = 1000000
+max_file_steps = 4000000
+
+[L1_data]
+median_law_steps = 200000
+max_law_steps = 1500000
+max_file_steps = 6000000
+
+[L2_poly]
+median_law_steps = 250000
+max_law_steps = 2000000
+max_file_steps = 8000000
+
+[L3_proof]
+median_law_steps = 250000
+max_law_steps = 2500000
+max_file_steps = 10000000
+
+[L4_eff]
+median_law_steps = 250000
+max_law_steps = 2500000
+max_file_steps = 10000000
+
+[L5_reify]
+median_law_steps = 250000
+max_law_steps = 3000000
+max_file_steps = 12000000
+
+[L6_apps]
+median_law_steps = 500000
+max_law_steps = 6000000
+max_file_steps = 25000000
+
+[K_unsound]
+median_law_steps = 5000000
+max_law_steps = 20000000
+max_file_steps = 50000000
+
+[certs]
+median_law_steps = 250000
+max_law_steps = 2000000
+max_file_steps = 8000000
+
+[zero_cost]
+median_law_steps = 250000
+max_law_steps = 2000000
+max_file_steps = 8000000
+
+[store]
+median_law_steps = 250000
+max_law_steps = 2000000
+max_file_steps = 8000000
+
+[checker_corpus]
+median_law_steps = 250000
+max_law_steps = 2500000
+max_file_steps = 10000000
+
+# Explicit per-test cold deterministic step ceilings (`BudgetsManifest.per_test_step_budgets`).
+[per_test_step_budgets]
+"tests/L0_prim/arith_pass.tl" = 250000
+"tests/L0_prim/overflow_refuted.tl" = 200000
+"tests/L1_data/structs_enums.tl" = 300000
+"tests/L1_data/invariants_boundary.tl" = 350000
+"tests/L1_data/mut_slice_len.tl" = 400000
+"tests/L2_poly/traits_laws.tl" = 500000
+"tests/L2_poly/closures_contracts.tl" = 400000
+"tests/L2_poly/dict_poly.tl" = 450000
+"tests/L3_proof/calc_induction.tl" = 600000
+"tests/L3_proof/spec_wf_refuted.tl" = 250000
+"tests/L4_eff/handlers_abort_exits.tl" = 600000
+"tests/L4_eff/recorder_law.tl" = 500000
+"tests/L4_eff/div_trap_ok_if.tl" = 500000
+"tests/L5_reify/comptime_derive.tl" = 750000
+"tests/L5_reify/reflect_lia_ring.tl" = 750000
+"tests/L5_reify/tokens_vec_update.tl" = 800000
+"tests/L6_apps/bsearch_slice.tl" = 1500000
+"tests/L6_apps/hashmap_rehash.tl" = 2000000
+"tests/L6_apps/cli_syscall_trace.tl" = 1800000
+"tests/store/edit_closed_body_no_rekey.tl" = 600000
+"tests/store/read_set_invalidation.tl" = 600000
+"tests/store/unrelated_rule_no_rekey.tl" = 600000
+"tests/checker_corpus/depth_under_limit.tl" = 600000
+"tests/checker_corpus/depth_over_limit.tl" = 600000
+"tests/checker_corpus/nested_val_mutual.tl" = 800000
+
+# Single authoritative monotonic ratchets table consumed by both `tools/test_runner/runner.tl`
+# (`BudgetsManifest`) and `tools/policy/ratchets.tl` (workspace `tl.toml` inherits these ceilings).
+# These ceilings NEVER rise; every closed hole or eliminated error lowers its cap in the same commit.
+[ratchets]
+# Number of open soundness regression files under `tests/K_unsound/`.
+known_unsound_cases = 0
+# Number of `pass` tests with `fn main` omitting a proved `main_returns_run` law.
+main_law_waivers = 0
+# Number of passes dropped by `on_uncertified = "drop-pass"` across verified builds.
+dropped_passes = 0
+# Number of `std/` items rejected by native code generation (starts at 0).
+std_known_codegen_errors = 0
+# Number of top-level laws lacking a kernel-accepted theorem.
+unproved_laws = 0

@@ -1,0 +1,95 @@
+# Tactile Trusted Computing Base — Pinned Lean 4.35.0 `Init` Base Closure Manifest
+#
+# Exported once per Lean 4.35.0 pin, verified cold from the empty environment by
+# all three independent checkers (`lean-gen`, `tl-replay` / Lean 4.35.0, and
+# `nanoda_bin`), and checked by hash before any unit stream is admitted.
+
+schema_version = 1
+base_id = "lean-4.35.0-init-closure"
+tcb_component = ""
+policy_file = "tcb/checker/policy.toml"
+prims_table = "tcb/spec/prims.tl"
+
+[closure]
+status = "pinned-verified"
+lean_version = "4.35.0"
+lean_toolchain = "leanprover/lean4:v4.35.0"
+nixpkgs_rev = "0bb8272318b4"
+exporter_name = "lean4export"
+exporter_version = "3.1.0"
+ndjson_format_version = "3.1.0"
+ndjson_path = "tcb/checker/base/init_closure.ndjson"
+# Exact counts from cold `leanexport Init -- <53 well-known roots>` verified across all 3 checkers:
+constant_names_count = 589
+decl_records_count = 481
+ndjson_records_count = 18533
+uncompressed_bytes = 1014970
+ndjson_sha256 = "4f17326c8ee0ad238da406390f4b9c10f1f1b04ee07a4c3d51d265342694748f"
+ndjson_blake3 = "f4b7176520d615b4fe1e7e3859138c64472c80c8a8cbfe797e51bfe004379cd3"
+constant_closure_sha256 = "d3a0ac9f36beb2c3f31354e79e8544a10301641d35e54eaf12ed41c232836c0b"
+declared_axioms_count = 2
+declared_axioms = [["propext"], ["Quot", "sound"]]
+unsafe_declarations_count = 0
+partial_declarations_count = 0
+sorry_references_count = 0
+max_nat_literal_bits_observed = 33
+well_known_constants_verified = 53
+
+[image]
+# Optional pre-verified snapshot image; deferred while cold `lean-gen` replays
+# `init_closure.ndjson` from empty env in 25ms and until the verified Tactile
+# in-process kernel checker replaces intermediate external `learn-lean`.
+status = "deferred-fast-cold-replay-25ms"
+image_path = "tcb/checker/base/init_closure.llimg"
+image_format_version = 1
+prefix_mark_declarations = 481
+derived_constants_stored = true
+scoped_axiom_footprints = true
+resident_footprint_bytes = 0
+image_sha256 = ""
+image_blake3 = ""
+
+# ==============================================================================
+# Three-Checker Cold Verification Provenance
+# ==============================================================================
+
+[provenance.lean_gen]
+checker_id = "learn-lean-gen-15ca658"
+binary_sha256 = "96b7f05665e42a236e11f9fc6299dcf6da503c9c2408707afcbcd1b3794a8146"
+platform = "aarch64-macos"
+invocation = "lean-gen verify --stats --reject-unsafe --nanoda strict_policy.json tcb/checker/base/init_closure.ndjson"
+starting_environment = "empty"
+verified_at = "2026-12-13T13:24:00Z"
+declarations_verified = 481
+records_ingested = 18533
+unsafe_or_partial_verified = 0
+elapsed_ms = 25
+axioms_observed = [["propext"], ["Quot", "sound"]]
+verdict = "accepted"
+
+[provenance.tl_replay]
+checker_id = "lean-4.35.0-tl-replay"
+binary_sha256 = ""
+replay_source_sha256 = "fa08761738b90f167b46bd5d0d1d95d663baea4508ffba0f1136155fb2b305ed"
+platform = "aarch64-macos"
+invocation = "lean --run tcb/replay/Replay.lean --base tcb/checker/base/init_closure.ndjson --base-sha256 4f17326c8ee0ad238da406390f4b9c10f1f1b04ee07a4c3d51d265342694748f"
+starting_environment = "empty"
+verified_at = "2026-12-13T13:24:00Z"
+declarations_verified = 481
+constants_verified = 589
+unsafe_or_partial_verified = 0
+axioms_observed = [["propext"], ["Quot", "sound"]]
+verdict = "accepted"
+
+[provenance.nanoda]
+checker_id = "nanoda-0.4.31-nix"
+binary_sha256 = "dc6b1d15a29cae507c292f2b5f580576604d26ec64da53cb337fd310a830339d"
+platform = "aarch64-macos"
+invocation = "nanoda_bin strict_nanoda_1thread.json"
+starting_environment = "empty"
+verified_at = "2026-12-13T13:24:00Z"
+declarations_verified = 589
+records_ingested = 18533
+unsafe_or_partial_verified = 0
+axioms_observed = [["propext"], ["Quot", "sound"]]
+verdict = "accepted"

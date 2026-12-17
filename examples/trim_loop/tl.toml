@@ -1,0 +1,21 @@
+# Looped memory-reading workspace example with a zero-axiom Lean 4 specification (`Spec.lean`)
+# bound via `#[kernel("...")]` and proved with a genuine loop `invariant` and `decreases`.
+
+[package]
+name = "trim_loop"
+version = "0.1.0"
+kind = "bin"
+entry = "main.tl"
+
+[dependencies]
+door = { path = "../../door" }
+ir = { path = "../../ir" }
+lang = { path = "../../lang" }
+std = { path = "../../std" }
+tactics = { path = "../../tactics" }
+tactics_api = { path = "../../tactics_api" }
+term = { path = "../../term" }
+
+[proof]
+tactics = ["tactics"]
+default = "tactics::crush"

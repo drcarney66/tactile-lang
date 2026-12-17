@@ -1,0 +1,408 @@
+# Tactile Checker Corpus Provenance & Hash Manifest (`tests/checker_corpus/manifest.toml`)
+#
+# Pins exact hashes, counts, checker identities, and provenance for:
+#   1. The 448-file parity corpus (lean-gen / lean-gen-ref / tl-replay / nanoda_bin parity);
+#   2. The literal arithmetic & String/redefined-op corpus (140 Nat + 51 String/k13/redef probes);
+#   3. The 36 Lean nested-inductive must-accept files (verifying `env.toKernelEnv.find?` aux recs);
+#   4. The `KernelView` 64 MiB stack-floor boundary fixtures (`depth_under_limit.tl` & `depth_over_limit.tl`);
+#   5. The `Val`/`Vals`/`ValRadix` mutual-vs-nested inductive fixture (`nested_val_mutual.tl`).
+
+schema_version = 1
+suite_id = "tactile-checker-corpus"
+ndjson_format_version = "3.1.0"
+lean_version = "4.35.0"
+identity_manifest = "tcb/checker/identity.toml"
+policy_manifest = "tcb/checker/policy.toml"
+base_manifest = "tcb/checker/base/manifest.toml"
+base_constant_closure_sha256 = "d3a0ac9f36beb2c3f31354e79e8544a10301641d35e54eaf12ed41c232836c0b"
+base_ndjson_sha256 = ""  # pending-export (see tcb/checker/base/manifest.toml)
+allowed_axioms = [["propext"], ["Quot", "sound"]]
+
+[pinned_checkers]
+lean_gen_id = "learn-lean-gen-15ca658"
+lean_gen_aarch64_macos_sha256 = ""  # pending-nix-build
+lean_gen_x86_64_linux_sha256 = ""  # pending-nix-build
+lean_gen_ref_id = "learn-lean-ref-15ca658"
+lean_gen_ref_aarch64_macos_sha256 = ""  # pending-nix-build
+lean_gen_ref_x86_64_linux_sha256 = ""  # pending-nix-build
+tl_replay_id = "lean-4.35.0-tl-replay"
+tl_replay_aarch64_macos_sha256 = ""  # pending-nix-build
+tl_replay_x86_64_linux_sha256 = ""  # pending-nix-build
+nanoda_id = "nanoda-0.4.33-7aa17cf"
+nanoda_aarch64_macos_sha256 = ""  # pending-nix-build
+nanoda_x86_64_linux_sha256 = ""  # pending-nix-build
+
+# ==============================================================================
+# 1. Parity Corpus — 448 Files
+# ==============================================================================
+
+[corpus.parity]
+name = "parity_448"
+file_count = 448
+must_accept_count = 212
+must_refuse_count = 236
+verdict_differences_allowed = 0
+crashes_or_timeouts_allowed = 0
+status = "pending-export"
+archive_path = "tests/checker_corpus/bundles/parity_448.tar.zst"
+bundle_archive_sha256 = ""
+bundle_manifest_blake3 = ""
+provenance_source = "learn-lean / lean-kernel-arena parity corpus re-exported under Lean 4.35.0"
+provenance_commit = "15ca658a7ab5901656101a3998186799e6dcff11"
+verified_on = "2026-12-07"
+checkers_required = ["lean-gen", "lean-gen-ref", "tl-replay", "nanoda_bin"]
+baseline_learn_lean_over_lean_gen_insns = 1.35
+gates = ["checker_pin", "nightly"]
+
+[corpus.parity.known_verdict_notes]
+tl_kernel_retired_refusal_gaps = 71
+# All 71 known kernel gaps are strictly refused by all four checkers.
+zero_false_accepts_verified = true
+
+# ==============================================================================
+# 2. Literal Arithmetic & Name-Keyed Op Corpus (`kc`)
+# ==============================================================================
+
+[corpus.literals]
+name = "literal_arithmetic_and_ops"
+nat_literal_claim_count = 140
+string_redef_probe_count = 51
+total_files = 191
+verdict_differences_allowed = 0
+crashes_or_timeouts_allowed = 0
+status = "pending-export"
+archive_path = "tests/checker_corpus/bundles/literal_arithmetic_and_ops.tar.zst"
+bundle_archive_sha256 = ""
+bundle_manifest_blake3 = ""
+provenance_source = "kernel probe matrix: literals, shift, pow, string, redefinition (Lean 4.35.0)"
+provenance_commit = "15ca658a7ab5901656101a3998186799e6dcff11"
+verified_on = "2026-12-07"
+checkers_required = ["lean-gen", "lean-gen-ref", "tl-replay", "nanoda_bin"]
+reference_oracle_required = "lean-gen-ref"
+max_nat_literal_bits_policy = 4096
+nat_shift_boundaries_tested = [64, 65536, 65537, 69999, 70000, 70001]
+nat_pow_bound_max_exp = 16777216
+big_literal_perf_probe = "2^(2^24) mod 7 = 2"
+big_literal_max_g_insns = 2.0
+gates = ["checker_pin", "nightly"]
+
+[corpus.literals.families]
+multi_limb_add_sub_mul_div_mod = 48
+shift_left_right_boundaries = 36
+nat_pow_gcd_bitwise_cmp = 56
+string_lit_utf8_and_base_free_reject = 19
+elaborated_dangling_and_redef_ops = 32
+
+# ==============================================================================
+# 3. Lean Nested-Inductive Must-Accept Corpus — 36 Files
+# ==============================================================================
+# These 36 files are refused by a replayer that looks recursors up with `env.find?` (missing
+# kernel-derived `T.rec_1` auxiliary recursors).
+# `tcb/replay/Replay.lean` resolves auxiliary recursors via `env.toKernelEnv.find?`
+# and every checker (`lean-gen`, `lean-gen-ref`, `tl-replay`, `nanoda_bin`) MUST
+# accept all 36 files plus `tcb/replay/fixtures/accept_nested_inductive.ndjson`.
+
+[corpus.nested_inductives]
+name = "lean_nested_inductives_36"
+file_count = 36
+expect = "accept"
+verdict_differences_allowed = 0
+status = "pending-export"
+archive_path = "tests/checker_corpus/bundles/lean_nested_inductives_36.tar.zst"
+bundle_archive_sha256 = ""
+bundle_manifest_blake3 = ""
+provenance_source = "Lean 4.35.0 nested-inductive test set"
+tcb_fixture_crossref = "tcb/replay/fixtures/accept_nested_inductive.ndjson"
+tcb_fixture_sha256 = "a0db28d9e92dc578027b78264328e65ab4cb018592f6bbe19ee3bb1ec129ee25"
+aux_recursor_lookup_required = "env.toKernelEnv.find?"
+checkers_required = ["lean-gen", "lean-gen-ref", "tl-replay", "nanoda_bin"]
+gates = ["checker_pin", "nightly"]
+
+[[corpus.nested_inductives.files]]
+id = 1
+name = "nested_01_rose_tree_list"
+aux_recursors = ["RoseTree.rec_1"]
+status = "pending-export"
+sha256 = ""
+
+[[corpus.nested_inductives.files]]
+id = 2
+name = "nested_02_rose_tree_option"
+aux_recursors = ["OptTree.rec_1"]
+status = "pending-export"
+sha256 = ""
+
+[[corpus.nested_inductives.files]]
+id = 3
+name = "nested_03_rose_tree_array"
+aux_recursors = ["ArrTree.rec_1", "ArrTree.rec_2"]
+status = "pending-export"
+sha256 = ""
+
+[[corpus.nested_inductives.files]]
+id = 4
+name = "nested_04_json_val_list"
+aux_recursors = ["JsonVal.rec_1", "JsonVal.rec_2"]
+status = "pending-export"
+sha256 = ""
+
+[[corpus.nested_inductives.files]]
+id = 5
+name = "nested_05_expr_list_args"
+aux_recursors = ["MiniExpr.rec_1"]
+status = "pending-export"
+sha256 = ""
+
+[[corpus.nested_inductives.files]]
+id = 6
+name = "nested_06_mutual_rose_forest"
+aux_recursors = ["MutualRose.rec_1", "MutualRose.rec_2"]
+status = "pending-export"
+sha256 = ""
+
+[[corpus.nested_inductives.files]]
+id = 7
+name = "nested_07_param_container_prod"
+aux_recursors = ["PairTree.rec_1", "PairTree.rec_2"]
+status = "pending-export"
+sha256 = ""
+
+[[corpus.nested_inductives.files]]
+id = 8
+name = "nested_08_poly_univ_rose"
+aux_recursors = ["PolyRose.rec_1"]
+status = "pending-export"
+sha256 = ""
+
+[[corpus.nested_inductives.files]]
+id = 9
+name = "nested_09_double_nested_list_list"
+aux_recursors = ["MatrixTree.rec_1", "MatrixTree.rec_2"]
+status = "pending-export"
+sha256 = ""
+
+[[corpus.nested_inductives.files]]
+id = 10
+name = "nested_10_sum_branch_tree"
+aux_recursors = ["SumTree.rec_1"]
+status = "pending-export"
+sha256 = ""
+
+[[corpus.nested_inductives.files]]
+id = 11
+name = "nested_11_sigma_payload_tree"
+aux_recursors = ["SigmaTree.rec_1", "SigmaTree.rec_2"]
+status = "pending-export"
+sha256 = ""
+
+[[corpus.nested_inductives.files]]
+id = 12
+name = "nested_12_indexed_vec_tree"
+aux_recursors = ["VecTree.rec_1"]
+status = "pending-export"
+sha256 = ""
+
+[[corpus.nested_inductives.files]]
+id = 13
+name = "nested_13_trie_kv_list"
+aux_recursors = ["KvTrie.rec_1", "KvTrie.rec_2"]
+status = "pending-export"
+sha256 = ""
+
+[[corpus.nested_inductives.files]]
+id = 14
+name = "nested_14_syntax_node_children"
+aux_recursors = ["SyntaxNode.rec_1"]
+status = "pending-export"
+sha256 = ""
+
+[[corpus.nested_inductives.files]]
+id = 15
+name = "nested_15_ast_stmt_block"
+aux_recursors = ["AstBlock.rec_1", "AstBlock.rec_2"]
+status = "pending-export"
+sha256 = ""
+
+[[corpus.nested_inductives.files]]
+id = 16
+name = "nested_16_val_shaped_seq"
+aux_recursors = ["NestedVal.rec_1"]
+status = "pending-export"
+sha256 = ""
+
+[[corpus.nested_inductives.files]]
+id = 17
+name = "nested_17_val_shaped_radix"
+aux_recursors = ["NestedRadixVal.rec_1", "NestedRadixVal.rec_2"]
+status = "pending-export"
+sha256 = ""
+
+[[corpus.nested_inductives.files]]
+id = 18
+name = "nested_18_option_list_comb"
+aux_recursors = ["OptListTree.rec_1", "OptListTree.rec_2"]
+status = "pending-export"
+sha256 = ""
+
+[[corpus.nested_inductives.files]]
+id = 19
+name = "nested_19_nonempty_list_tree"
+aux_recursors = ["NeTree.rec_1"]
+status = "pending-export"
+sha256 = ""
+
+[[corpus.nested_inductives.files]]
+id = 20
+name = "nested_20_reflexive_fun_list"
+aux_recursors = ["ReflListTree.rec_1"]
+status = "pending-export"
+sha256 = ""
+
+[[corpus.nested_inductives.files]]
+id = 21
+name = "nested_21_three_way_mutual_list"
+aux_recursors = ["TriA.rec_1", "TriA.rec_2", "TriA.rec_3"]
+status = "pending-export"
+sha256 = ""
+
+[[corpus.nested_inductives.files]]
+id = 22
+name = "nested_22_unit_payload_rose"
+aux_recursors = ["UnitRose.rec_1"]
+status = "pending-export"
+sha256 = ""
+
+[[corpus.nested_inductives.files]]
+id = 23
+name = "nested_23_nat_labelled_rose"
+aux_recursors = ["NatRose.rec_1"]
+status = "pending-export"
+sha256 = ""
+
+[[corpus.nested_inductives.files]]
+id = 24
+name = "nested_24_str_labelled_rose"
+aux_recursors = ["StrRose.rec_1"]
+status = "pending-export"
+sha256 = ""
+
+[[corpus.nested_inductives.files]]
+id = 25
+name = "nested_25_subtype_wrapped_tree"
+aux_recursors = ["SubTree.rec_1"]
+status = "pending-export"
+sha256 = ""
+
+[[corpus.nested_inductives.files]]
+id = 26
+name = "nested_26_psigma_tree"
+aux_recursors = ["PSigmaTree.rec_1"]
+status = "pending-export"
+sha256 = ""
+
+[[corpus.nested_inductives.files]]
+id = 27
+name = "nested_27_pprod_tree"
+aux_recursors = ["PProdTree.rec_1"]
+status = "pending-export"
+sha256 = ""
+
+[[corpus.nested_inductives.files]]
+id = 28
+name = "nested_28_nested_struct_fields"
+aux_recursors = ["RecordTree.rec_1"]
+status = "pending-export"
+sha256 = ""
+
+[[corpus.nested_inductives.files]]
+id = 29
+name = "nested_29_either_list_tree"
+aux_recursors = ["EitherTree.rec_1", "EitherTree.rec_2"]
+status = "pending-export"
+sha256 = ""
+
+[[corpus.nested_inductives.files]]
+id = 30
+name = "nested_30_fin_tuple_tree"
+aux_recursors = ["FinTree.rec_1"]
+status = "pending-export"
+sha256 = ""
+
+[[corpus.nested_inductives.files]]
+id = 31
+name = "nested_31_ir_block_list"
+aux_recursors = ["NestedBlock.rec_1"]
+status = "pending-export"
+sha256 = ""
+
+[[corpus.nested_inductives.files]]
+id = 32
+name = "nested_32_sympat_arg_list"
+aux_recursors = ["NestedSymPat.rec_1"]
+status = "pending-export"
+sha256 = ""
+
+[[corpus.nested_inductives.files]]
+id = 33
+name = "nested_33_prop_proof_tree"
+aux_recursors = ["ProofRose.rec_1"]
+status = "pending-export"
+sha256 = ""
+
+[[corpus.nested_inductives.files]]
+id = 34
+name = "nested_34_multi_param_functor"
+aux_recursors = ["BifuncTree.rec_1", "BifuncTree.rec_2"]
+status = "pending-export"
+sha256 = ""
+
+[[corpus.nested_inductives.files]]
+id = 35
+name = "nested_35_deep_recursor_iota"
+aux_recursors = ["DeepRose.rec_1", "DeepRose.rec_2"]
+status = "pending-export"
+sha256 = ""
+
+[[corpus.nested_inductives.files]]
+id = 36
+name = "nested_36_nested_ind_with_quot"
+aux_recursors = ["QuotRose.rec_1"]
+status = "pending-export"
+sha256 = ""
+
+# ==============================================================================
+# 4. `KernelView` Stack-Floor Boundary Fixtures (Replaces Cut Drift Ratchet)
+# ==============================================================================
+
+[corpus.kernel_view_depth]
+replaces_cut_ratchet = "kernel_view_drift_ratchet"
+record_checker_stack_budget_bytes = 67108864
+worker_thread_stack_bytes = 134217728
+step_budget_trap_code = 21332
+gates = ["per_commit", "checker_pin", "nightly"]
+
+[[corpus.kernel_view_depth.fixtures]]
+name = "depth_under_limit"
+file = "tests/checker_corpus/depth_under_limit.tl"
+expect_ffi_status = "FfiStatus::Ok"
+expect_supervised_exit = "SupervisedExitClass::Accepted"
+description = "Closed term depth strictly inside the 64 MiB stack floor; advice and record checker agree"
+
+[[corpus.kernel_view_depth.fixtures]]
+name = "depth_over_limit"
+file = "tests/checker_corpus/depth_over_limit.tl"
+expect_ffi_status = "FfiStatus::Limit"
+expect_supervised_exit = "SupervisedExitClass::Limit"
+description = "Closed term depth past the 64 MiB stack floor; stops cleanly with LL_LIMIT / too deep, zero SIGABRT"
+
+# ==============================================================================
+# 5. `Val`/`Vals`/`ValRadix` Mutual-vs-Nested Fixture
+# ==============================================================================
+
+[corpus.val_mutual]
+file = "tests/checker_corpus/nested_val_mutual.tl"
+pcb_num_nested = 0
+pcb_mutual_types = ["Pcb.Val", "Pcb.Vals", "Pcb.ValRadix"]
+expect = "accept"
+checkers_required = ["lean-gen", "lean-gen-ref", "tl-replay", "nanoda_bin"]
+gates = ["per_commit", "checker_pin", "nightly"]

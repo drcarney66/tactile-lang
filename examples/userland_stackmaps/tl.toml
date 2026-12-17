@@ -1,0 +1,48 @@
+# 100% userland precise stackmap & conservative-immune GC example (`examples/userland_stackmaps`).
+# Registers `userland_stackmaps::stackmap_pass::StackmapPass` in `[pipeline] post_ra` so the
+# compiler invokes the userland pass on post-RA frame layouts and emits a custom read-only
+# `__TEXT,__tl_smap` section directly into the Mach-O binary.
+
+[package]
+name = "userland_stackmaps"
+version = "0.1.0"
+kind = "bin"
+entry = "main.tl"
+
+[dependencies]
+compiler = { path = "../../compiler" }
+door = { path = "../../door" }
+ir = { path = "../../ir" }
+lang = { path = "../../lang" }
+machine = { path = "../../machine" }
+pcb = { path = "../../pcb" }
+std = { path = "../../std" }
+tactics = { path = "../../tactics" }
+tactics_api = { path = "../../tactics_api" }
+
+[proof]
+tactics = ["tactics"]
+default = "tactics::crush"
+
+[inst]
+inline = "small-and-open"
+
+[pipeline]
+mir = [
+    "compiler::lower::lower::CoreToMirPass",
+    "compiler::opt::fold::ConstFold",
+    "compiler::opt::jumps::Jumps",
+    "compiler::opt::tailcall::TailCall",
+]
+a64 = [
+    "machine::a64::isel::A64Isel",
+    "machine::a64::ra::A64Ra",
+]
+a64_emitter = "machine::a64::emit::A64Emitter"
+post_ra = [
+    "userland_stackmaps::stackmap_pass::StackmapPass",
+]
+on_uncertified = "fail"
+
+[ratchets]
+dropped_passes = 0

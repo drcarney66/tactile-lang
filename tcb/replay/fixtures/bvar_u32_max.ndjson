@@ -1,0 +1,6 @@
+{"meta":{"exporter":{"name":"lean4export","version":"3.1.0"},"format":{"version":"3.1.0"},"lean":{"githash":"-","version":"4.35.0"}}}
+{"in":1,"str":{"pre":0,"str":"FixtureBad"}}
+{"ie":0,"sort":0}
+{"bvar":4294967295,"ie":1}
+{"forallE":{"binderInfo":"default","body":1,"name":1,"type":0},"ie":2}
+{"def":{"all":[1],"hints":"abbrev","levelParams":[],"name":1,"safety":"safe","type":0,"value":2}}

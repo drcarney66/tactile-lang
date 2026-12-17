@@ -1,0 +1,73 @@
+# Tactile — Accelerator Reference Definition-Hash Pin Table
+#
+# Pins the exact canonical SHA-256 digests of every Lean 4.35 metatheory reference
+# (`pcb/lean/*.lean`, `machine/lean/*.lean`, matching `pcb/lock.toml` and
+# `machine/lock.toml`) and every Tactile reflective checker reference
+# (`tactics/reflect/*.tl`) accelerated by `compiler/driver/pcb_accel.tl`.
+#
+# `compiler/driver/accel_pins.tl::verify_accel_ref_pins` verifies BOTH this file
+# and the live source files on disk against compiled-in expected digests so tampering
+# either the pin table or any reference source fails closed immediately.
+
+schema_version = 1
+domain_tag = "tactile.accel.ref-pins.v1"
+combined_sha256 = "b6706c41a97accd6e08ca480a94027b11fafabd2e21b669f05bbaaf8008371dd"
+
+[lean_refs]
+"pcb/lean/Inst.lean" = "468feea49bbeb2f3cfc6242cdf818060a9cea30c2637f15477c9f32792cf4629"
+"pcb/lean/Wf.lean" = "4e8613d422ddfdc4f9f22d073ab1b397d008257c40d429619483f25328981fea"
+"pcb/lean/Link.lean" = "2c2befe13ba4611b07e2fee1d8a2f487b9d8cf7908a2032ea9f6f24305df49ca"
+"pcb/lean/Data.lean" = "a5305da4e6b879ecbd48ecac5f547768ef3cd4c16120aa16b9d5322b8449f9dc"
+"machine/lean/CoreMir.lean" = "fe0619ef2c1244e94555efa4e4c94bff828e8c3ef3bae3d212742b14a3c5f8a6"
+"machine/lean/MirA64.lean" = "21644154fae61f668902c73bc50a6c10fc05b5bb9e1418a374901debee18ce7a"
+"machine/lean/AccelEquiv.lean" = "66c17a3ddcbe133c37a1ecd5786c616e004cd96ef84138759eddc2d95dedfa8b"
+
+[tactile_refs]
+"compiler/driver/accel_core.tl" = "2f8acbc9f27894190d7bcc48e190a90ccce0ed7669a478828bf27a9c08782b39"
+"tactics/reflect/lia_check.tl" = "fea1ff71e28284d4ea03d62a9ec1e229fb7326a7e701586dc2b3d633f24d3fe4"
+"tactics/reflect/bv_check.tl" = "1ad2366f2bc501c2bd41e98a41f17017843faccbeffef98f41a79f608773c6eb"
+"tactics/reflect/ring_check.tl" = "f21805bb68abbdebfe27dd15a3328e85e84e842ef229a6d24ffdf67090b80f54"
+"tactics/reflect/cc_check.tl" = "c8d728bdc89d25740bf79e7fe5c6ac5ad35c29a31f5e91af91ac71965c32d763"
+
+# Each pairing pin is SHA-256(domain_tag || "\n" || id || "\n" || [path "=" sha256 "\n"...]).
+[pairings]
+
+[pairings.lia_check]
+refs = ["tactics/reflect/lia_check.tl"]
+sha256 = "83c113e12fab1c767405ef93d7f91e2f1bf93d53465c3159fe19dee8dd096152"
+
+[pairings.bv_check]
+refs = ["tactics/reflect/bv_check.tl"]
+sha256 = "b24485312f0aa15af9980452d98681e61a865371c7c26f99fbea7eda520470de"
+
+[pairings.ring_check]
+refs = ["tactics/reflect/ring_check.tl"]
+sha256 = "9315eb0c5a8f6261f5e3cf0c077af18f6feb177259e5f54d3e45b12795cac64d"
+
+[pairings.cc_check]
+refs = ["tactics/reflect/cc_check.tl"]
+sha256 = "862b7a3e658d4cb5bcaf7cff68a0e3ce94c44cd8bc265f6ceb3b10bd9e2ce2f8"
+
+[pairings.inst_check]
+refs = ["pcb/lean/Inst.lean", "machine/lean/AccelEquiv.lean"]
+sha256 = "0e80663ef4e663742cafd9709443fd0324488acbcb3d7a640fee6dfbfcf8ed66"
+
+[pairings.sim_core_mir]
+refs = ["machine/lean/CoreMir.lean", "machine/lean/AccelEquiv.lean"]
+sha256 = "d9599ca448ab4f253b81cc62a0abc06310781cc582de11a51c891262943c89bc"
+
+[pairings.sim_mir_a64]
+refs = ["machine/lean/MirA64.lean", "machine/lean/AccelEquiv.lean"]
+sha256 = "999fffecef4f85f2f5746fed8ff8ec048ce38995ecd1051653d811ca9542140f"
+
+[pairings.a64_layout_decode]
+refs = ["machine/lean/MirA64.lean", "machine/lean/AccelEquiv.lean"]
+sha256 = "cdf753d8fc0c3bbcc1d433cd1f8cf1055dbd380bbf2487d36d9224439265e6c0"
+
+[pairings.pcb_wf_link_data]
+refs = ["pcb/lean/Wf.lean", "pcb/lean/Link.lean", "pcb/lean/Data.lean", "machine/lean/AccelEquiv.lean"]
+sha256 = "50063a401d968d0a788d0f4c8cf05195159d6cbf9fab7bdc89602e66c78dcdfe"
+
+[cic_core]
+path = "compiler/driver/accel_core.tl"
+sha256 = "2f8acbc9f27894190d7bcc48e190a90ccce0ed7669a478828bf27a9c08782b39"

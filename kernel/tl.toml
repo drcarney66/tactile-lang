@@ -1,0 +1,17 @@
+# Pure Tactile CIC kernel + declarative `lean4lean` metatheory specification (`kernel/tl.toml`).
+# Layer 5 library crate.
+
+[package]
+name = "kernel"
+version = "0.1.0"
+kind = "lib"
+
+[dependencies]
+door = { path = "../door" }
+export = { path = "../export" }
+lang = { path = "../lang" }
+pcb = { path = "../pcb" }
+std = { path = "../std" }
+tactics_api = { path = "../tactics_api" }
+tcb = { path = "../tcb" }
+term = { path = "../term" }

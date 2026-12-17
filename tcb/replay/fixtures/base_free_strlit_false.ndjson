@@ -1,0 +1,13 @@
+{"meta":{"exporter":{"name":"lean4export","version":"3.1.0"},"format":{"version":"3.1.0"},"lean":{"githash":"-","version":"4.35.0"}}}
+{"in":1,"str":{"pre":0,"str":"String"}}
+{"ie":0,"sort":0}
+{"in":2,"str":{"pre":0,"str":"P"}}
+{"ie":1,"sort":0}
+{"bvar":0,"ie":2}
+{"forallE":{"binderInfo":"default","body":2,"name":2,"type":1},"ie":3}
+{"def":{"all":[1],"hints":"abbrev","levelParams":[],"name":1,"safety":"safe","type":0,"value":3}}
+{"in":3,"str":{"pre":0,"str":"boom"}}
+{"ie":4,"sort":0}
+{"forallE":{"binderInfo":"default","body":2,"name":2,"type":4},"ie":5}
+{"ie":6,"strVal":"boom"}
+{"thm":{"all":[3],"levelParams":[],"name":3,"type":5,"value":6}}

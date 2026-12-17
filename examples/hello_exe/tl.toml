@@ -1,0 +1,30 @@
+# End-to-end certified executable workspace.
+# Links `std::os::rt::_start` (`#[lang("start")]`) around `main`, discharging the release law over
+# `main::model` and `ExeTrace` to produce `exe_satisfies` and `ext_satisfiable` via `top_exe`.
+
+[package]
+name = "hello_exe"
+version = "0.1.0"
+kind = "bin"
+entry = "main.tl"
+
+[dependencies]
+door = { path = "../../door" }
+ir = { path = "../../ir" }
+lang = { path = "../../lang" }
+pcb = { path = "../../pcb" }
+std = { path = "../../std" }
+tactics = { path = "../../tactics" }
+tactics_api = { path = "../../tactics_api" }
+tcb = { path = "../../tcb" }
+term = { path = "../../term" }
+
+[proof]
+tactics = ["tactics"]
+default = "tactics::crush"
+
+[pipeline]
+on_uncertified = "fail"
+
+[ratchets]
+dropped_passes = 0

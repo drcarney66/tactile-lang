@@ -1,0 +1,28 @@
+# Pure Tactile userland tooling suite (`tools/tl.toml`).
+# Builds `tl-tools` (`fmt`, `policy`, `codedb`, `lsp`, `test-runner`, `query`, `benches`, `fuzz`, `server`).
+
+[package]
+name = "tools"
+version = "0.1.0"
+kind = "bin"
+entry = "main.tl"
+
+[dependencies]
+compiler = { path = "../compiler" }
+door = { path = "../door" }
+export = { path = "../export" }
+ir = { path = "../ir" }
+kernel = { path = "../kernel" }
+lang = { path = "../lang" }
+machine = { path = "../machine" }
+pcb = { path = "../pcb" }
+std = { path = "../std" }
+store = { path = "../store" }
+tactics = { path = "../tactics" }
+tactics_api = { path = "../tactics_api" }
+tcb = { path = "../tcb" }
+term = { path = "../term" }
+
+[proof]
+tactics = ["tactics"]
+default = "tactics::crush"

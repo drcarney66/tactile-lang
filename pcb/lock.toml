@@ -1,0 +1,110 @@
+# Tactile Proof-Carrying Block Calculus (`pcb`) — Domain-Separated Interface & Export Lock
+#
+# `pcb`'s ghost items (`pcb/*.tl`) bind directly to these Lean 4.35 definitions
+# via `#[kernel("Pcb.<Name>")]`, verified constructor-for-constructor, field-for-field,
+# and type-for-type under the strict two-axiom policy `{propext, Quot.sound}` (`tcb/checker/policy.toml`).
+# All store keys over `pcb` items are domain-separated by `domain_tag` + `interface_version`,
+# while `machine/lock.toml` versions target dialects and pair lemmas independently.
+
+schema_version = 1
+package = "pcb"
+namespace = "Pcb"
+interface_version = "2.0.0"
+domain_tag = "tactile.pcb.interface.v1"
+export_domain_tag = "tactile.pcb.ndjson-export.v1"
+
+[toolchain]
+lean_version = "4.35.0"
+lean_toolchain = "leanprover/lean4:v4.35.0"
+ndjson_export_format = "3.1.0"
+policy_manifest = "tcb/checker/policy.toml"
+identity_manifest = "tcb/checker/identity.toml"
+
+[invariants]
+allowed_axioms = [["propext"], ["Quot", "sound"]]
+allow_sorry = false
+allow_unit_axioms = false
+allow_classical_choice = false
+allow_partial = false
+allow_unsafe = false
+max_nested_inductives = 0
+
+[digests]
+# SHA-256 over the canonical `shasum -a 256 pcb/lean/*.lean` table.
+sources_table_sha256 = "67324189452d9c73ef688f9f825dab7c4d7bcef733a717426daf5409a10ded01"
+# Domain-separated interface digest (`tactile.pcb.interface.v1` || `lean:4.35.0` || sources).
+interface_domain_sha256 = "3fbf1df81a207a9adbbda85d3ec50a504f45245bb59386832e697b25bbd108ba"
+# Domain-separated Lean 4.35 `lean4export 3.1.0` NDJSON closure digest for `Pcb.top_exe` + `Pcb.top_fn`.
+exported_ndjson_sha256 = "03ddc244fc9cdca5a907db904068030556f656435173bcf154846cdba1c05ba1"
+root_module = "pcb.lean.Top"
+module_count = 16
+
+# Topological elaboration order of `pcb/lean/*.lean` (every module < 15s, 0 warnings, 0 sorry).
+topological_order = [
+    "pcb/lean/Radix.lean",
+    "pcb/lean/Blk.lean",
+    "pcb/lean/Run.lean",
+    "pcb/lean/Wf.lean",
+    "pcb/lean/Rel.lean",
+    "pcb/lean/Safe.lean",
+    "pcb/lean/Refine.lean",
+    "pcb/lean/Trans.lean",
+    "pcb/lean/Sim.lean",
+    "pcb/lean/Model.lean",
+    "pcb/lean/NoTrap.lean",
+    "pcb/lean/Inst.lean",
+    "pcb/lean/Layout.lean",
+    "pcb/lean/Link.lean",
+    "pcb/lean/Data.lean",
+    "pcb/lean/Top.lean",
+]
+
+# Exact SHA-256 source hashes of every `pcb/lean/*.lean` file.
+[sources]
+"pcb/lean/Blk.lean" = "dd4742dc139df92b21ce34f4af6d3b5edecd7db602648650d4298e2e230ccfac"
+"pcb/lean/Data.lean" = "a5305da4e6b879ecbd48ecac5f547768ef3cd4c16120aa16b9d5322b8449f9dc"
+"pcb/lean/Inst.lean" = "468feea49bbeb2f3cfc6242cdf818060a9cea30c2637f15477c9f32792cf4629"
+"pcb/lean/Layout.lean" = "2b438a5466995af2a87b263303fe59d201a4f2d9f9fad2a7dce990f51acaa4b1"
+"pcb/lean/Link.lean" = "2c2befe13ba4611b07e2fee1d8a2f487b9d8cf7908a2032ea9f6f24305df49ca"
+"pcb/lean/Model.lean" = "f7113f94583f248dedeb40fa1007c22a2c51babc381859f6eadc3d8082c1d283"
+"pcb/lean/NoTrap.lean" = "f8b95f175ee81c00bfc7ea69820b77974356780972ca80c8356bfcf3e1c9161e"
+"pcb/lean/Radix.lean" = "009091d2a3c875ffe3a122e41e0f6741c1749d30e32f6094ea7259646e2b1ad4"
+"pcb/lean/Refine.lean" = "6536ff3e10362c1001d5c4c92f0ba54ed2eb8a36a4a0cc23dd0fcdbc7de14cca"
+"pcb/lean/Rel.lean" = "80afc616e6e2f296bb2a2235465212443f2b5858aa3f11fa99caf1b01ef4546d"
+"pcb/lean/Run.lean" = "59c6e022ca655400437687780a052dab92ac1c15a15a44fa0c17c5e3259d7d2d"
+"pcb/lean/Safe.lean" = "7f253c55c8aa81a738bb155943751b30315c1ad2d9a34fac43e5d314f8626083"
+"pcb/lean/Sim.lean" = "b77d2817d46c08021cd7836009e004b4347d3ed47aac5c5b9d41cf5e30bb669e"
+"pcb/lean/Top.lean" = "9938cdad37bd4b5f8f0f9f5dab72d55cc52a3a837d57d1d614510620441adffd"
+"pcb/lean/Trans.lean" = "7458acc923193ad060e3a569f5400d5c3668f59c3a43b5e7b47b18dc13b54110"
+"pcb/lean/Wf.lean" = "4e8613d422ddfdc4f9f22d073ab1b397d008257c40d429619483f25328981fea"
+
+# Composition & soundness theorems verified in `pcb/lean` under `{propext, Quot.sound}`.
+[theorems]
+core = ["Pcb.run_mono", "Pcb.run_det", "Pcb.wf_tokens_disjoint"]
+refinement = [
+    "Pcb.refines_trans",
+    "Pcb.refines_trans_canonical",
+    "Pcb.refines_prog_trans_canonical",
+    "Pcb.refines_exported_trans_canonical",
+    "Pcb.refines_link",
+]
+simulation = ["Pcb.Sim.sound_fun", "Pcb.Sim.sound_prog", "Pcb.sim_check_fun_of_lockstep"]
+model = ["Pcb.core_eq_safe_req_of_safe", "Pcb.core_eq_safe_req", "Pcb.no_trap_of_core_eq"]
+checkers = [
+    "Pcb.inst_sound",
+    "Pcb.inst_sound_fun",
+    "Pcb.layout_sound",
+    "Pcb.layout_prog_sound",
+    "Pcb.layout_check_relocate",
+    "Pcb.link_sound",
+    "Pcb.data_sound",
+]
+top = [
+    "Pcb.trace_corr_append",
+    "Pcb.trace_corr_transport",
+    "Pcb.shim_sound",
+    "Pcb.start_entry",
+    "Pcb.PassChain.sound",
+    "Pcb.top_fn",
+    "Pcb.top_exe",
+]

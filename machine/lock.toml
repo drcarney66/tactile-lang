@@ -1,0 +1,173 @@
+# Tactile Machine Dialect-Pair Proofs (`machine`) — Independent Version & Hash Lock
+#
+# `machine/lock.toml` versions target dialects, memory-bridge proofs, selection rules,
+# register-allocation soundness, and stack-probe soundness independently of `pcb/lock.toml`,
+# while pinning the exact `pcb` interface version and domain digest it was verified against.
+# Every declaration in `Machine.*` is machine-checked in Lean 4.35 under the strict two-axiom
+# policy `{propext, Quot.sound}` (`tcb/checker/policy.toml`), with `numNested = 0`, 0 `sorry`,
+# 0 custom axioms, 0 `Classical.choice`, and 0 `partial`/`unsafe`.
+
+schema_version = 1
+package = "machine"
+namespace = "Machine"
+interface_version = "2.0.0"
+domain_tag = "tactile.machine.interface.v1"
+export_domain_tag = "tactile.machine.ndjson-export.v1"
+
+[toolchain]
+lean_version = "4.35.0"
+lean_toolchain = "leanprover/lean4:v4.35.0"
+ndjson_export_format = "3.1.0"
+policy_manifest = "tcb/checker/policy.toml"
+identity_manifest = "tcb/checker/identity.toml"
+
+[dependencies.pcb]
+lock_file = "pcb/lock.toml"
+package = "pcb"
+namespace = "Pcb"
+interface_version = "2.0.0"
+domain_tag = "tactile.pcb.interface.v1"
+sources_table_sha256 = "67324189452d9c73ef688f9f825dab7c4d7bcef733a717426daf5409a10ded01"
+interface_domain_sha256 = "3fbf1df81a207a9adbbda85d3ec50a504f45245bb59386832e697b25bbd108ba"
+exported_ndjson_sha256 = "03ddc244fc9cdca5a907db904068030556f656435173bcf154846cdba1c05ba1"
+
+[invariants]
+allowed_axioms = [["propext"], ["Quot", "sound"]]
+allow_sorry = false
+allow_unit_axioms = false
+allow_classical_choice = false
+allow_partial = false
+allow_unsafe = false
+max_nested_inductives = 0
+verified_declarations = 7815
+verified_inductives = 25
+
+[digests]
+# SHA-256 over the canonical `shasum -a 256 machine/lean/*.lean` table.
+sources_table_sha256 = "3c942fb464bdb4a85a62ff25975c5935bbed1605c8f71f649b69e108fbbb4f1d"
+# Domain-separated interface digest (`tactile.machine.interface.v1` || `lean:4.35.0` || `pcb:2.0.0:<pcb_domain_sha256>` || sources).
+interface_domain_sha256 = "9c2463aa31ef79db5420f2e10a04f5f6689604c51613450f714841d5ff02f8b7"
+root_module = "machine.lean.MachineA64"
+module_count = 6
+
+# Topological elaboration order of `machine/lean/*.lean` (every module < 10s, 0 warnings, 0 sorry).
+topological_order = [
+    "machine/lean/CoreMir.lean",
+    "machine/lean/Rules.lean",
+    "machine/lean/MirA64.lean",
+    "machine/lean/Ra.lean",
+    "machine/lean/Probe.lean",
+    "machine/lean/MachineA64.lean",
+]
+
+# Exact SHA-256 source hashes of every `machine/lean/*.lean` file.
+[sources]
+"machine/lean/CoreMir.lean" = "fe0619ef2c1244e94555efa4e4c94bff828e8c3ef3bae3d212742b14a3c5f8a6"
+"machine/lean/MachineA64.lean" = "fea7866dd9909457ba3601fea94edeca9e13f64db127ae899fd55976437dc47c"
+"machine/lean/MirA64.lean" = "21644154fae61f668902c73bc50a6c10fc05b5bb9e1418a374901debee18ce7a"
+"machine/lean/Probe.lean" = "1d206a35a37512776deb5a1521d7ae60659653ddb7337688ab31f517d670ca2b"
+"machine/lean/Ra.lean" = "51b18cbc4db214af1b0fd2d0ee1b36f041f5e80ca0c02d275dd937f6a02ce7cf"
+"machine/lean/Rules.lean" = "89e106bf476d061ccb27b86de5223f2f03501f23400b2d005a1faea5bd2891ea"
+
+# Soundness theorems verified in `machine/lean` under `{propext, Quot.sound}`.
+[theorems]
+core_mir = [
+    "Machine.mirComposes",
+    "Machine.corr_core_mir",
+    "Machine.SimCoreMir",
+    "Machine.mir_load_region_fact_sound",
+    "Machine.mir_checkLoadRegion_sound",
+    "Machine.mir_store_kill_mask_sound",
+    "Machine.mir_store_live_safe_sound",
+    "Machine.mir_inplace_setfield_sound",
+    "Machine.mir_inplace_update_sound",
+    "Machine.mir_mut_call_disjoint_sound",
+    "Machine.mir_frozen_write_refused",
+    "Machine.mir_freeze_sliceof_thaw_sound",
+    "Machine.mir_call_footprint_frame_sound",
+    "Machine.mir_notrap_drop_chk_sound",
+    "Machine.mir_notrap_drop_index_sound",
+    "Machine.mir_notrap_drop_update_sound",
+    "Machine.mir_notrap_sim_sound",
+    "Machine.mir_notrap_sim_lockstep_sound",
+    "Machine.mir_notrap_sim_fast_sound",
+]
+rules = [
+    "Machine.a64RuleLibrary_all_valid",
+    "Machine.rule_mul_pow2_is_shl_valid",
+    "Machine.rule_udiv_pow2_is_lshr_valid",
+    "Machine.rule_urem_pow2_is_and_valid",
+    "Machine.a64_adds_u_bcs_sound",
+    "Machine.a64_adds_s_bvs_sound",
+    "Machine.a64_subs_u_bcc_sound",
+    "Machine.a64_subs_s_bvs_sound",
+    "Machine.rule_sel_clz64_valid",
+    "Machine.rule_sel_rbit64_valid",
+    "Machine.rule_sel_crc32_valid",
+    "Machine.rule_sel_crc32c_valid",
+]
+mir_a64 = [
+    "Machine.a64SelComposes",
+    "Machine.a64PhysComposes",
+    "Machine.corr_mir_sel",
+    "Machine.SimMirSel",
+    "Machine.simMirSel_sound",
+    "Machine.corr_mir_a64",
+    "Machine.SimMirA64",
+    "Machine.simMirA64_sound",
+    "Machine.simMirA64_lockstep_sound",
+    "Machine.simMirA64_fast_sound",
+    "Machine.a64_load_guard_exhausts",
+    "Machine.a64_store_guard_exhausts",
+    "Machine.a64_probe_guard_exhausts",
+    "Machine.a64Decode_local",
+    "Machine.a64PhysBoundaryCoherent",
+    "Machine.a64_layout_sound",
+    "Machine.a64_layout_fast_sound",
+    "Machine.a64_layout_chunks_sound",
+    "Machine.a64LayoutCheckChunksFast_sound",
+    "Machine.a64_layout_prog_sound",
+    "Machine.core_to_a64_bytes_compose",
+    "Machine.a64StripFrameFun_specMatchesIface",
+    "Machine.a64StripFrameProg_runCore",
+    "Machine.a64StripFrameProg_refines_at",
+    "Machine.a64StripFrameProg_refines_bwd",
+    "Machine.bytes_fun_no_callind",
+    "Machine.a64StripFrameFun_no_callind",
+]
+machine_a64 = [
+    "Machine.a64_bytes_machine_bridge",
+    "Machine.a64_slice_u32_bridge",
+    "Machine.sliceU32ToVal_get_eq",
+    "Machine.sliceU32ToVal_getElem?_eq",
+    "Machine.core_eq_model_of_fuel",
+    "Machine.core_eq_safe_of_fuel",
+    "Machine.core_eq_model_castCoreProg_fuel",
+    "Machine.core_eq_model_slice_u32_of_fuel",
+    "Machine.core_eq_model_slice_u32_castCoreProg_fuel",
+    "Machine.top_fn_slice_u32_of_slice_model",
+    "Machine.top_fn_slice_u32",
+    "Machine.asmFn_of_fn_certified",
+    "Machine.asmFnSliceU32_of_fn_certified",
+]
+ra = [
+    "Machine.readPlacement_writePlacement_disjoint",
+    "Machine.ra_head_map_sound",
+    "Machine.ra_call_map_sound",
+    "Machine.live_postfixpoint_inst_step_sound",
+    "Machine.live_postfixpoint_block_sound",
+    "Machine.live_postfixpoint_overapprox",
+    "Machine.ra_callee_saved_sound",
+    "Machine.ra_refuses_unprobed_large_frame",
+    "Machine.ra_frame_bounds_sound",
+    "Machine.ra_small_frame_no_guard_skip",
+]
+probe = [
+    "Machine.a64_probe_loop_decode_sound",
+    "Machine.probe_touch_phys_exhausts",
+    "Machine.probe_touch_phys_ok",
+    "Machine.stride_no_guard_skip",
+    "Machine.probeLoop_sound",
+    "Machine.probe_sound",
+    "Machine.ra_and_probe_sound",
+]

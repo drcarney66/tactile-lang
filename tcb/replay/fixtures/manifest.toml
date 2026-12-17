@@ -1,0 +1,267 @@
+# Tactile Cross-Check Replayer Adversarial & Control Fixture Manifest
+# Every fixture is a lean4export 3.1.0 NDJSON test vector verified by tcb/replay/Replay.lean.
+
+[suite]
+format = "lean4export-3.1.0"
+lean_version = "4.35.0"
+allowed_axioms = "propext,Quot.sound"
+total_fixtures = "29"
+
+[[fixture]]
+name = "forged_quot"
+file = "forged_quot.ndjson"
+sha256 = "ec045398028a7f4cc745a52d72bdb9c0f1245579f85ee76f4534600e01d935d4"
+mode = "closed-stream"
+expect = "refuse"
+error_contains = "forged quotient"
+description = "Forged Quot record claiming forall P : Prop, P"
+
+[[fixture]]
+name = "forged_recursor"
+file = "forged_recursor.ndjson"
+sha256 = "0a9af4f6cebc5fab0a6638dc17d4b237a73ece844d9d306cc76cb525da5e1e24"
+mode = "unit"
+expect = "refuse"
+error_contains = "disagrees with kernel-derived RecursorVal"
+description = "Inductive recursor with forged type forall P : Prop, P"
+
+[[fixture]]
+name = "shift_right_gt_65536"
+file = "shift_right_gt_65536.ndjson"
+sha256 = "12a3c9b4d37c9070d2ea2d8b49a31705fb68e88eb3c0842ee1739231a3053b9c"
+mode = "unit"
+expect = "refuse"
+error_contains = "declTypeMismatch"
+description = "False claim (2^70000) >>> 70000 = 0 exploiting 16-bit shift saturation"
+
+[[fixture]]
+name = "dangling_ids"
+file = "dangling_ids.ndjson"
+sha256 = "ac5ba41bcc588ec7e3f96dd80c4bbcfea7f1c69a2e55597c621f23563419e40e"
+mode = "unit"
+expect = "refuse"
+error_contains = "forward or dangling ExprId 999999"
+description = "Theorem value referencing undefined ExprId 999999"
+
+[[fixture]]
+name = "declared_axiom"
+file = "declared_axiom.ndjson"
+sha256 = "9e0929f10f2a8450b252fe589535a5ffdeaaca966a26bc1d74a1044c02380967"
+mode = "unit"
+expect = "refuse"
+error_contains = "declared axiom"
+description = "Unused custom axiom declared inside a unit"
+
+[[fixture]]
+name = "safe_to_unsafe_ref"
+file = "safe_to_unsafe_ref.ndjson"
+sha256 = "fdc637999f14fe2e071c6f5efedc5166e34958a71c6b7b8df6e055f4578ef9dc"
+mode = "unit"
+expect = "refuse"
+error_contains = "unsafe definition"
+description = "Unsafe definition referenced by a safe theorem"
+
+[[fixture]]
+name = "wrong_literals"
+file = "wrong_literals.ndjson"
+sha256 = "a665e87d6d41d2e345480177ee5f8b82835d97a0dff1df3b622853329c741a4e"
+mode = "unit"
+expect = "refuse"
+error_contains = "declTypeMismatch"
+description = "False Nat literal addition claim across 2^64 limb boundary"
+
+[[fixture]]
+name = "missing_header"
+file = "missing_header.ndjson"
+sha256 = "56b5e7a64d8d0adb3a1117c26efb688b9b0410867620e01e6b3c9b2609d398f4"
+mode = "unit"
+expect = "refuse"
+error_contains = "missing or invalid meta header"
+description = "NDJSON stream omitting the leading meta line"
+
+[[fixture]]
+name = "bvar_u32_max"
+file = "bvar_u32_max.ndjson"
+sha256 = "997fd51f523ef9d1a1393f5d9d4ea7d07759b5dfb602e3b2ebadf24bfcacbb13"
+mode = "unit"
+expect = "refuse"
+error_contains = "bvar index 4294967295 >= 2^32 - 1"
+description = "Expression containing de Bruijn index bvar (2^32 - 1)"
+
+[[fixture]]
+name = "forward_ids"
+file = "forward_ids.ndjson"
+sha256 = "8093fcbcb3af44c895a654037fb153b4cca441ac3cc0754125934b01b695c95c"
+mode = "unit"
+expect = "refuse"
+error_contains = "forward or dangling ExprId 1"
+description = "Expression ie=0 referencing ie=1 and ie=2 before they are defined"
+
+[[fixture]]
+name = "flipped_ind_flags"
+file = "flipped_ind_flags.ndjson"
+sha256 = "008a08506debac4b34743989b96ae61aee7d5138fed5055643fe6a88402f9d30"
+mode = "unit"
+expect = "refuse"
+error_contains = "disagrees with kernel-derived InductiveVal"
+description = "Recursive inductive exported with isRec flipped to false"
+
+[[fixture]]
+name = "spoof_quot_sound"
+file = "spoof_quot_sound.ndjson"
+sha256 = "1debff45d15c94bf4e36ed9cff00bdc495ee5e11d99b8f00dd582c8dff65e107"
+mode = "closed-stream"
+expect = "refuse"
+error_contains = "disallowed axiom"
+description = "1-component «Quot.sound» spoofing flattened-string allowlist"
+
+[[fixture]]
+name = "evil_ax_self_collision"
+file = "evil_ax_self_collision.ndjson"
+sha256 = "a04f7345c967bd997d27df0100a3bc758642e4110cac50e10e63ff0d58fa961e"
+mode = "closed-stream"
+expect = "refuse"
+error_contains = "disallowed axiom"
+description = "1-component «evil.ax» + 2-component theorem evil.ax self-filter collision"
+
+[[fixture]]
+name = "base_free_strlit_false"
+file = "base_free_strlit_false.ndjson"
+sha256 = "7b0dfc961c12d0e77023028c9dfee6c5713ed36173db90ca48eded7391fbd264"
+mode = "closed-stream"
+expect = "refuse"
+error_contains = "well-known definition-hash mismatch for `String`"
+description = "Base-free def String : Prop := forall P, P + theorem boom := \"boom\" (verification_audit theorems-)"
+
+[[fixture]]
+name = "redef_nat_shiftright_standalone"
+file = "redef_nat_shiftright_standalone.ndjson"
+sha256 = "9bb4415d02842910c9e564a5248a1e631b0d8b671f7e72cd1809de913040296a"
+mode = "closed-stream"
+expect = "refuse"
+error_contains = "well-known definition-hash mismatch for `Nat.shiftRight`"
+description = "Standalone Nat.shiftRight := fun a b => a with 0-axiom proof of forall P : Prop, P"
+
+[[fixture]]
+name = "redef_nat_shiftright_delta"
+file = "redef_nat_shiftright_delta.ndjson"
+sha256 = "2513dffb7b1de1ba28fa72161ebd7df56f426387cc94bcec65fe8a9ed2ef3552"
+mode = "unit"
+expect = "refuse"
+error_contains = "unit redeclares pinned base constant `Nat.shiftRight`"
+description = "Delta unit attempting to redeclare Nat.shiftRight over pinned base"
+
+[[fixture]]
+name = "wrong_nat_shape"
+file = "wrong_nat_shape.ndjson"
+sha256 = "f68cbfab3616385a0d5aa081d8db94c22e4be46527ce9e0e6e46e7c5ad1d5b5d"
+mode = "closed-stream"
+expect = "refuse"
+error_contains = "well-known definition-hash mismatch for `Nat`"
+description = "Nat inductive declared without Nat.succ (probes fixture 63_nat_without_succ)"
+
+[[fixture]]
+name = "redeclared_base_name"
+file = "redeclared_base_name.ndjson"
+sha256 = "70e6781c5ae474d3a13a8ccab104507bc125dc2a69c1e498439e2910d10082ce"
+mode = "unit"
+expect = "refuse"
+error_contains = "unit redeclares pinned base constant `True`"
+description = "Unit redeclaring base constant True with identical shape"
+
+[[fixture]]
+name = "missing_aux_recursor"
+file = "missing_aux_recursor.ndjson"
+sha256 = "cc17c2af16fa05db8ffd786af269603f8ad63486bf8a01e4c1c1d6378d0e9cd1"
+mode = "unit"
+expect = "refuse"
+error_contains = "recursor count mismatch"
+description = "Nested inductive omitting auxiliary recursor MTree.rec_1"
+
+[[fixture]]
+name = "unsafe_in_unit"
+file = "unsafe_in_unit.ndjson"
+sha256 = "fb9e31c2375bbd9e2439820ec9061f01250fc4ea6b327f286349027ed2d6049b"
+mode = "unit"
+expect = "refuse"
+error_contains = "unsafe definition `FixtureBad.unsafeUnitFn` refused in unit"
+description = "Unused type-correct unsafe definition inside a unit"
+
+[[fixture]]
+name = "unsafe_in_base"
+file = "unsafe_in_base.ndjson"
+sha256 = "896e7bb59b906f4cf2bfb75f6fb07024da116326df46bdb5a21ff0a649c8d62e"
+mode = "base"
+expect = "refuse"
+error_contains = "unsafe definition `BaseBad.unsafeBaseFn` refused in base"
+description = "Base NDJSON file containing an unsafe definition"
+
+[[fixture]]
+name = "truncated_stream"
+file = "truncated_stream.ndjson"
+sha256 = "ed450046c316d8921d8101c335d4efd45e9c87b66be91f85def39eb7b986efc3"
+mode = "unit"
+expect = "refuse"
+error_contains = "truncated NDJSON stream"
+description = "Line-boundary truncated stream ending in trailing table entries without final declaration"
+
+[[fixture]]
+name = "accept_nested_inductive"
+file = "accept_nested_inductive.ndjson"
+sha256 = "28d49760e5f0d5831931e5cce984ce5dc9e33fc1c44a10f131c0d11666a044ae"
+mode = "unit"
+expect = "accept"
+description = "Valid nested inductive NTree (NList NTree) with NTree.rec_1 and kernel reduction theorem"
+
+[[fixture]]
+name = "base_free_empty_inductive_string"
+file = "base_free_empty_inductive_string.ndjson"
+sha256 = "7c0a14fd2d025b0ec0aa6f3d1d1ad05a7a1888c8cae4f3319c761d17707553d0"
+mode = "closed-stream"
+expect = "refuse"
+error_contains = "well-known definition-hash mismatch for `String`"
+description = "Base-free empty inductive String: Prop + theorem boom: String := \"boom\""
+
+[[fixture]]
+name = "crash_sigabrt_strlit"
+file = "crash_sigabrt_strlit.ndjson"
+sha256 = "12002d4b81aa77dd29ea5197633a55607e0fd85848afb32bca4e4a4896cba30b"
+mode = "unit"
+expect = "refuse"
+error_contains = "declTypeMismatch"
+description = "SIGABRT crash family: deep 2048-char String literal expansion"
+
+[[fixture]]
+name = "crash_sigabrt_inst_at"
+file = "crash_sigabrt_inst_at.ndjson"
+sha256 = "a7145116dc3df5d3be26718c134b4d39a4fea565afaddc0af16dcd4255d48d95"
+mode = "unit"
+expect = "refuse"
+error_contains = "declTypeMismatch"
+description = "SIGABRT crash family: 1500-deep nested letE chain exercising inst_at"
+
+[[fixture]]
+name = "crash_sigabrt_level_max"
+file = "crash_sigabrt_level_max.ndjson"
+sha256 = "e23342acb11bc42a3ad71904cb626d63ec5c4fd9e44155e7bf63f79f7c05b315"
+mode = "unit"
+expect = "refuse"
+error_contains = "thmTypeIsNotProp"
+description = "SIGABRT crash family: 1500-deep left-nested Level::Max chain"
+
+[[fixture]]
+name = "crash_sigabrt_drop_prefix"
+file = "crash_sigabrt_drop_prefix.ndjson"
+sha256 = "8e3e98d07dbc48da2fedbd07c12bc32c98668278a40c540c0f026eadc41d877f"
+mode = "unit"
+expect = "refuse"
+error_contains = "declTypeMismatch"
+description = "SIGABRT crash family: 1500-deep forallE/lam telescope exercising Cx::drop_prefix"
+
+[[fixture]]
+name = "accept_control"
+file = "accept_control.ndjson"
+sha256 = "e96a7ae9c2355f345cb27d065fcb051175f026fd0f1c678fe60a41609c320753"
+mode = "unit"
+expect = "accept"
+description = "Control unit exercising big shiftRight, String literals, Quot.sound, and propext"

@@ -1,0 +1,29 @@
+# Minimal compile-only pure Tactile seed compiler manifest (`compiler/seed_tl.toml`).
+#
+# Links ONLY `driver/seed_cli.tl` (`--no-certify --emit-obj`, `--target c`, `--target c-dir`,
+# `--blake3`) so reachability-driven monomorphization excludes the prover, tactics, `--prove-spec`,
+# native PCB accelerators, in-process CIC kernel, and binary PCC emitters from `seeds/c/`.
+# Because `seeds/c/` is emitted from this minimal entry point, edits to Core0 proofs, tactics,
+# accelerators, or `kernel/` cause zero diff in the checked-in C seed.
+
+[package]
+name = "tlc_seed"
+version = "0.1.0"
+kind = "bin"
+entry = "driver/seed_cli.tl"
+
+[dependencies]
+derive = { path = "../derive" }
+door = { path = "../door" }
+export = { path = "../export" }
+ir = { path = "../ir" }
+kernel = { path = "../kernel" }
+lang = { path = "../lang" }
+machine = { path = "../machine" }
+pcb = { path = "../pcb" }
+std = { path = "../std" }
+store = { path = "../store" }
+tactics = { path = "../tactics" }
+tactics_api = { path = "../tactics_api" }
+tcb = { path = "../tcb" }
+term = { path = "../term" }

@@ -1,0 +1,7 @@
+{"meta":{"exporter":{"name":"lean4export","version":"3.1.0"},"format":{"version":"3.1.0"},"lean":{"githash":"-","version":"4.35.0"}}}
+{"in":1,"str":{"pre":0,"str":"Nat"}}
+{"in":2,"str":{"pre":0,"str":"FixtureFwd"}}
+{"app":{"arg":2,"fn":1},"ie":0}
+{"const":{"name":1,"us":[]},"ie":1}
+{"ie":2,"natVal":"0"}
+{"def":{"all":[2],"hints":"abbrev","levelParams":[],"name":2,"safety":"safe","type":1,"value":2}}

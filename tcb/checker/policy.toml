@@ -1,0 +1,97 @@
+# Tactile Trusted Computing Base — Strict Structured-Name Axiom & Stream Policy
+#
+# Enforced before any checker runs by `tcb/checker/precheck.tl` and re-checked
+# across every checker invocation. There is no permissive or `--allow-any-axioms`
+# mode in any counted gate.
+
+schema_version = 1
+policy_id = "tactile-strict-two-axiom"
+mode = "strict"
+hard_mode = true
+
+[axioms]
+# Structured hierarchical Lean `Name` comparison (`Name.str` / `Name.num` segments).
+# Never flatten names with `.` before comparing: 1-component `["Quot.sound"]`
+# (Lean `«Quot.sound»`) and 1-vs-2-component `["evil.ax"]` vs `["evil", "ax"]`
+# are distinct from 2-component `["Quot", "sound"]` and are rejected.
+comparison = "structured_name"
+forbid_flattened_strings = true
+allowed = [["propext"], ["Quot", "sound"]]
+unpermitted_axiom_hard_error = true
+allow_any_axioms_override = false
+# Units may declare zero axioms; only the pinned `Init` base may declare
+# `[["propext"], ["Quot", "sound"]]`.
+allow_unit_axioms = false
+max_unit_axioms = 0
+# Transitive axiom closure walks types, values (opaque bodies included),
+# constructors, and recursor rules across SCCs.
+closure_algorithm = "scc_body_walk"
+
+[[axioms.allowed_structured]]
+segments = [{ kind = "str", value = "propext" }]
+
+[[axioms.allowed_structured]]
+segments = [
+    { kind = "str", value = "Quot" },
+    { kind = "str", value = "sound" },
+]
+
+[safety]
+# Refuses all `unsafe` and `partial` declarations in both the pinned `Init` base
+# and every unit so the checked environment has a single safe tier.
+allow_unsafe_in_base = false
+allow_partial_in_base = false
+allow_unsafe_in_unit = false
+allow_partial_in_unit = false
+allow_sorry_ax = false
+allow_classical_choice = false
+allow_lean_of_reduce_bool = false
+allow_lean_trust_compiler = false
+
+[stream]
+ndjson_format_version = "3.1.0"
+require_meta_header_first = true
+forbid_second_meta_header = true
+require_dense_monotonic_ids = true
+forbid_dangling_or_forward_ids = true
+forbid_duplicate_declarations = true
+forbid_mdata = true
+forbid_trailing_table_records = true
+# `2^32 - 1` wraps `+ 1` loose-bvar encodings in 32-bit arenas; strictly capped.
+max_bvar_index = 4294967294
+# `Nat` decimal literals in NDJSON are capped at 4,096 bits (`<= 2^4096 - 1`);
+# larger values must be emitted as `Radix` word trees.
+max_nat_literal_bits = 4096
+max_records_per_machine_insn = 40
+require_pinned_base = true
+forbid_base_name_redeclaration = true
+verify_well_known_def_hashes = true
+prims_pin_table = "tcb/spec/prims.tl"
+
+[inductives_and_quot]
+derive_recursors = true
+derive_quot = true
+aux_recursor_lookup = "env.toKernelEnv.find?"
+compared_fields = [
+    "levelParams",
+    "numParams",
+    "numIndices",
+    "numMotives",
+    "numMinors",
+    "numNested",
+    "isRec",
+    "isReflexive",
+    "k",
+    "rules",
+    "isUnsafe",
+]
+
+[blocked_exploit_classes]
+base_free_string_literal_false = "blocked_by_require_pinned_base_and_def_hashes"
+redefined_nat_accelerated_op = "blocked_by_forbid_base_redeclaration_and_def_hashes"
+single_component_escaped_quotsound = "blocked_by_structured_name_axiom_comparison"
+self_filter_display_collision_evil_ax = "blocked_by_zero_unit_axioms_and_structured_names"
+unsafe_or_partial_tier_leak = "blocked_by_zero_unsafe_partial_in_base_and_unit"
+oversized_quadratic_nat_literal = "blocked_by_4096_bit_nat_literal_cap"
+truncated_ndjson_zero_exit = "blocked_by_supervisor_declaration_count_verification"
+sigabrt_zero_wexitstatus_byte = "blocked_by_supervisor_wifexited_first_decoding"

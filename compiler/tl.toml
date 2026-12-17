@@ -1,0 +1,54 @@
+# Pure Tactile self-hosting compiler driver manifest (`compiler/tl.toml`).
+# Links `compiler/driver/pcc_cli.tl` into the `tlc` binary executable with full proof-carrying
+# compilation.
+
+[package]
+name = "tlc"
+version = "0.1.0"
+kind = "bin"
+entry = "driver/pcc_cli.tl"
+
+[dependencies]
+derive = { path = "../derive" }
+door = { path = "../door" }
+export = { path = "../export" }
+ir = { path = "../ir" }
+kernel = { path = "../kernel" }
+lang = { path = "../lang" }
+machine = { path = "../machine" }
+pcb = { path = "../pcb" }
+std = { path = "../std" }
+store = { path = "../store" }
+tactics = { path = "../tactics" }
+tactics_api = { path = "../tactics_api" }
+tcb = { path = "../tcb" }
+term = { path = "../term" }
+
+[proof]
+tactics = ["tactics"]
+default = "tactics::crush"
+
+[inst]
+inline = "small-and-open"
+
+[pipeline]
+mir = [
+    "compiler::lower::lower::CoreToMirPass",
+    "compiler::opt::fold::ConstFold",
+    "compiler::opt::jumps::Jumps",
+    "compiler::opt::tailcall::TailCall",
+]
+a64 = [
+    "machine::a64::isel::A64Isel",
+    "machine::a64::ra::A64Ra",
+]
+a64_emitter = "machine::a64::emit::A64Emitter"
+x64 = [
+    "machine::x64::isel::X64Isel",
+    "machine::x64::ra::X64Ra",
+]
+x64_emitter = "machine::x64::emit::X64Emitter"
+on_uncertified = "fail"
+
+[ratchets]
+dropped_passes = 0

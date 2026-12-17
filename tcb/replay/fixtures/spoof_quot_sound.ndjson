@@ -1,0 +1,13 @@
+{"meta":{"exporter":{"name":"lean4export","version":"3.1.0"},"format":{"version":"3.1.0"},"lean":{"githash":"-","version":"4.35.0"}}}
+{"in":1,"str":{"pre":0,"str":"Quot.sound"}}
+{"in":2,"str":{"pre":0,"str":"P"}}
+{"ie":0,"sort":0}
+{"bvar":0,"ie":1}
+{"forallE":{"binderInfo":"default","body":1,"name":2,"type":0},"ie":2}
+{"axiom":{"isUnsafe":false,"levelParams":[],"name":1,"type":2}}
+{"in":3,"str":{"pre":0,"str":"FixtureBad"}}
+{"in":4,"str":{"pre":3,"str":"false_from_spoof"}}
+{"ie":3,"sort":0}
+{"forallE":{"binderInfo":"default","body":1,"name":2,"type":3},"ie":4}
+{"const":{"name":1,"us":[]},"ie":5}
+{"thm":{"all":[4],"levelParams":[],"name":4,"type":4,"value":5}}

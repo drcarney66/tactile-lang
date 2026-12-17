@@ -1,0 +1,46 @@
+# Userland MIR optimization pass workspace.
+# Registers `mul_pow2_pass::mul_pow2::MulPow2` inside `[pipeline] mir`, where `--check` verifies
+# dialect adjacency (`MirD -> MirD`) and the pass manager composes its `Sim<MirMir>` witness with
+# `ConstFold`, `Jumps`, and `TailCall`.
+
+[package]
+name = "mul_pow2_pass"
+version = "0.1.0"
+kind = "bin"
+entry = "main.tl"
+
+[dependencies]
+compiler = { path = "../../compiler" }
+door = { path = "../../door" }
+ir = { path = "../../ir" }
+lang = { path = "../../lang" }
+machine = { path = "../../machine" }
+pcb = { path = "../../pcb" }
+std = { path = "../../std" }
+tactics = { path = "../../tactics" }
+tactics_api = { path = "../../tactics_api" }
+
+[proof]
+tactics = ["tactics"]
+default = "tactics::crush"
+
+[inst]
+inline = "small-and-open"
+
+[pipeline]
+mir = [
+    "compiler::lower::lower::CoreToMirPass",
+    "compiler::opt::fold::ConstFold",
+    "mul_pow2_pass::mul_pow2::MulPow2",
+    "compiler::opt::jumps::Jumps",
+    "compiler::opt::tailcall::TailCall",
+]
+a64 = [
+    "machine::a64::isel::A64Isel",
+    "machine::a64::ra::A64Ra",
+]
+a64_emitter = "machine::a64::emit::A64Emitter"
+on_uncertified = "drop-pass"
+
+[ratchets]
+dropped_passes = 0

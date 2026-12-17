@@ -1,0 +1,22 @@
+# Userland reflective tactic workspace.
+# Registers `bound_tactic` in `[proof] tactics` so `by bound` and `by bound_with_pivots(..)`
+# resolve across the workspace and execute in a sandboxed tactic worker under deterministic `Steps`.
+
+[package]
+name = "bound_tactic"
+version = "0.1.0"
+kind = "bin"
+entry = "main.tl"
+
+[dependencies]
+door = { path = "../../door" }
+ir = { path = "../../ir" }
+lang = { path = "../../lang" }
+std = { path = "../../std" }
+tactics = { path = "../../tactics" }
+tactics_api = { path = "../../tactics_api" }
+term = { path = "../../term" }
+
+[proof]
+tactics = ["tactics", "bound_tactic"]
+default = "tactics::crush"
