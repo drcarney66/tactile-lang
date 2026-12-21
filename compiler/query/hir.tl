@@ -1526,6 +1526,17 @@ impl HirView {
                 effect_view,
                 trait_view,
                 impl_view,
+            ): (
+                HirItemViewKind,
+                HirMode,
+                OpenScope,
+                Option<HirFnView>,
+                Option<HirLawView>,
+                Option<HirStructView>,
+                Option<HirEnumView>,
+                Option<HirEffectView>,
+                Option<HirTraitView>,
+                Option<HirImplView>,
             ) = match &hir_it.kind {
                 HirItemKind::Mod { .. } => (
                     HirItemViewKind::Mod,

@@ -23,108 +23,16 @@ typedef struct tl_eff_frame { struct tl_eff_frame *prev; u64 op_tag; tl_eff_fn f
 typedef struct tl_fail_frame { struct tl_fail_frame *prev; tl_eff_frame *saved_eff_top; void *payload_dst; tl_usize payload_size; u64 type_tag; u32 caught; u32 _pad; } tl_fail_frame;
 typedef void (*tl_fn_ptr)(void);
 extern void *memcpy(void *, const void *, tl_usize);
-extern void *memset(void *, int, tl_usize);
+extern void tl_a64_trap(u64);
 static u8 *tl_ptr_add(u8 *p, u64 b){return (u8 *)((tl_usize)p+(tl_usize)b);}
 static u32 tl_ld_u32(const u8 *p){u32 v;memcpy(&v,p,4);return v;}
-static u8 *tl_ld_ptr(const u8 *p){u8 *v;memcpy(&v,p,sizeof(u8 *));return v;}
-static void tl_st_ptr(u8 *p, u8 *v){memcpy(p,&v,sizeof(u8 *));}
-extern u8 tl_compiler_front_lex__derive_eq__0828b03d(u8 *p0, u8 *p1);
-extern u8 tl_lang_int__eq__1167280e(u8 *p0, u8 *p1);
-extern u8 tl_lang_int__eq__8cf1b47b(u8 *p0, u8 *p1);
-u8 tl_lang_option__eq__19edd268(u8 *p0, u8 *p1);
-u8 tl_lang_option__eq__53ad397a(u8 *p0, u8 *p1);
-u8 tl_lang_option__eq__9ab6102a(u8 *p0, u8 *p1);
-u8 tl_lang_option__is_none__2ff821b3(u8 *p0);
-u8 tl_lang_option__is_none__3c7c19b7(u8 *p0);
+u8 tl_lang_option__is_none__0a74e094(u8 *p0);
+u8 tl_lang_option__is_none__22d96ec7(u8 *p0);
 u8 tl_lang_option__is_some__044af5e0(u8 *p0);
 u8 tl_lang_option__is_some__19146e19(u8 *p0);
 
-/* <lang::option::Option<u8> as Eq>::eq<u8> */
-u8 tl_lang_option__eq__19edd268(u8 *p0, u8 *p1){
- u8 v5=0;
- u8 *v7=0,*v9=0,*v11=0,*v13=0,*v15=0;
- u64 v2[2];
- memset((u8*)v2,0,16u);
- tl_st_ptr((u8*)v2,p0);
- tl_st_ptr(tl_ptr_add((u8*)v2,8UL),p1);
- v7=tl_ld_ptr((u8*)v2);
- if(tl_ld_u32(v7)!=0u) goto L1;
- v9=tl_ld_ptr(tl_ptr_add((u8*)v2,8UL));
- if(tl_ld_u32(v9)!=0u) goto L1;
- v5=(u8)1u;
- goto L0;
-L1:;
- v11=tl_ld_ptr((u8*)v2);
- if(tl_ld_u32(v11)!=1u) goto L2;
- v13=tl_ptr_add(v11,4UL);
- v15=tl_ld_ptr(tl_ptr_add((u8*)v2,8UL));
- if(tl_ld_u32(v15)!=1u) goto L2;
- v5=tl_lang_int__eq__8cf1b47b(v13,tl_ptr_add(v15,4UL));
- goto L0;
-L2:;
- v5=(u8)0u;
- goto L0;
-L0:;
- return v5;
-}
-/* <lang::option::Option<usize> as Eq>::eq<usize> */
-u8 tl_lang_option__eq__53ad397a(u8 *p0, u8 *p1){
- u8 v5=0;
- u8 *v7=0,*v9=0,*v11=0,*v13=0,*v15=0;
- u64 v2[2];
- memset((u8*)v2,0,16u);
- tl_st_ptr((u8*)v2,p0);
- tl_st_ptr(tl_ptr_add((u8*)v2,8UL),p1);
- v7=tl_ld_ptr((u8*)v2);
- if(tl_ld_u32(v7)!=0u) goto L1;
- v9=tl_ld_ptr(tl_ptr_add((u8*)v2,8UL));
- if(tl_ld_u32(v9)!=0u) goto L1;
- v5=(u8)1u;
- goto L0;
-L1:;
- v11=tl_ld_ptr((u8*)v2);
- if(tl_ld_u32(v11)!=1u) goto L2;
- v13=tl_ptr_add(v11,8UL);
- v15=tl_ld_ptr(tl_ptr_add((u8*)v2,8UL));
- if(tl_ld_u32(v15)!=1u) goto L2;
- v5=tl_lang_int__eq__1167280e(v13,tl_ptr_add(v15,8UL));
- goto L0;
-L2:;
- v5=(u8)0u;
- goto L0;
-L0:;
- return v5;
-}
-/* <lang::option::Option<compiler::front::lex::ContextKw> as Eq>::eq<compiler::front::lex::ContextKw> */
-u8 tl_lang_option__eq__9ab6102a(u8 *p0, u8 *p1){
- u8 v5=0;
- u8 *v7=0,*v9=0,*v11=0,*v13=0,*v15=0;
- u64 v2[2];
- memset((u8*)v2,0,16u);
- tl_st_ptr((u8*)v2,p0);
- tl_st_ptr(tl_ptr_add((u8*)v2,8UL),p1);
- v7=tl_ld_ptr((u8*)v2);
- if(tl_ld_u32(v7)!=0u) goto L1;
- v9=tl_ld_ptr(tl_ptr_add((u8*)v2,8UL));
- if(tl_ld_u32(v9)!=0u) goto L1;
- v5=(u8)1u;
- goto L0;
-L1:;
- v11=tl_ld_ptr((u8*)v2);
- if(tl_ld_u32(v11)!=1u) goto L2;
- v13=tl_ptr_add(v11,4UL);
- v15=tl_ld_ptr(tl_ptr_add((u8*)v2,8UL));
- if(tl_ld_u32(v15)!=1u) goto L2;
- v5=tl_compiler_front_lex__derive_eq__0828b03d(v13,tl_ptr_add(v15,4UL));
- goto L0;
-L2:;
- v5=(u8)0u;
- goto L0;
-L0:;
- return v5;
-}
-/* <lang::option::Option<std::alloc::arena::Id<compiler::front::parse::Pat>>>::is_none<std::alloc::arena::Id<compiler::front::parse::Pat>> */
-u8 tl_lang_option__is_none__2ff821b3(u8 *p0){
+/* <lang::option::Option<std::alloc::arena::Id<compiler::front::parse::TypeAst>>>::is_none<std::alloc::arena::Id<compiler::front::parse::TypeAst>> */
+u8 tl_lang_option__is_none__0a74e094(u8 *p0){
  u8 v1=0;
  u32 v3=0;
  u8 *v5=0;
@@ -139,11 +47,12 @@ L1:;
  v1=(u8)0u;
  goto L0;
 L2:;
+ tl_a64_trap(0UL);
 L0:;
  return v1;
 }
-/* <lang::option::Option<usize>>::is_none<usize> */
-u8 tl_lang_option__is_none__3c7c19b7(u8 *p0){
+/* <lang::option::Option<std::alloc::string::String>>::is_none<std::alloc::string::String> */
+u8 tl_lang_option__is_none__22d96ec7(u8 *p0){
  u8 v1=0;
  u32 v3=0;
  u8 *v5=0;
@@ -158,6 +67,7 @@ L1:;
  v1=(u8)0u;
  goto L0;
 L2:;
+ tl_a64_trap(0UL);
 L0:;
  return v1;
 }
@@ -177,6 +87,7 @@ L1:;
  v1=(u8)0u;
  goto L0;
 L2:;
+ tl_a64_trap(0UL);
 L0:;
  return v1;
 }
@@ -196,6 +107,7 @@ L1:;
  v1=(u8)0u;
  goto L0;
 L2:;
+ tl_a64_trap(0UL);
 L0:;
  return v1;
 }

@@ -1,0 +1,9 @@
+[package]
+name = "dep"
+version = "0.1.0"
+kind = "lib"
+
+[dependencies]
+base = { path = "../base" }
+std = { path = "../../../../std" }
+lang = { path = "../../../../lang" }

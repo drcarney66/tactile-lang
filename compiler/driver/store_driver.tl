@@ -136,7 +136,7 @@ fn hash_norm_span(h: &mut Blake3Hasher, src: &[u8], lo: usize, hi: usize) {
     }
 }
 
-fn hash_hir_type(h: &mut Blake3Hasher, hir: &HirArena, tid: compiler::front::hir::HirTyId, fuel: u32)
+fn hash_hir_type(h: &mut Blake3Hasher, hir: &HirArena, tid: compiler::front::hir::HirTyId, fuel: u32) with Alloc
     decreases fuel
 {
     if fuel == 0u32 || (tid.index() as usize) >= hir.types.len() {

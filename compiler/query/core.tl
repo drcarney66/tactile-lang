@@ -15,7 +15,7 @@
 use crate::hir::{ItemId, StabilityTier, ViewVersion};
 use door::types::{Digest, FunHash, FunId, SourceSpan};
 use ir::dialect::{
-    Bin, CoreDX, CoreOp, ExtRef, ExternId, OpKey, Pt, SurfTag, TrapKind, tree_entries_sorted,
+    Bin, BitSet, CoreDX, CoreOp, ExtRef, ExternId, OpKey, Pt, SurfTag, TrapKind, tree_entries_sorted,
     tree_lookup_spec,
 };
 use ir::fun::{Block, Callee, FunArena, HeadSpec, Inst, Term as CoreTerm};
@@ -1106,11 +1106,12 @@ impl Core0View {
             let type_table_len = fun_arena.spec.types.len();
             let mut linear_type_count: usize = 0usize;
             let mut ti: usize = 0usize;
+            let linear: &BitSet = &fun_arena.spec.linear;
             while ti < type_table_len
                 invariant ti <= type_table_len && linear_type_count <= ti
                 decreases type_table_len - ti
             {
-                if fun_arena.spec.linear.test(u32::truncate(ti)) {
+                if linear.test(u32::truncate(ti)) {
                     linear_type_count += 1usize;
                 }
                 ti += 1usize;

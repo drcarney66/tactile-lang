@@ -59,7 +59,7 @@ impl<D: Dialect> Copy for Opnd<D> where D::ValX: Copy {
         match self {
             Opnd::Param(k) => Opnd::Param(*k),
             Opnd::Res(k) => Opnd::Res(*k),
-            Opnd::Lit(v) => Opnd::Lit(v.copy()),
+            Opnd::Lit(v) => Opnd::Lit(Copy::copy(v)),
         }
     }
 }
@@ -190,7 +190,7 @@ impl<D: Dialect> Inst<D> {
     /// Extracts the dialect operation `D::OpX` when `self` is `Inst::Op(op, _)`.
     pub open(pub) fn as_op(&self) -> Option<D::OpX> {
         match self {
-            Inst::Op(op, _) => Option::Some(op.copy()),
+            Inst::Op(op, _) => Option::Some(Copy::copy(op)),
             _ => Option::None,
         }
     }
@@ -844,7 +844,7 @@ impl<D: Dialect> FunArena<D> {
                 Ordering::Greater => hi = mid,
                 Ordering::Equal => {
                     let at_idx = pt.at as usize;
-                    self.blocks.entries.update(mid, |entry| {
+                    self.blocks.entries.update(mid, |entry: &mut (u32, Block<D>)| {
                         entry.1.body.update(at_idx, |pair| {
                             let old_inst = replace(&mut pair.0, inst);
                             let _ = old_inst;

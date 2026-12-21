@@ -30,9 +30,11 @@ extern void tl_lang_drop__drop__52e68d43(const u8 *p0);
 extern void tl_lang_drop__drop__537d74c1(u64 p0);
 extern void tl_lang_drop__drop__82746151(const u8 *p0);
 extern void tl_lang_drop__drop__a63edbf1(u32 p0);
+extern void tl_lang_drop__drop__bf3880b7(u8 p0);
 u64 tl_std_mem__align_of__03908c0b(void);
 u64 tl_std_mem__align_of__06c5de0f(void);
 u64 tl_std_mem__align_of__8b3f6b00(void);
+void tl_std_mem__drop__0778df31(u8 p0);
 void tl_std_mem__drop__142a497b(const u8 *p0);
 void tl_std_mem__drop__1b2d0d0d(const u8 *p0);
 void tl_std_mem__drop__4802c8b3(u64 p0);
@@ -68,6 +70,7 @@ u64 tl_std_mem__size_of__8cabc272(void);
 u64 tl_std_mem__size_of__9f40b476(void);
 u64 tl_std_mem__size_of__a44b70ff(void);
 u64 tl_std_mem__size_of__bac535b6(void);
+u64 tl_std_mem__size_of__c8350723(void);
 u64 tl_std_mem__size_of__ca8049c6(void);
 u64 tl_std_mem__size_of__d19ec326(void);
 u64 tl_std_mem__size_of__dc101bb8(void);
@@ -84,6 +87,11 @@ u64 tl_std_mem__align_of__06c5de0f(void){
 /* std::mem::align_of<bool> */
 u64 tl_std_mem__align_of__8b3f6b00(void){
  return 1UL;
+}
+/* std::mem::drop<u8> */
+void tl_std_mem__drop__0778df31(u8 p0){
+ tl_lang_drop__drop__bf3880b7(p0);
+ return;
 }
 /* std::mem::drop<std::alloc::string::String> */
 void tl_std_mem__drop__142a497b(const u8 *p0){
@@ -122,7 +130,7 @@ u64 tl_std_mem__size_of__09b9068f(void){
 }
 /* std::mem::size_of<compiler::front::parse::Item> */
 u64 tl_std_mem__size_of__0f643542(void){
- return 544UL;
+ return 552UL;
 }
 /* std::mem::size_of<compiler::obj::elf::ObjSection> */
 u64 tl_std_mem__size_of__173a5193(void){
@@ -206,7 +214,7 @@ u64 tl_std_mem__size_of__73e0a166(void){
 }
 /* std::mem::size_of<compiler::driver::a64_mono::MonoExtraFile> */
 u64 tl_std_mem__size_of__76562c13(void){
- return 384UL;
+ return 432UL;
 }
 /* std::mem::size_of<compiler::front::parse::Block> */
 u64 tl_std_mem__size_of__7aa47cb6(void){
@@ -226,7 +234,7 @@ u64 tl_std_mem__size_of__8cabc272(void){
 }
 /* std::mem::size_of<compiler::driver::workspace::CratePlanNode> */
 u64 tl_std_mem__size_of__9f40b476(void){
- return 608UL;
+ return 640UL;
 }
 /* std::mem::size_of<compiler::front::parse::TupleFieldAst> */
 u64 tl_std_mem__size_of__a44b70ff(void){
@@ -236,13 +244,17 @@ u64 tl_std_mem__size_of__a44b70ff(void){
 u64 tl_std_mem__size_of__bac535b6(void){
  return 288UL;
 }
+/* std::mem::size_of<compiler::driver::workspace::LoadedFile> */
+u64 tl_std_mem__size_of__c8350723(void){
+ return 248UL;
+}
 /* std::mem::size_of<compiler::front::parse::Pat> */
 u64 tl_std_mem__size_of__ca8049c6(void){
  return 256UL;
 }
 /* std::mem::size_of<compiler::driver::workspace::LoadedCrate> */
 u64 tl_std_mem__size_of__d19ec326(void){
- return 968UL;
+ return 1016UL;
 }
 /* std::mem::size_of<compiler::front::parse::Clause> */
 u64 tl_std_mem__size_of__dc101bb8(void){

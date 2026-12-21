@@ -536,6 +536,17 @@ private theorem nat_xor_one_invol {cc : Nat} (h : cc < 14) : Nat.xor (Nat.xor cc
   if Nat.beq r 31 then { s with sp := v }
   else { s with regs := s.regs.putDepth 2 r v }
 
+/-- Linux and macOS enable EL0 SP alignment checking: a load or store based on `sp` faults
+    unless `sp % 16 = 0`. -/
+@[inline] def a64SpMisaligned (s : ExeState) (rn : Nat) : Bool :=
+  Nat.beq rn 31 && !(Nat.beq (s.sp % 16) 0)
+
+/-- A store to `[addr, addr + sz)` is modelled only inside the stack
+    `[stackBase, stackBase + stackLen)`.  `load` maps the code segment alone, below the guard, and
+    `ExeState` records no writable mapping elsewhere, so every other store faults. -/
+@[inline] def exeStackWritable (s : ExeState) (addr sz : Nat) : Bool :=
+  Nat.ble s.stackBase addr && Nat.ble (addr + sz) (s.stackBase + s.stackLen)
+
 /-- Write one byte into a `ByteMap` (on `.bytes` uses fixed-depth `Radix.putDepth`). -/
 def byteMapPutByte (m : ByteMap) (addr : Nat) (b : UInt8) : ByteMap :=
   match m with
@@ -588,7 +599,8 @@ def a64StepInsn (s : ExeState) (insn : A64Insn) : ExeState :=
   | .Ret =>
     let lr := a64RegGet s.regs A64_LR
     if Nat.beq lr 0 then { s with pc := 0, status := .Returned }
-    else { s with pc := lr }
+    else if Nat.beq (lr % 4) 0 then { s with pc := lr }
+    else { s with status := .Fault }
   | .Svc _ =>
     { s with status := .Fault }
   | .Brk imm16 =>
@@ -603,7 +615,8 @@ def a64StepInsn (s : ExeState) (insn : A64Insn) : ExeState :=
     | none     => { s with status := .Fault }
   | .Blr rn =>
     let tgt := a64RegGet s.regs rn
-    { s with regs := a64RegSet s.regs A64_LR (s.pc + 4), pc := tgt }
+    if Nat.beq (tgt % 4) 0 then { s with regs := a64RegSet s.regs A64_LR (s.pc + 4), pc := tgt }
+    else { s with status := .Fault }
   | .BCond cond relWords =>
     let n := a64RegGet s.regs A64_N
     let z := a64RegGet s.regs A64_Z
@@ -651,20 +664,24 @@ def a64StepInsn (s : ExeState) (insn : A64Insn) : ExeState :=
     { s with regs := a64SetFlags (a64RegSet s.regs rd res) n z c v, pc := s.pc + 4 }
   | .LdrUoff w rt rn byteOff =>
     let addr := a64RegOrSpGet s rn + byteOff
-    if exeInGuard s addr w.byteSize then { s with status := .Exhausted }
+    if a64SpMisaligned s rn then { s with status := .Fault }
+    else if exeInGuard s addr w.byteSize then { s with status := .Exhausted }
     else
       match readWordBytes s.mem addr w with
       | none   => { s with status := .Fault }
       | some v => { s with regs := a64RegSet s.regs rt (v % w.modulus), pc := s.pc + 4 }
   | .StrUoff w rt rn byteOff =>
     let addr := a64RegOrSpGet s rn + byteOff
-    if exeInGuard s addr w.byteSize then { s with status := .Exhausted }
-    else
+    if a64SpMisaligned s rn then { s with status := .Fault }
+    else if exeInGuard s addr w.byteSize then { s with status := .Exhausted }
+    else if exeStackWritable s addr w.byteSize then
       { s with mem := writeWordBytes s.mem addr w (a64RegGet s.regs rt), pc := s.pc + 4 }
+    else { s with status := .Fault }
   | .LdrReg w rt rn rm scaled =>
     let sh := if scaled then (match w with | .W64 => 3 | .W32 => 2 | .W16 => 1 | .W8 => 0) else 0
     let addr := a64RegOrSpGet s rn + Nat.shiftLeft (a64RegGet s.regs rm) sh
-    if exeInGuard s addr w.byteSize then { s with status := .Exhausted }
+    if a64SpMisaligned s rn then { s with status := .Fault }
+    else if exeInGuard s addr w.byteSize then { s with status := .Exhausted }
     else
       match readWordBytes s.mem addr w with
       | none   => { s with status := .Fault }
@@ -672,9 +689,11 @@ def a64StepInsn (s : ExeState) (insn : A64Insn) : ExeState :=
   | .StrReg w rt rn rm scaled =>
     let sh := if scaled then (match w with | .W64 => 3 | .W32 => 2 | .W16 => 1 | .W8 => 0) else 0
     let addr := a64RegOrSpGet s rn + Nat.shiftLeft (a64RegGet s.regs rm) sh
-    if exeInGuard s addr w.byteSize then { s with status := .Exhausted }
-    else
+    if a64SpMisaligned s rn then { s with status := .Fault }
+    else if exeInGuard s addr w.byteSize then { s with status := .Exhausted }
+    else if exeStackWritable s addr w.byteSize then
       { s with mem := writeWordBytes s.mem addr w (a64RegGet s.regs rt), pc := s.pc + 4 }
+    else { s with status := .Fault }
   | .Stp w rt1 rt2 rn imm7 mode =>
     let step : Int := (w.byteSize : Int)
     let offBytes : Int := imm7 * step
@@ -684,13 +703,15 @@ def a64StepInsn (s : ExeState) (insn : A64Insn) : ExeState :=
     if addrInt < 0 || (!Nat.beq mode 0 && wbInt < 0) then { s with status := .Fault }
     else
       let addr := addrInt.toNat
-      if exeInGuard s addr (w.byteSize * 2) then { s with status := .Exhausted }
-      else
+      if a64SpMisaligned s rn then { s with status := .Fault }
+      else if exeInGuard s addr (w.byteSize * 2) then { s with status := .Exhausted }
+      else if exeStackWritable s addr (w.byteSize * 2) then
         let m1 := writeWordBytes s.mem addr w (a64RegGet s.regs rt1)
         let m2 := writeWordBytes m1 (addr + w.byteSize) w (a64RegGet s.regs rt2)
         let s1 := { s with mem := m2 }
         let s2 := if Nat.beq mode 0 then s1 else a64SetRegOrSp s1 rn (wbInt.toNat % W.W64.modulus)
         { s2 with pc := s.pc + 4 }
+      else { s with status := .Fault }
   | .Ldp w rt1 rt2 rn imm7 mode =>
     let step : Int := (w.byteSize : Int)
     let offBytes : Int := imm7 * step
@@ -700,7 +721,8 @@ def a64StepInsn (s : ExeState) (insn : A64Insn) : ExeState :=
     if addrInt < 0 || (!Nat.beq mode 0 && wbInt < 0) then { s with status := .Fault }
     else
       let addr := addrInt.toNat
-      if exeInGuard s addr (w.byteSize * 2) then { s with status := .Exhausted }
+      if a64SpMisaligned s rn then { s with status := .Fault }
+      else if exeInGuard s addr (w.byteSize * 2) then { s with status := .Exhausted }
       else
         match readWordBytes s.mem addr w, readWordBytes s.mem (addr + w.byteSize) w with
         | some v1, some v2 =>
@@ -3795,16 +3817,19 @@ private theorem a64BridgeStepInst_sound {Wo : Oracle} {X : Exts}
                                       exeInGuard_slice_elem (exeInGuard_false_of_disj hNoG) hInB
                                     have hReadElem : readWordBytes s.mem (ptr + 4 * idx) .W32 = some (xs.get ⟨idx, hInB⟩).toNat :=
                                       hLd.2 idx hInB
+                                    have hSpOk : a64SpMisaligned s rn = false := by
+                                      unfold a64SpMisaligned; rw [hRnNe31]; rfl
                                     have hStepEq : a64StepInsn s (.LdrReg .W32 rt rn rm true) =
                                         { s with regs := a64RegSet s.regs rt ((xs.get ⟨idx, hInB⟩).toNat % W.W32.modulus), pc := s.pc + 4 } := by
                                       unfold a64StepInsn
-                                      change (if exeInGuard s (a64RegOrSpGet s rn + Nat.shiftLeft (a64RegGet s.regs rm) 2) 4 = true then
+                                      change (if a64SpMisaligned s rn = true then { s with status := .Fault }
+                                              else if exeInGuard s (a64RegOrSpGet s rn + Nat.shiftLeft (a64RegGet s.regs rm) 2) 4 = true then
                                                 { s with status := .Exhausted }
                                               else
                                                 match readWordBytes s.mem (a64RegOrSpGet s rn + Nat.shiftLeft (a64RegGet s.regs rm) 2) .W32 with
                                                 | none => { s with status := .Fault }
                                                 | some v => { s with regs := a64RegSet s.regs rt (v % W.W32.modulus), pc := s.pc + 4 }) = _
-                                      rw [hAddrEq, hNoGuardElem, hReadElem]; rfl
+                                      rw [hSpOk, hAddrEq, hNoGuardElem, hReadElem]; rfl
                                     refine Or.inl ⟨by rw [hStepEq], by rw [hStepEq], by rw [hStepEq], by rw [hStepEq], by rw [hStepEq],
                                       by rw [hStepEq], by rw [hStepEq], ?_,
                                       append_reg_lt (clobberLocs_reg_lt hRegLt) (fun r0 h => by injection h with h; subst h; exact hrt19),
@@ -3868,16 +3893,19 @@ private theorem a64BridgeStepInst_sound {Wo : Oracle} {X : Exts}
                                     exeInGuard_slice_elem (exeInGuard_false_of_disj hNoG) hInB
                                   have hReadElem : readWordBytes s.mem (ptr + 4 * idx) .W32 = some (xs.get ⟨idx, hInB⟩).toNat :=
                                     hLd.2 idx hInB
+                                  have hSpOk : a64SpMisaligned s rn = false := by
+                                    unfold a64SpMisaligned; rw [hRnNe31]; rfl
                                   have hStepEq : a64StepInsn s (.LdrUoff .W32 rt rn byteOff) =
                                       { s with regs := a64RegSet s.regs rt ((xs.get ⟨idx, hInB⟩).toNat % W.W32.modulus), pc := s.pc + 4 } := by
                                     unfold a64StepInsn
-                                    change (if exeInGuard s (a64RegOrSpGet s rn + byteOff) 4 = true then
+                                    change (if a64SpMisaligned s rn = true then { s with status := .Fault }
+                                            else if exeInGuard s (a64RegOrSpGet s rn + byteOff) 4 = true then
                                               { s with status := .Exhausted }
                                             else
                                               match readWordBytes s.mem (a64RegOrSpGet s rn + byteOff) .W32 with
                                               | none => { s with status := .Fault }
                                               | some v => { s with regs := a64RegSet s.regs rt (v % W.W32.modulus), pc := s.pc + 4 }) = _
-                                    rw [hAddrEq, hNoGuardElem, hReadElem]; rfl
+                                    rw [hSpOk, hAddrEq, hNoGuardElem, hReadElem]; rfl
                                   refine Or.inl ⟨by rw [hStepEq], by rw [hStepEq], by rw [hStepEq], by rw [hStepEq], by rw [hStepEq],
                                     by rw [hStepEq], by rw [hStepEq], ?_,
                                     append_reg_lt (clobberLocs_reg_lt hRegLt) (fun r0 h => by injection h with h; subst h; exact hrt19),

@@ -4,11 +4,6 @@
 //! Machine-safety proving and concrete refutation now live strictly on `Core0`
 //! (`compiler::model::core_safety`); zero HIR expression refuter code remains here.
 
-use compiler::front::lex::Span;
-use compiler::front::parse::{
-    AstArena, AttrArgAst, AttrAst, DeclIdent, ExprKind, Item, ItemKind, LitAst, PathSegKind,
-    RetTypeAst, TypeId, TypeKind,
-};
 use door::types::SourceSpan;
 use lang::bool::bool;
 use lang::cmp::Eq;
@@ -19,16 +14,17 @@ use lang::option::Option;
 use lang::result::Result;
 use lang::str::str;
 use std::alloc::alloc::Alloc;
-use std::alloc::arena::{Id, IdRange};
 use std::alloc::string::String;
 use std::alloc::vec::Vec;
 use std::clone::Clone;
 use term::names::{Name, NameComponent};
 
-// ---- User-Crate `#[kernel("...")]` Ghost Function Extraction ----------------------------------------
+// ---- User-Crate `#[kernel("...")]` Bindings ----------------------------------------------------------
 
-/// Extracted user-crate `#[kernel("<lean_name>")]` ghost function binding.
+/// User-crate `#[kernel("<lean_name>")]` ghost function binding.
 pub struct KernelFnBinding {
+    /// `ExtRef` identity of the ghost function in Core0 (its `FunId`).
+    pub ext_raw: u64,
     /// Tactile-side function identifier.
     pub tl_name: String,
     /// Target Lean 4 constant name extracted from `#[kernel("<lean_name>")]`.
@@ -42,297 +38,9 @@ pub struct KernelFnBinding {
 impl Drop for KernelFnBinding {
     effect E = Alloc;
     fn drop(self) with Alloc {
-        let KernelFnBinding { tl_name, lean_name, param_tys, ret_ty } = self;
+        let KernelFnBinding { ext_raw: _, tl_name, lean_name, param_tys, ret_ty } = self;
         let _ = (tl_name, lean_name, param_tys, ret_ty);
     }
-}
-
-fn is_ascii_ws(b: u8) -> bool {
-    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
-}
-
-fn slice_span_trimmed(src: &str, sp: Span) -> String with Alloc {
-    let bs = src.as_bytes();
-    let mut lo = sp.lo as usize;
-    let mut hi = sp.hi as usize;
-    if lo >= hi || hi > bs.len() {
-        return String::new();
-    }
-    while lo < hi && is_ascii_ws(bs[lo])
-        decreases hi - lo
-    {
-        lo += 1usize;
-    }
-    while hi > lo && is_ascii_ws(bs[hi - 1usize])
-        decreases hi - lo
-    {
-        hi -= 1usize;
-    }
-    if lo >= hi {
-        return String::new();
-    }
-    let mut out: Vec<u8> = Vec::with_capacity(hi - lo);
-    out.extend_from_slice(bs.sub_slice(lo, hi));
-    match String::from_utf8(out) {
-        Result::Ok(s) => s,
-        Result::Err(_) => String::new(),
-    }
-}
-
-fn strip_raw_ident_prefix(s: String) -> String with Alloc {
-    let bs = s.as_bytes();
-    if bs.len() >= 2usize && bs[0usize] == b'r' && bs[1usize] == b'#' {
-        let mut out: Vec<u8> = Vec::with_capacity(bs.len() - 2usize);
-        out.extend_from_slice(bs.sub_slice(2usize, bs.len()));
-        match String::from_utf8(out) {
-            Result::Ok(t) => t,
-            Result::Err(_) => s,
-        }
-    } else {
-        s
-    }
-}
-
-fn unquote_attr_str_lit(src: &str, sp: Span) -> String with Alloc {
-    let bs = src.as_bytes();
-    let lo = sp.lo as usize;
-    let hi = sp.hi as usize;
-    if lo + 2usize > hi || hi > bs.len() {
-        return String::new();
-    }
-    // Raw string literal: r#"..."#
-    if bs[lo] == b'r' {
-        let mut p = lo + 1usize;
-        while p < hi && bs[p] == b'#'
-            decreases hi - p
-        {
-            p += 1usize;
-        }
-        let hashes = p - (lo + 1usize);
-        if p < hi && bs[p] == b'"' && hi >= p + 2usize + hashes {
-            let mut out: Vec<u8> = Vec::with_capacity(hi - (p + 2usize + hashes));
-            out.extend_from_slice(bs.sub_slice(p + 1usize, hi - 1usize - hashes));
-            return match String::from_utf8(out) {
-                Result::Ok(s) => s,
-                Result::Err(_) => String::new(),
-            };
-        }
-        return String::new();
-    }
-    // Ordinary "..." string literal
-    if bs[lo] != b'"' || bs[hi - 1usize] != b'"' {
-        return slice_span_trimmed(src, sp);
-    }
-    let mut out = String::with_capacity(hi - lo);
-    let mut i = lo + 1usize;
-    let end = hi - 1usize;
-    while i < end
-        decreases end - i
-    {
-        if bs[i] == b'\\' && i + 1usize < end {
-            let nx = bs[i + 1usize];
-            if nx == b'n' {
-                out.push('\n');
-            } else if nx == b't' {
-                out.push('\t');
-            } else if nx == b'r' {
-                out.push('\r');
-            } else if nx == b'\\' {
-                out.push('\\');
-            } else if nx == b'"' {
-                out.push('"');
-            } else if nx == b'0' {
-                out.push('\0');
-            } else {
-                out.push(nx as char);
-            }
-            i += 2usize;
-        } else {
-            out.push(bs[i] as char);
-            i += 1usize;
-        }
-    }
-    out
-}
-
-fn extract_kernel_attr_lean_name(
-    src: &str,
-    ast: &AstArena,
-    attrs: IdRange<AttrAst>,
-) -> Option<String> with Alloc {
-    for i in 0u32..attrs.len() {
-        let aid = attrs.at(i);
-        let Option::Some(attr) = ast.attrs.get(aid) else {
-            continue;
-        };
-        if attr.path.segs.len() == 0usize {
-            continue;
-        }
-        let last_seg = attr.path.segs[attr.path.segs.len() - 1usize];
-        let is_kernel = match last_seg {
-            PathSegKind::Ident(sp) => slice_span_trimmed(src, sp).as_str() == "kernel",
-            _ => false,
-        };
-        if !is_kernel {
-            continue;
-        }
-        let Option::Some(args) = &attr.args else {
-            continue;
-        };
-        if args.len() == 0usize {
-            continue;
-        }
-        if let AttrArgAst::Pos(eid) = &args[0usize] {
-            if let Option::Some(ex) = ast.exprs.get(*eid) {
-                let lean_name = match &ex.kind {
-                    ExprKind::Lit(LitAst::Str(sp)) => unquote_attr_str_lit(src, *sp),
-                    ExprKind::Lit(LitAst::RawStr { span, .. }) => unquote_attr_str_lit(src, *span),
-                    _ => String::new(),
-                };
-                if !lean_name.is_empty() {
-                    return Option::Some(lean_name);
-                }
-            }
-        }
-    }
-    Option::None
-}
-
-fn tl_elem_ty_to_lean_name(raw: &str) -> String with Alloc {
-    if raw == "u64" {
-        String::from_str("UInt64")
-    } else if raw == "u32" {
-        String::from_str("UInt32")
-    } else if raw == "u16" {
-        String::from_str("UInt16")
-    } else if raw == "u8" {
-        String::from_str("UInt8")
-    } else if raw == "usize" || raw == "Nat" {
-        String::from_str("Nat")
-    } else if raw == "i64" || raw == "isize" {
-        String::from_str("Int64")
-    } else if raw == "i32" {
-        String::from_str("Int32")
-    } else if raw == "bool" {
-        String::from_str("Bool")
-    } else if raw == "()" {
-        String::from_str("Unit")
-    } else {
-        String::from_str(raw)
-    }
-}
-
-fn ast_elem_type_to_lean_name(src: &str, ast: &AstArena, tid: TypeId) -> String with Alloc {
-    let Option::Some(ty) = ast.types.get(tid) else {
-        return String::from_str("Unit");
-    };
-    let raw = slice_span_trimmed(src, ty.span);
-    tl_elem_ty_to_lean_name(raw.as_str())
-}
-
-fn ast_type_to_string(src: &str, ast: &AstArena, tid: TypeId) -> String with Alloc {
-    let Option::Some(ty) = ast.types.get(tid) else {
-        return String::from_str("()");
-    };
-    match &ty.kind {
-        TypeKind::Tuple(elems) => {
-            if elems.len() == 0usize {
-                return String::from_str("()");
-            }
-        }
-        TypeKind::Ref { inner, .. } => {
-            if let Option::Some(in_ty) = ast.types.get(*inner) {
-                if let TypeKind::Slice(elem) = &in_ty.kind {
-                    let elem_lean = ast_elem_type_to_lean_name(src, ast, *elem);
-                    let mut out = String::from_str("List ");
-                    out.push_str(elem_lean.as_str());
-                    return out;
-                }
-            }
-        }
-        TypeKind::Slice(elem) => {
-            let elem_lean = ast_elem_type_to_lean_name(src, ast, *elem);
-            let mut out = String::from_str("List ");
-            out.push_str(elem_lean.as_str());
-            return out;
-        }
-        _ => {}
-    }
-    let s = slice_span_trimmed(src, ty.span);
-    if s.is_empty() {
-        String::from_str("()")
-    } else if s.as_str() == "usize" {
-        String::from_str("Nat")
-    } else {
-        s
-    }
-}
-
-fn ast_ret_type_to_string(
-    src: &str,
-    ast: &AstArena,
-    ret: &Option<RetTypeAst>,
-) -> String with Alloc {
-    match ret {
-        Option::None => String::from_str("()"),
-        Option::Some(RetTypeAst::Unnamed(tid)) => ast_type_to_string(src, ast, *tid),
-        Option::Some(RetTypeAst::Named(parts, _)) => {
-            if parts.len() == 0usize {
-                String::from_str("()")
-            } else if parts.len() == 1usize {
-                ast_type_to_string(src, ast, parts[0usize].ty)
-            } else {
-                let mut out = String::from_str("(");
-                for pi in 0usize..parts.len() {
-                    if pi > 0usize {
-                        out.push_str(", ");
-                    }
-                    let ps = ast_type_to_string(src, ast, parts[pi].ty);
-                    out.push_str(ps.as_str());
-                }
-                out.push(')');
-                out
-            }
-        }
-    }
-}
-
-/// Scans `ast` for every `ItemKind::Fn` carrying a `#[kernel("<lean_name>")]` attribute and
-/// returns its Tactile name, Lean constant name, parameter types, and return type.
-pub fn collect_kernel_fn_bindings(src: &str, ast: &AstArena) -> Vec<KernelFnBinding> with Alloc {
-    let mut out: Vec<KernelFnBinding> = Vec::new();
-    for ii in 0usize..ast.items.len() {
-        let iid = Id::<Item>::from_raw(u32::truncate(ii));
-        let Option::Some(it) = ast.items.get(iid) else {
-            continue;
-        };
-        if it.span.file.index() != 0u32 {
-            continue;
-        }
-        if let ItemKind::Fn(fn_item) = &it.kind {
-            if let Option::Some(lean_name) = extract_kernel_attr_lean_name(src, ast, it.meta.attrs) {
-                let DeclIdent::Ident(name_sp) = fn_item.name else {
-                    continue;
-                };
-                let tl_name = strip_raw_ident_prefix(slice_span_trimmed(src, name_sp));
-                if tl_name.is_empty() {
-                    continue;
-                }
-                let mut param_tys: Vec<String> = Vec::with_capacity(fn_item.params.params.len());
-                for pi in 0usize..fn_item.params.params.len() {
-                    param_tys.push(ast_type_to_string(src, ast, fn_item.params.params[pi].ty));
-                }
-                let ret_ty = ast_ret_type_to_string(src, ast, &fn_item.tail.ret);
-                out.push(KernelFnBinding {
-                    tl_name,
-                    lean_name,
-                    param_tys,
-                    ret_ty,
-                });
-            }
-        }
-    }
-    out
 }
 
 // ---- Structured Soundness Refutation & Proof Telemetry Records --------------------------------------
@@ -666,6 +374,44 @@ fn emit_branch_eq_chain(out: &mut String, neg_count: usize, pos_idx: Option<usiz
     out.push_str(acc.as_str());
 }
 
+/// `first` alternatives closing `UInt64` order and equality goals left after splitting every branch
+/// of a certificate definition and of the spec (no `omega`/`simp`).
+pub fn push_order_closers(out: &mut String, indent: &str) with Alloc {
+    push_order_closer(out, indent, "rfl");
+    push_order_closer(out, indent, "assumption");
+    push_order_closer(out, indent, "exact UInt64.le_refl _");
+    push_order_closer(out, indent, "exact UInt64.le_of_lt (by assumption)");
+    push_order_closer(out, indent, "exact UInt64.not_lt.mp (by assumption)");
+    push_order_closer(out, indent, "exact Nat.le_refl _");
+    for x in 0usize..3usize {
+        for y in 0usize..3usize {
+            let mut c = String::from_str("exact UInt64.le_antisymm ");
+            c.push_str(le_side(x));
+            c.push(' ');
+            c.push_str(le_side(y));
+            push_order_closer(out, indent, c.as_str());
+        }
+    }
+}
+
+/// A proof of `a <= b` from a hypothesis `a <= b`, `a < b` or `not (b < a)`.
+fn le_side(k: usize) -> &str {
+    if k == 0usize {
+        "(by assumption)"
+    } else if k == 1usize {
+        "(UInt64.le_of_lt (by assumption))"
+    } else {
+        "(UInt64.not_lt.mp (by assumption))"
+    }
+}
+
+fn push_order_closer(out: &mut String, indent: &str, tactic: &str) with Alloc {
+    out.push_str(indent);
+    out.push_str("  | ");
+    out.push_str(tactic);
+    out.push('\n');
+}
+
 fn emit_branch_cases_lean(
     out: &mut String,
     branches: &[TactileBranchGuard],
@@ -817,7 +563,8 @@ pub fn synthesize_tactile_contract_proof_lean(meta: &TactileLoopProofMeta) -> Op
             out.push_str(rn);
             out.push_str(" = ");
             out.push_str(spec_app.as_str());
-            out.push_str(" :=\n");
+            // The first proof follows the code's branches; the second splits code and spec alike.
+            out.push_str(" := by\n  first\n  | exact (\n");
             emit_branch_cases_lean(
                 &mut out,
                 meta.branches.as_slice(),
@@ -825,9 +572,19 @@ pub fn synthesize_tactile_contract_proof_lean(meta: &TactileLoopProofMeta) -> Op
                 core_app.as_str(),
                 spec_app.as_str(),
                 0usize,
-                2usize,
+                6usize,
             );
-            out.push('\n');
+            out.push_str(")\n  | (show ");
+            out.push_str(core_app.as_str());
+            out.push_str(" = ");
+            out.push_str(spec_app.as_str());
+            out.push_str("\n     (try unfold ");
+            out.push_str(pfx);
+            out.push_str("_coreSym); (try unfold ");
+            out.push_str(meta.kernel_top_const.as_str());
+            out.push_str("); (repeat' split)\n     all_goals first\n");
+            push_order_closers(&mut out, "     ");
+            out.push_str("     )\n\n");
             Option::Some(out)
         }
         TactileContractProofKind::CountedWhileLoop => {

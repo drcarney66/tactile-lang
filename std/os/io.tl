@@ -519,7 +519,7 @@ pub fn read_exact(fd: Fd, buf: &mut [u8]) -> (r: Result<(), OsError>) with World
     while off < total
         invariant off <= total && buf.len() == total
     {
-        let step = buf.split_at_mut(off, |_done, rem| read(fd, rem));
+        let step: Result<usize, OsError> = buf.split_at_mut(off, |_done, rem| read(fd, rem));
         match step {
             Result::Ok(0usize) => return Result::Err(OsError::from_errno(EIO)),
             Result::Ok(n) => off += n,

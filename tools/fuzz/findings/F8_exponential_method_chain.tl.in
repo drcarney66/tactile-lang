@@ -1,0 +1,10 @@
+// x86-m1 818c770 and core0-verification adae352 (C build): compile time grows about 4x per added link of this chain: 10 links
+// 0.2 s, 12 links 2.5 s, 14 links (this file) over 20 s on the C path.
+use lang::int::{i8, u8};
+fn f(p: i8) -> i8 {
+    ((((((((((((((((((((((((((((p).wrapping_mul(31i8)).wrapping_add(i8::truncate(p))).wrapping_mul(31i8)).wrapping_add(i8::truncate(p))).wrapping_mul(31i8)).wrapping_add(i8::truncate(p))).wrapping_mul(31i8)).wrapping_add(i8::truncate(p))).wrapping_mul(31i8)).wrapping_add(i8::truncate(p))).wrapping_mul(31i8)).wrapping_add(i8::truncate(p))).wrapping_mul(31i8)).wrapping_add(i8::truncate(p))).wrapping_mul(31i8)).wrapping_add(i8::truncate(p))).wrapping_mul(31i8)).wrapping_add(i8::truncate(p))).wrapping_mul(31i8)).wrapping_add(i8::truncate(p))).wrapping_mul(31i8)).wrapping_add(i8::truncate(p))).wrapping_mul(31i8)).wrapping_add(i8::truncate(p))).wrapping_mul(31i8)).wrapping_add(i8::truncate(p))).wrapping_mul(31i8)).wrapping_add(i8::truncate(p))
+}
+pub fn main() -> u8 {
+    if f(0i8) != 0i8 { return 1u8; }
+    0u8
+}

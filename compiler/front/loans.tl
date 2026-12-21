@@ -22,13 +22,13 @@
 
 use crate::lex::Span;
 use crate::parse::{
-    ArmBody, AstArena, AstFile, BlockId, BoundAst, ClosureBody, EffectMemberKind, EnumItem, ExprId,
+    ArmBody, AstArena, AstFile, BlockId, BoundAst, ClosureBody, DeclIdent, EffectMemberKind, EnumItem, ExprId,
     ExprKind, FieldDeclAst, FieldInitAst, FieldPatAst, FnItem, GenericArgAst, GenericParamAst,
     ImplMemberKind, ItemId, ItemKind, LoanListAst, MatchArm, ParamsAst, PatElem, PatId, PatKind,
-    PathSegKind, StmtKind, StructBodyAst, TraitMemberKind, TypeId, TypeKind, TypePathAst, UnOp,
+    PathSegKind, SpliceAst, StmtKind, StructBodyAst, TraitMemberKind, TypeId, TypeKind, TypePathAst, UnOp,
     WherePredAst,
 };
-use crate::resolve::{DefId, LocalId, ResolveMap, Resolution};
+use crate::resolve::{DefId, DefKind, LocalId, ResolveMap, Resolution};
 use crate::types::{GenericArgTy, TyId, TyKind, TypeTable};
 use derive::copy::derive;
 use door::types::{DiagSeverity, Digest, DoorDiag, SourceSpan};
@@ -543,6 +543,42 @@ impl LoanSet {
     }
 }
 
+/// The loans of `own`, an `impl` method's signature, that a generic caller also gives a result of
+/// `of`, the trait's method. A by-value operand there is lent as what it carries, reference or not.
+fn lent_as_trait(own: &LoanSet, of: &FnLoanSig) -> LoanSet with Alloc {
+    let mut out = LoanSet::static_empty();
+    let atoms = own.as_slice();
+    for i in 0usize..atoms.len() {
+        let mut ok = of.return_loans.contains(atoms[i]);
+        if let LoanAtom::ParamRef(p) = atoms[i] {
+            let pu = p as usize;
+            if !ok && pu < of.param_contribs.len() && !of.param_contribs[pu].includes_referent {
+                ok = of.return_loans.contains(LoanAtom::ParamCarried(p));
+            }
+        }
+        if ok {
+            out.insert(atoms[i]);
+        }
+    }
+    out
+}
+
+/// Whether `set` holds a parameter loan that `allowed` lacks.
+fn has_disallowed_param(set: &LoanSet, allowed: &LoanSet) -> bool {
+    let atoms = set.as_slice();
+    for i in 0usize..atoms.len() {
+        let found = match atoms[i] {
+            LoanAtom::Local(_) => false,
+            LoanAtom::ParamRef(p) if p >= CLOSURE_PARAM_ATOMS => false,
+            a => !allowed.contains(a),
+        };
+        if found {
+            return true;
+        }
+    }
+    false
+}
+
 // ---- Fallback Lifetime Graph, Loan Constraints & Solver Output --------------------------------------
 
 /// Origin metadata recorded for each local `LoanId` (used by `borrow.tl` to detect conflicts).
@@ -576,6 +612,9 @@ pub enum LoanConstraint {
     /// Verifies that returned value's loan set is contained within the signature's declared/default
     /// return loan set (and never leaks a `LoanAtom::Local(_)` out of the function).
     ReturnCheck { actual: LoanVarId, span: Span },
+    /// A borrow or store whose place the check cannot name: refused, a store only when `stored`
+    /// holds a loan other than `own`, what a closure or handler parameter itself lends.
+    Unplaced { stored: Option<LoanVarId>, own: Option<LoanAtom>, span: Span },
 }
 
 /// Resolved loan signature for one function, method, or effect operation.
@@ -589,6 +628,8 @@ pub struct FnLoanSig {
     pub return_loans: LoanSet,
     /// Per-parameter loan contribution metadata.
     pub param_contribs: Vec<ParamLoanContribution>,
+    /// Parameters that hold a reference only through a type parameter.
+    pub generic_params: Vec<bool>,
 }
 
 impl FnLoanSig {
@@ -598,12 +639,17 @@ impl FnLoanSig {
         for i in 0usize..self.param_contribs.len() {
             contribs.push(self.param_contribs[i]);
         }
+        let mut muts: Vec<bool> = Vec::with_capacity(self.generic_params.len());
+        for i in 0usize..self.generic_params.len() {
+            muts.push(self.generic_params[i]);
+        }
         FnLoanSig {
             def: self.def,
             has_explicit_from: self.has_explicit_from,
             returns_loans: self.returns_loans,
             return_loans: self.return_loans.clone_set(),
             param_contribs: contribs,
+            generic_params: muts,
         }
     }
 }
@@ -629,14 +675,46 @@ pub struct ExternOwnershipMap {
     pub fn_self_passing: HashMap<DefId, ParamPassing>,
     /// External function/method `FnLoanSig` summaries.
     pub fn_loan_sigs: HashMap<DefId, FnLoanSig>,
+    /// External methods whose `from` clause lends only what `self` carries.
+    pub fn_carried_only: HashMap<DefId, bool>,
     /// Resolved `DefId` of the `#[lang("copy")]` trait when known.
     pub copy_trait_def: Option<DefId>,
+    /// External functions and methods: bit `i` is set when parameter `i` (not counting `self`) is
+    /// a type parameter bounded by `FnOnce` alone, so a closure that moves a capture may go there.
+    pub fn_once_args: HashMap<DefId, u64>,
+    /// As `fn_once_args`, for the parameters bounded by `FnMut` and not `Fn`, so a closure that
+    /// writes a capture may go there.
+    pub fn_mut_args: HashMap<DefId, u64>,
+}
+
+/// Whether the `Self` type of an `impl` fixes one of its type arguments (`W<u32>`, `W<Vec<T>>`):
+/// an `impl Copy` for it then says nothing about the other instances.
+pub fn impl_self_fixes_args(self_ty: TypeId, ast: &AstArena, res_map: &ResolveMap) -> bool {
+    let Option::Some(t) = ast.types.get(self_ty) else { return false; };
+    let TypeKind::Path { path, .. } = &t.kind else { return false; };
+    for i in 0usize..path.segs.len() {
+        let Option::Some(args) = &path.segs[i].args else { continue; };
+        for a in 0usize..args.len() {
+            let GenericArgAst::TypeOrRow(tys, _) = &args[a] else { continue; };
+            for k in 0usize..tys.len() {
+                match res_map.type_res.get(&tys[k]) {
+                    Option::Some(Resolution::Def(kind, _)) => {
+                        if *kind != DefKind::GenericTypeParam && *kind != DefKind::GenericConstParam {
+                            return true;
+                        }
+                    }
+                    _ => return true,
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Checks whether generic parameters or `where` predicates of an `impl Copy` constrain any type
 /// parameter with a trait bound (indicating conditional `impl<T: Copy> Copy for Adt<T>` rather
 /// than an unconditional handle `impl<T> Copy for Id<T>`).
-fn impl_has_conditional_copy_bound(
+pub fn impl_has_conditional_copy_bound(
     generics: &[GenericParamAst],
     where_preds: &[WherePredAst],
 ) -> bool {
@@ -686,7 +764,10 @@ impl ExternOwnershipMap {
             static_effect_defs: HashMap::new(),
             fn_self_passing: HashMap::new(),
             fn_loan_sigs: HashMap::new(),
+            fn_carried_only: HashMap::new(),
             copy_trait_def: Option::None,
+            fn_once_args: HashMap::new(),
+            fn_mut_args: HashMap::new(),
         }
     }
 
@@ -831,7 +912,7 @@ impl ExternOwnershipMap {
                                         if impl_has_conditional_copy_bound(
                                             im.generics.as_slice(),
                                             im.where_preds.as_slice(),
-                                        ) {
+                                        ) || impl_self_fixes_args(im.self_ty, ast, res_map) {
                                             let _ = explicit_cond_copy.insert(*sd, true);
                                         } else {
                                             let _ = explicit_uncond_copy.insert(*sd, true);
@@ -876,6 +957,9 @@ impl ExternOwnershipMap {
             };
             let _ = self.fn_self_passing.insert(*def, passing);
         });
+        loans.fn_carried_only.for_each(|def, _v| {
+            let _ = self.fn_carried_only.insert(*def, true);
+        });
         loans.fn_sigs.for_each(|def, sig| {
             let _ = self.fn_loan_sigs.insert(*def, sig.clone_sig());
         });
@@ -897,6 +981,8 @@ pub struct LoanTable {
     pub mode: LoanMode,
     /// Per-function resolved return loan signatures.
     pub fn_sigs: HashMap<DefId, FnLoanSig>,
+    /// Methods whose `from` clause lends only what `self` carries.
+    pub fn_carried_only: HashMap<DefId, bool>,
     /// ADT definitions in this crate known to carry shared loans (`&`).
     pub adt_carries_loans: HashMap<DefId, bool>,
     /// Local shared-borrow origins indexed by `LoanId::index()`.
@@ -999,9 +1085,9 @@ fn ast_type_carries_loans(
     match ast.types.get(ty_id) {
         Option::None => false,
         Option::Some(ty_ast) => match &ty_ast.kind {
-            TypeKind::Ref { is_mut, label, inner } => {
+            TypeKind::Ref { is_mut, inner, .. } => {
                 if !(*is_mut) {
-                    if label.is_none() {
+                    if !res_map.static_refs.contains_key(&ty_id) {
                         true
                     } else {
                         ast_type_carries_loans(
@@ -1276,11 +1362,356 @@ fn collect_adt_items(
     }
 }
 
+/// Collects in `out` each local, with its field path, that `expr_id` may denote or, for a `&mut`
+/// value, point into. `suffix` holds the projections applied to it, outermost first. `false` when
+/// it may also denote something this cannot name.
+fn place_roots(
+    expr_id: ExprId,
+    ast: &AstArena,
+    res_map: &ResolveMap,
+    types: &TypeTable,
+    suffix: &mut Vec<u32>,
+    out: &mut Vec<(LocalId, Vec<u32>)>,
+    depth: usize,
+) -> bool with Alloc
+    decreases depth
+{
+    if depth == 0usize {
+        return false;
+    }
+    let next = depth - 1usize;
+    let expr = match ast.exprs.get(expr_id) {
+        Option::Some(e) => e,
+        Option::None => return false,
+    };
+    match &expr.kind {
+        ExprKind::Path(_) | ExprKind::QualPath(_) => {
+            if let Option::Some(Resolution::Local(lid)) = res_map.expr_res.get(&expr_id) {
+                let mut path: Vec<u32> = Vec::new();
+                let mut k = suffix.len();
+                while k > 0usize
+                    decreases k
+                {
+                    k -= 1usize;
+                    path.push(suffix[k]);
+                }
+                out.push((*lid, path));
+            }
+            true
+        }
+        ExprKind::Field { base, .. } => {
+            // `u32::MAX`: not identified, so it overlaps every field.
+            suffix.push(match types.field_ids.get(&expr_id) {
+                Option::Some(f) => *f,
+                Option::None => u32::MAX,
+            });
+            let known = place_roots(*base, ast, res_map, types, suffix, out, next);
+            let _ = suffix.pop();
+            known
+        }
+        ExprKind::TupleIndex { base, index, .. } => {
+            suffix.push(*index);
+            let known = place_roots(*base, ast, res_map, types, suffix, out, next);
+            let _ = suffix.pop();
+            known
+        }
+        // Indexing borrows the collection itself (conservative whole-container loan).
+        ExprKind::Index { base: inner, .. }
+        | ExprKind::Unary { op: UnOp::Deref, operand: inner }
+        | ExprKind::Unary { op: UnOp::Ref, operand: inner }
+        | ExprKind::Unary { op: UnOp::RefMut, operand: inner }
+        | ExprKind::Try(inner)
+        | ExprKind::Cast { expr: inner, .. } => place_roots(*inner, ast, res_map, types, suffix, out, next),
+        ExprKind::Block(bid) => tail_roots(*bid, ast, res_map, types, suffix, out, next),
+        ExprKind::If { then_block, else_expr, .. } => {
+            let mut known = tail_roots(*then_block, ast, res_map, types, suffix, out, next);
+            if let Option::Some(ee) = else_expr {
+                known = place_roots(*ee, ast, res_map, types, suffix, out, next) && known;
+            }
+            known
+        }
+        ExprKind::Match { arms, .. } => {
+            let mut known = true;
+            for i in 0u32..arms.len() {
+                match ast.arms.get(arms.at(i)) {
+                    Option::Some(MatchArm::Arm { body, .. }) => {
+                        if let ArmBody::Expr(ae) = body {
+                            known = place_roots(*ae, ast, res_map, types, suffix, out, next) && known;
+                        }
+                    }
+                    _ => known = false,
+                }
+            }
+            known
+        }
+        // A `&mut` inside a fresh aggregate still points where it did.
+        ExprKind::Tuple(args) => {
+            let mut known = true;
+            for i in 0usize..args.len() {
+                if expr_gives_mut_ref(args[i].expr, ast, types) {
+                    known = place_roots(args[i].expr, ast, res_map, types, suffix, out, next) && known;
+                }
+            }
+            known
+        }
+        ExprKind::Array(elems) => {
+            let mut known = true;
+            for i in 0usize..elems.len() {
+                if expr_gives_mut_ref(elems[i], ast, types) {
+                    known = place_roots(elems[i], ast, res_map, types, suffix, out, next) && known;
+                }
+            }
+            known
+        }
+        ExprKind::Repeat { elem, .. } => {
+            !expr_gives_mut_ref(*elem, ast, types) || place_roots(*elem, ast, res_map, types, suffix, out, next)
+        }
+        // Nothing returns a `&mut`.
+        ExprKind::Call { .. } | ExprKind::MethodCall { .. } | ExprKind::Resume(_) => {
+            !expr_gives_mut_ref(expr_id, ast, types)
+        }
+        // Temporaries and values without a place.
+        ExprKind::Lit(_) | ExprKind::StructLit { .. } | ExprKind::Closure { .. } | ExprKind::Unary { .. }
+        | ExprKind::Binary { .. } | ExprKind::Range { .. } | ExprKind::Return(_) | ExprKind::Break { .. }
+        | ExprKind::Continue { .. } | ExprKind::While { .. } | ExprKind::For { .. }
+        | ExprKind::CondLet { .. } => true,
+        _ => false,
+    }
+}
+
+/// `place_roots` of the tail of block `bid`.
+fn tail_roots(
+    bid: BlockId,
+    ast: &AstArena,
+    res_map: &ResolveMap,
+    types: &TypeTable,
+    suffix: &mut Vec<u32>,
+    out: &mut Vec<(LocalId, Vec<u32>)>,
+    depth: usize,
+) -> bool with Alloc
+    decreases depth
+{
+    if depth == 0usize {
+        return false;
+    }
+    match ast.blocks.get(bid) {
+        Option::Some(b) => match b.tail {
+            Option::Some(t) => place_roots(t, ast, res_map, types, suffix, out, depth - 1usize),
+            Option::None => true,
+        },
+        Option::None => false,
+    }
+}
+
+/// Whether `expr_id` is written `&mut place` or has a `&mut` type.
+fn expr_gives_mut_ref(expr_id: ExprId, ast: &AstArena, types: &TypeTable) -> bool {
+    if arg_reborrows(expr_id, types) {
+        return true;
+    }
+    match ast.exprs.get(expr_id) {
+        Option::Some(e) => match &e.kind {
+            ExprKind::Unary { op: UnOp::RefMut, .. } => true,
+            _ => false,
+        },
+        Option::None => false,
+    }
+}
+
+fn ty_is_mut_ref_local(lid: LocalId, types: &TypeTable) -> bool {
+    match types.local_tys.get(&lid) {
+        Option::Some(t) => match types.arena.tys.get(*t) {
+            Option::Some(node) => match &node.kind {
+                TyKind::Ref { is_mut, .. } => *is_mut,
+                _ => false,
+            },
+            Option::None => false,
+        },
+        Option::None => false,
+    }
+}
+
+/// Whether the value of `expr_id` is, or for all that is known may be, a reference or raw
+/// pointer. Where the checker did not settle the type, a call's signature says; a call whose
+/// callee is not seen here is left to the check over the libraries' sources.
+fn expr_may_be_pointer(expr_id: ExprId, ast: &AstArena, res_map: &ResolveMap, types: &TypeTable) -> bool {
+    let known = match types.expr_tys.get(&expr_id) {
+        Option::Some(t) => ty_pointerness(*t, types),
+        Option::None => Option::None,
+    };
+    if let Option::Some(p) = known {
+        return p;
+    }
+    let Option::Some(expr) = ast.exprs.get(expr_id) else { return true; };
+    let def = match &expr.kind {
+        ExprKind::Call { callee, .. } => match res_map.expr_res.get(callee) {
+            Option::Some(Resolution::Def(_, d)) => Option::Some(*d),
+            _ => match res_map.late_fn_res.get(callee) {
+                Option::Some(Resolution::Def(_, d)) => Option::Some(*d),
+                _ => Option::None,
+            },
+        },
+        ExprKind::MethodCall { .. } => match types.resolved_method_defs.get(&expr_id) {
+            Option::Some(d) => Option::Some(*d),
+            Option::None => Option::None,
+        },
+        _ => Option::None,
+    };
+    let Option::Some(d) = def else { return true; };
+    let Option::Some(sig) = types.fn_sigs.get(&d) else { return true; };
+    match ty_pointerness(sig.exec_ret_ty, types) {
+        Option::Some(p) => p,
+        Option::None => true,
+    }
+}
+
+/// Whether `ty` is a reference or raw pointer, or `None` where it is not settled.
+fn ty_pointerness(ty: TyId, types: &TypeTable) -> Option<bool> {
+    match types.arena.tys.get(ty) {
+        Option::Some(node) => match &node.kind {
+            TyKind::Ref { .. } | TyKind::RawPtr { .. } => Option::Some(true),
+            TyKind::Infer(_) | TyKind::Error => Option::None,
+            _ => Option::Some(false),
+        },
+        Option::None => Option::None,
+    }
+}
+
+/// Whether borrowing `expr_id` (`&e`, or as a by-reference receiver) borrows a temporary of this
+/// frame: not a place, not reached through a reference, and not kept in read-only data (array
+/// constants, `[]`, `()`).
+fn borrows_temporary(
+    expr_id: ExprId,
+    ast: &AstArena,
+    res_map: &ResolveMap,
+    types: &TypeTable,
+    depth: usize,
+) -> bool with Alloc
+    decreases depth
+{
+    if depth == 0usize {
+        return false;
+    }
+    let next_depth = depth - 1usize;
+    let Option::Some(expr) = ast.exprs.get(expr_id) else { return false; };
+    match &expr.kind {
+        ExprKind::Path(_) | ExprKind::QualPath(_) => match res_map.expr_res.get(&expr_id) {
+            Option::Some(Resolution::Local(_)) => false,
+            _ => match types.expr_tys.get(&expr_id) {
+                Option::Some(t) => match types.arena.tys.get(*t) {
+                    Option::Some(node) => match &node.kind {
+                        TyKind::Array { .. } => false,
+                        _ => true,
+                    },
+                    Option::None => true,
+                },
+                Option::None => true,
+            },
+        },
+        ExprKind::Field { base, .. } | ExprKind::TupleIndex { base, .. } | ExprKind::Index { base, .. } => {
+            !expr_may_be_pointer(*base, ast, res_map, types) && borrows_temporary(*base, ast, res_map, types, next_depth)
+        }
+        ExprKind::Unary { op: UnOp::Deref, operand } => {
+            !expr_may_be_pointer(*operand, ast, res_map, types)
+                && borrows_temporary(*operand, ast, res_map, types, next_depth)
+        }
+        ExprKind::Array(elems) => elems.len() > 0usize,
+        ExprKind::Tuple(elems) => elems.len() > 0usize,
+        _ => true,
+    }
+}
+
+/// Whether `expr_id` is `&x` or `&mut x` for a path `x`, borrowing the variable itself.
+fn borrows_path(expr_id: ExprId, ast: &AstArena) -> bool {
+    match ast.exprs.get(expr_id) {
+        Option::Some(e) => match &e.kind {
+            ExprKind::Unary { op: UnOp::Ref | UnOp::RefMut, operand } => match ast.exprs.get(*operand) {
+                Option::Some(o) => match &o.kind {
+                    ExprKind::Path(_) => true,
+                    _ => false,
+                },
+                Option::None => false,
+            },
+            _ => false,
+        },
+        Option::None => false,
+    }
+}
+
+/// The locals that the value of `expr_id` borrows mutably, as `&mut t`, `t.m()` or through a
+/// block, branch or argument: what a `&mut` local assigned it may point into.
+fn mut_lends(
+    expr_id: ExprId,
+    ast: &AstArena,
+    res_map: &ResolveMap,
+    types: &TypeTable,
+    out: &mut Vec<LocalId>,
+    depth: usize,
+) with Alloc
+    decreases depth
+{
+    if depth == 0usize {
+        return;
+    }
+    let next_depth = depth - 1usize;
+    let Option::Some(expr) = ast.exprs.get(expr_id) else { return; };
+    match &expr.kind {
+        ExprKind::Unary { op: UnOp::RefMut, operand } => {
+            let mut fp: Vec<u32> = Vec::new();
+            if let Option::Some(root) = extract_place_origin(*operand, ast, res_map, types, &mut fp, next_depth) {
+                out.push(root);
+            }
+        }
+        ExprKind::Call { args, .. } => {
+            for i in 0usize..args.len() {
+                mut_lends(args[i].expr, ast, res_map, types, out, next_depth);
+            }
+        }
+        ExprKind::MethodCall { receiver, args, .. } => {
+            if !expr_may_be_pointer(*receiver, ast, res_map, types) {
+                let mut fp: Vec<u32> = Vec::new();
+                if let Option::Some(root) = extract_place_origin(*receiver, ast, res_map, types, &mut fp, next_depth) {
+                    out.push(root);
+                }
+            }
+            mut_lends(*receiver, ast, res_map, types, out, next_depth);
+            for i in 0usize..args.len() {
+                mut_lends(args[i].expr, ast, res_map, types, out, next_depth);
+            }
+        }
+        ExprKind::Block(b) => {
+            if let Option::Some(block) = ast.blocks.get(*b) {
+                if let Option::Some(t) = block.tail {
+                    mut_lends(t, ast, res_map, types, out, next_depth);
+                }
+            }
+        }
+        ExprKind::If { then_block, else_expr, .. } => {
+            if let Option::Some(block) = ast.blocks.get(*then_block) {
+                if let Option::Some(t) = block.tail {
+                    mut_lends(t, ast, res_map, types, out, next_depth);
+                }
+            }
+            if let Option::Some(e) = else_expr {
+                mut_lends(*e, ast, res_map, types, out, next_depth);
+            }
+        }
+        ExprKind::Match { arms, .. } => {
+            for i in 0u32..arms.len() {
+                if let Option::Some(MatchArm::Arm { body: ArmBody::Expr(e), .. }) = ast.arms.get(arms.at(i)) {
+                    mut_lends(*e, ast, res_map, types, out, next_depth);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Records the root `LocalId` and field projection path (if any) for a borrowed place `&place`.
 fn extract_place_origin(
     expr_id: ExprId,
     ast: &AstArena,
     res_map: &ResolveMap,
+    types: &TypeTable,
     field_path: &mut Vec<u32>,
     depth: usize,
 ) -> Option<LocalId> with Alloc
@@ -1298,19 +1729,19 @@ fn extract_place_origin(
                 _ => Option::None,
             },
             ExprKind::TupleIndex { base, index, .. } => {
-                let root = extract_place_origin(*base, ast, res_map, field_path, next_depth);
+                let root = extract_place_origin(*base, ast, res_map, types, field_path, next_depth);
                 if root.is_some() {
                     field_path.push(*index);
                 }
                 root
             }
-            ExprKind::Field { base, member, .. } => {
-                let root = extract_place_origin(*base, ast, res_map, field_path, next_depth);
+            ExprKind::Field { base, .. } => {
+                let root = extract_place_origin(*base, ast, res_map, types, field_path, next_depth);
                 if root.is_some() {
-                    // Use resolved field DefId index if present, otherwise deterministic span hash.
-                    let field_idx = match res_map.expr_res.get(&expr_id) {
-                        Option::Some(Resolution::Def(_, def)) => def.index,
-                        _ => member.lo,
+                    // `u32::MAX`: not identified, so it overlaps every field.
+                    let field_idx = match types.field_ids.get(&expr_id) {
+                        Option::Some(f) => *f,
+                        Option::None => u32::MAX,
                     };
                     field_path.push(field_idx);
                 }
@@ -1318,13 +1749,42 @@ fn extract_place_origin(
             }
             ExprKind::Index { base, .. } => {
                 // Indexing borrows the collection itself (conservative whole-container loan).
-                extract_place_origin(*base, ast, res_map, field_path, next_depth)
+                extract_place_origin(*base, ast, res_map, types, field_path, next_depth)
             }
             ExprKind::Unary { op: UnOp::Deref, operand } => {
-                extract_place_origin(*operand, ast, res_map, field_path, next_depth)
+                extract_place_origin(*operand, ast, res_map, types, field_path, next_depth)
             }
             _ => Option::None,
         },
+    }
+}
+
+/// Records that the `&mut` local `lid`, bound to `source` or to part of it, writes into what
+/// `source` names.
+fn note_mut_root(
+    lid: LocalId,
+    source: ExprId,
+    ast: &AstArena,
+    res_map: &ResolveMap,
+    types: &TypeTable,
+    ctx: &mut FnLoanCtx,
+    depth: usize,
+) with Alloc {
+    if !ty_is_mut_ref_local(lid, types) || ctx.mut_ref_roots.contains_key(&lid) {
+        return;
+    }
+    let place = match ast.exprs.get(source) {
+        Option::Some(e) => match &e.kind {
+            ExprKind::Unary { op: UnOp::RefMut, operand } => *operand,
+            _ => source,
+        },
+        Option::None => source,
+    };
+    let mut fp: Vec<u32> = Vec::new();
+    if let Option::Some(root) = extract_place_origin(place, ast, res_map, types, &mut fp, depth) {
+        if root != lid {
+            let _ = ctx.mut_ref_roots.insert(lid, root);
+        }
     }
 }
 
@@ -1334,6 +1794,21 @@ fn ty_is_shared_ref(ty: TyId, types: &TypeTable) -> bool {
         Option::Some(node) => match &node.kind {
             TyKind::Ref { is_mut, .. } => !(*is_mut),
             _ => false,
+        },
+        Option::None => false,
+    }
+}
+
+/// Whether passing `arg` on reborrows it: it is itself a `&mut` reference, so the callee may
+/// return a borrow of what it refers to.
+fn arg_reborrows(arg: ExprId, types: &TypeTable) -> bool {
+    match types.expr_tys.get(&arg) {
+        Option::Some(ty) => match types.arena.tys.get(*ty) {
+            Option::Some(node) => match &node.kind {
+                TyKind::Ref { is_mut, .. } => *is_mut,
+                _ => false,
+            },
+            Option::None => false,
         },
         Option::None => false,
     }
@@ -1359,6 +1834,113 @@ fn ty_is_infer(ty: TyId, types: &TypeTable) -> bool {
         },
         Option::None => true,
     }
+}
+
+/// Whether `ty` mentions something the checker could not name: an unresolved variable or `Error`.
+fn ty_mentions_unknown(ty: TyId, types: &TypeTable, depth: usize) -> bool
+    decreases depth
+{
+    if depth == 0usize {
+        return true;
+    }
+    match types.arena.tys.get(ty) {
+        Option::Some(node) => match &node.kind {
+            TyKind::Infer(_) | TyKind::Error => true,
+            TyKind::Ref { inner, .. } => ty_mentions_unknown(*inner, types, depth - 1usize),
+            TyKind::Slice(e) | TyKind::Array { elem: e, .. } => ty_mentions_unknown(*e, types, depth - 1usize),
+            TyKind::Tuple(elems) => {
+                for i in 0usize..elems.len() {
+                    if ty_mentions_unknown(elems[i], types, depth - 1usize) {
+                        return true;
+                    }
+                }
+                false
+            }
+            TyKind::Adt { args, .. } => {
+                for i in 0usize..args.len() {
+                    if let GenericArgTy::Type(a) = &args[i] {
+                        if ty_mentions_unknown(*a, types, depth - 1usize) {
+                            return true;
+                        }
+                    }
+                }
+                false
+            }
+            _ => false,
+        },
+        Option::None => true,
+    }
+}
+
+/// Whether `ty` mentions a type that hides what it holds (`impl Trait`, a closure), or, with
+/// `params`, a type parameter or projection.
+fn ty_mentions_opaque(ty: TyId, types: &TypeTable, params: bool, depth: usize) -> bool
+    decreases depth
+{
+    if depth == 0usize {
+        return true;
+    }
+    match types.arena.tys.get(ty) {
+        Option::Some(node) => match &node.kind {
+            TyKind::ImplTrait { .. } | TyKind::Closure { .. } => !params,
+            TyKind::Param { .. } | TyKind::AssocProj { .. } | TyKind::Error => params,
+            TyKind::Ref { inner, .. } => ty_mentions_opaque(*inner, types, params, depth - 1usize),
+            TyKind::Slice(e) | TyKind::Array { elem: e, .. } => ty_mentions_opaque(*e, types, params, depth - 1usize),
+            TyKind::Tuple(elems) => {
+                for i in 0usize..elems.len() {
+                    if ty_mentions_opaque(elems[i], types, params, depth - 1usize) {
+                        return true;
+                    }
+                }
+                false
+            }
+            TyKind::Adt { args, .. } => {
+                for i in 0usize..args.len() {
+                    if let GenericArgTy::Type(a) = &args[i] {
+                        if ty_mentions_opaque(*a, types, params, depth - 1usize) {
+                            return true;
+                        }
+                    }
+                }
+                false
+            }
+            _ => false,
+        },
+        Option::None => false,
+    }
+}
+
+/// Whether `ty`, or what it refers to, is a container of closures: it holds what they capture. A
+/// closure by itself is not, as its body may not keep what its arguments lend.
+fn ty_contains_closures(ty: TyId, types: &TypeTable) -> bool {
+    let bound = types.arena.tys.len() + 1usize;
+    let mut cur = ty;
+    for _ in 0u32..4u32 {
+        let Option::Some(node) = types.arena.tys.get(cur) else { return false; };
+        match &node.kind {
+            TyKind::Ref { inner, .. } => { cur = *inner; }
+            TyKind::Closure { .. } | TyKind::ImplTrait { .. } => return false,
+            _ => return ty_mentions_opaque(cur, types, false, bound),
+        }
+    }
+    false
+}
+
+/// Whether `expr_id` is written `&place`.
+fn expr_is_shared_borrow(expr_id: ExprId, ast: &AstArena) -> bool {
+    match ast.exprs.get(expr_id) {
+        Option::Some(e) => match &e.kind {
+            ExprKind::Unary { op: UnOp::Ref, .. } => true,
+            _ => false,
+        },
+        Option::None => false,
+    }
+}
+
+/// Whether `expr_id` is written `&place`, has a shared reference type, or is a `&mut` given where `&`
+/// is expected.
+fn expr_gives_shared_ref(expr_id: ExprId, ast: &AstArena, types: &TypeTable) -> bool {
+    expr_is_shared_borrow(expr_id, ast) || types.downgraded.contains_key(&expr_id) || expr_is_shared_ref_ty(expr_id, types)
 }
 
 /// Checks whether semantic type `ty` is a bare generic type parameter `TyKind::Param { .. }`.
@@ -1455,7 +2037,8 @@ fn find_reborrowed_shared_ref_expr(
                     find_reborrowed_shared_ref_expr(*base, ast, res_map, types, ctx, next_depth)
                 }
             }
-            ExprKind::Unary { op: UnOp::Deref, operand } => {
+            ExprKind::Unary { op: UnOp::Deref, operand }
+            | ExprKind::Unary { op: UnOp::RefMut, operand } => {
                 if expr_is_shared_ref_in_ctx(*operand, ast, res_map, types, ctx) {
                     Option::Some(*operand)
                 } else {
@@ -1510,9 +2093,13 @@ fn collect_pat_locals(
             PatKind::Struct { fields, .. } => {
                 for i in 0usize..fields.len() {
                     match &fields[i] {
-                        FieldPatAst::Field { pat: fpat, .. } => match fpat {
+                        FieldPatAst::Field { field_name, pat: fpat, .. } => match fpat {
                             Option::Some(fp) => collect_pat_locals(*fp, ast, res_map, out, next_depth),
-                            Option::None => {}
+                            Option::None => {
+                                if let Option::Some(lid) = res_map.shorthand_res.get(&(field_name.file.index(), field_name.lo, field_name.hi)) {
+                                    out.push(*lid);
+                                }
+                            }
                         },
                         FieldPatAst::Splice(_) => {}
                     }
@@ -1562,18 +2149,103 @@ struct FnLoanCtx {
     local_vars: HashMap<LocalId, LoanVarId>,
     /// Carried-only loan variable for each `&T` parameter (holds `ParamCarried(p)` without `ParamRef(p)`).
     param_carried_vars: HashMap<LocalId, LoanVarId>,
+    /// Carried-only loan variable for each call that returns a reference.
+    expr_carried_vars: HashMap<ExprId, LoanVarId>,
+    /// Locals bound by patterns and closure parameters, in visit order.
+    bound_locals: Vec<LocalId>,
+    /// Locals used by a shorthand struct field, which has no expression of its own, with the
+    /// struct literal, in visit order.
+    shorthand_uses: Vec<(LocalId, ExprId)>,
     /// Locals known to hold a shared reference `&T` (by semantic type or match-ergonomics through `&`).
     shared_ref_locals: HashMap<LocalId, bool>,
+    /// For `let r = &mut place;`, the local that `r` writes into.
+    mut_ref_roots: HashMap<LocalId, LocalId>,
     /// `true` iff the current function's return type carries loans (gating `ReturnCheck`).
     returns_loans: bool,
     /// Loan variable assigned to each expression.
     expr_vars: HashMap<ExprId, LoanVarId>,
+    /// What each closure's body returns, for a closure with no early exit.
+    closure_results: HashMap<ExprId, LoanVarId>,
+    /// `return`, `?` and casts seen so far.
+    early_exits: usize,
     /// Ordered list of `(LocalId, LoanVarId)` pairs for deterministic output export.
     local_list: Vec<(LocalId, LoanVarId)>,
     /// Ordered list of `(ExprId, LoanVarId)` pairs for deterministic output export.
     expr_list: Vec<(ExprId, LoanVarId)>,
     /// Stack of enclosing loop result loan variables for `break value` flow.
     loop_break_vars: Vec<LoanVarId>,
+    /// The scopes locals live in: `scope_parent[s]` is the one around `s`, `0` the function body,
+    /// which parameters share.
+    scope_parent: Vec<u32>,
+    scope_now: u32,
+    /// The innermost loop or closure body around `scope_now`: it reuses a temporary's slot.
+    rerun_now: u32,
+    /// Each local's scope, and each borrowed temporary's.
+    local_scope: HashMap<LocalId, u32>,
+    /// Locals of ghost code, which may name what is gone.
+    ghost_locals: HashMap<LocalId, bool>,
+    in_ghost: bool,
+    /// Loans of a variable's own slot, which a closure's captures take.
+    slot_loans: HashMap<u32, bool>,
+    /// The next block is the function body.
+    at_body: bool,
+    /// `(holder, lent)`: what a `&mut` local is reassigned to borrows.
+    lends: Vec<(LocalId, LocalId, Span)>,
+    /// `(scope, result)` of each closure body, which may not lend what it declares.
+    closure_returns: Vec<(u32, LoanVarId, Span)>,
+    /// Each closure parameter's place in `param_list`, which holds it with its closure's scope:
+    /// what the parameter lends is the atom `ParamRef(CLOSURE_PARAM_ATOMS + place)`.
+    closure_params: HashMap<LocalId, u32>,
+    param_list: Vec<(LocalId, u32, Span)>,
+    /// `(scope, local)` for each local a closure or handler arm captures.
+    captured: HashMap<u64, bool>,
+    /// What the innermost closure body being walked returns.
+    closure_ret: Option<LoanVarId>,
+    /// What handler arms resume with.
+    resumed: Vec<(LoanVarId, Span)>,
+}
+
+/// Borrowed temporaries are roots of their own, numbered from here by the borrowing expression.
+const TEMPORARY_ROOTS: u32 = 0x8000_0000u32;
+
+/// What closure parameters lend is numbered from here, past any function parameter.
+const CLOSURE_PARAM_ATOMS: u32 = 0x4000_0000u32;
+
+/// The locals used since `expr_mark` and `short_mark` that were not bound since `bound_mark`,
+/// each with a use.
+fn captures_since(
+    expr_mark: usize,
+    bound_mark: usize,
+    short_mark: usize,
+    res_map: &ResolveMap,
+    ctx: &FnLoanCtx,
+) -> Vec<(LocalId, ExprId)> with Alloc {
+    let mut seen: HashMap<LocalId, bool> = HashMap::new();
+    for i in bound_mark..ctx.bound_locals.len() {
+        let _ = seen.insert(ctx.bound_locals[i], true);
+    }
+    let mut captured: Vec<(LocalId, ExprId)> = Vec::new();
+    for i in expr_mark..ctx.expr_list.len() {
+        let eid = ctx.expr_list[i].0;
+        if let Option::Some(Resolution::Local(lid)) = res_map.expr_res.get(&eid) {
+            if !seen.contains_key(lid) {
+                let _ = seen.insert(*lid, true);
+                captured.push((*lid, eid));
+            }
+        }
+    }
+    for i in short_mark..ctx.shorthand_uses.len() {
+        let (lid, eid) = ctx.shorthand_uses[i];
+        if !seen.contains_key(&lid) {
+            let _ = seen.insert(lid, true);
+            captured.push((lid, eid));
+        }
+    }
+    captured
+}
+
+fn capture_key(scope: u32, lid: LocalId) -> u64 {
+    ((scope as u64) << 32u32) | (lid.index() as u64)
 }
 
 impl FnLoanCtx {
@@ -1581,13 +2253,89 @@ impl FnLoanCtx {
         FnLoanCtx {
             local_vars: HashMap::new(),
             param_carried_vars: HashMap::new(),
+            expr_carried_vars: HashMap::new(),
+            bound_locals: Vec::new(),
+            shorthand_uses: Vec::new(),
             shared_ref_locals: HashMap::new(),
+            mut_ref_roots: HashMap::new(),
             returns_loans,
             expr_vars: HashMap::new(),
             local_list: Vec::new(),
             expr_list: Vec::new(),
             loop_break_vars: Vec::new(),
+            closure_results: HashMap::new(),
+            early_exits: 0usize,
+            scope_parent: {
+                let mut root: Vec<u32> = Vec::new();
+                root.push(0u32);
+                root
+            },
+            scope_now: 0u32,
+            rerun_now: 0u32,
+            local_scope: HashMap::new(),
+            ghost_locals: HashMap::new(),
+            in_ghost: false,
+            slot_loans: HashMap::new(),
+            at_body: false,
+            lends: Vec::new(),
+            closure_returns: Vec::new(),
+            closure_params: HashMap::new(),
+            param_list: Vec::new(),
+            captured: HashMap::new(),
+            closure_ret: Option::None,
+            resumed: Vec::new(),
         }
+    }
+
+    /// Enters a scope, one a loop or closure runs again if `rerun`.
+    fn enter(&mut self, rerun: bool) -> (u32, u32, usize) with Alloc {
+        let saved = (self.scope_now, self.rerun_now, self.bound_locals.len());
+        let s = u32::truncate(self.scope_parent.len());
+        self.scope_parent.push(self.scope_now);
+        self.scope_now = s;
+        if rerun {
+            self.rerun_now = s;
+        }
+        saved
+    }
+
+    /// Leaves it: what was bound since that no inner scope took lives here.
+    fn leave(&mut self, saved: (u32, u32, usize)) with Alloc {
+        let (scope, rerun, mark) = saved;
+        for i in mark..self.bound_locals.len() {
+            let lid = self.bound_locals[i];
+            if !self.local_scope.contains_key(&lid) {
+                let _ = self.local_scope.insert(lid, self.scope_now);
+                if self.in_ghost {
+                    let _ = self.ghost_locals.insert(lid, true);
+                }
+            }
+        }
+        self.scope_now = scope;
+        self.rerun_now = rerun;
+    }
+
+    fn scope_of(&self, lid: LocalId) -> u32 {
+        match self.local_scope.get(&lid) {
+            Option::Some(s) => *s,
+            Option::None => 0u32,
+        }
+    }
+
+    /// Whether the scope `inner` is `outer` or lies in it.
+    fn within(&self, inner: u32, outer: u32) -> bool {
+        let mut s = inner;
+        for _ in 0usize..self.scope_parent.len() {
+            if s == outer {
+                return true;
+            }
+            let su = s as usize;
+            if s == 0u32 || su >= self.scope_parent.len() {
+                return false;
+            }
+            s = self.scope_parent[su];
+        }
+        false
     }
 }
 
@@ -1658,6 +2406,7 @@ impl LoanSolver {
         ty: TyId,
         types: &TypeTable,
         ext_adt_carries: Option<&HashMap<DefId, bool>>,
+        errors: bool,
         depth: usize,
     ) -> bool
         decreases depth
@@ -1674,14 +2423,14 @@ impl LoanSolver {
                         if !(*is_static) {
                             true
                         } else {
-                            self.type_carries_loans_rec(*inner, types, ext_adt_carries, next_depth)
+                            self.type_carries_loans_rec(*inner, types, ext_adt_carries, errors, next_depth)
                         }
                     } else {
-                        self.type_carries_loans_rec(*inner, types, ext_adt_carries, next_depth)
+                        self.type_carries_loans_rec(*inner, types, ext_adt_carries, errors, next_depth)
                     }
                 }
                 TyKind::Slice(elem) | TyKind::Array { elem, .. } => {
-                    self.type_carries_loans_rec(*elem, types, ext_adt_carries, next_depth)
+                    self.type_carries_loans_rec(*elem, types, ext_adt_carries, errors, next_depth)
                 }
                 TyKind::Tuple(elems) => {
                     for i in 0usize..elems.len() {
@@ -1689,6 +2438,7 @@ impl LoanSolver {
                             elems[i],
                             types,
                             ext_adt_carries,
+                            errors,
                             next_depth,
                         ) {
                             return true;
@@ -1723,6 +2473,7 @@ impl LoanSolver {
                                     *arg_ty,
                                     types,
                                     ext_adt_carries,
+                                    errors,
                                     next_depth,
                                 ) {
                                     return true;
@@ -1735,26 +2486,8 @@ impl LoanSolver {
                     }
                     false
                 }
-                TyKind::Closure { args, .. } => {
-                    for i in 0usize..args.len() {
-                        match &args[i] {
-                            GenericArgTy::Type(arg_ty) => {
-                                if self.type_carries_loans_rec(
-                                    *arg_ty,
-                                    types,
-                                    ext_adt_carries,
-                                    next_depth,
-                                ) {
-                                    return true;
-                                }
-                            }
-                            GenericArgTy::Const(_)
-                            | GenericArgTy::Effect(_)
-                            | GenericArgTy::Lifetime(_) => {}
-                        }
-                    }
-                    false
-                }
+                // A closure holds references to what it captures, which its type does not list.
+                TyKind::Closure { .. } => true,
                 TyKind::ImplTrait { captured_generics, .. } => {
                     for i in 0usize..captured_generics.len() {
                         match &captured_generics[i] {
@@ -1763,6 +2496,7 @@ impl LoanSolver {
                                     *arg_ty,
                                     types,
                                     ext_adt_carries,
+                                    errors,
                                     next_depth,
                                 ) {
                                     return true;
@@ -1776,7 +2510,7 @@ impl LoanSolver {
                     false
                 }
                 TyKind::AssocProj { self_ty, trait_ref, .. } => {
-                    if self.type_carries_loans_rec(*self_ty, types, ext_adt_carries, next_depth) {
+                    if self.type_carries_loans_rec(*self_ty, types, ext_adt_carries, errors, next_depth) {
                         return true;
                     }
                     for i in 0usize..trait_ref.args.len() {
@@ -1786,6 +2520,7 @@ impl LoanSolver {
                                     *arg_ty,
                                     types,
                                     ext_adt_carries,
+                                    errors,
                                     next_depth,
                                 ) {
                                     return true;
@@ -1800,13 +2535,15 @@ impl LoanSolver {
                 }
                 // A polymorphic generic parameter `T` may be instantiated with `&U` or a view struct.
                 TyKind::Param { .. } => true,
+                // What the checker could not name. In a trait's signature, such as `Self::X` of a
+                // supertrait, it may hold anything, as `T` may (`errors`).
+                TyKind::Error => errors,
                 TyKind::Prim(_)
                 | TyKind::Proof { .. }
                 | TyKind::RawPtr { .. }
                 | TyKind::GhostFn { .. }
                 | TyKind::Infer(_)
-                | TyKind::IntInfer { .. }
-                | TyKind::Error => false,
+                | TyKind::IntInfer { .. } => false,
             },
         }
     }
@@ -1817,7 +2554,7 @@ impl LoanSolver {
         ensures carries || !carries
     {
         let bound = types.arena.tys.len() + 1usize;
-        self.type_carries_loans_rec(ty, types, Option::None, bound)
+        self.type_carries_loans_rec(ty, types, Option::None, true, bound)
     }
 
     /// Checks whether type `ty` carries a concrete shared-borrow carrier (`&T` or an ADT whose own
@@ -1953,6 +2690,399 @@ impl LoanSolver {
         self.type_has_concrete_loan_carrier_rec(ty, types, Option::Some(&ext.adt_carries_loans), bound)
     }
 
+    /// Whether local `lid` is a `&mut` through which a reference can be stored. A local of
+    /// unknown type bound from a `&mut` counts.
+    fn mut_binding_stores(
+        &self,
+        lid: LocalId,
+        source: ExprId,
+        ast: &AstArena,
+        types: &TypeTable,
+        ext: &ExternOwnershipMap,
+    ) -> bool {
+        match types.local_tys.get(&lid) {
+            Option::Some(t) => match types.arena.tys.get(*t) {
+                Option::Some(node) => match &node.kind {
+                    TyKind::Ref { is_mut, inner, .. } => {
+                        *is_mut && self.type_carries_loans_with_ext(*inner, types, ext)
+                    }
+                    TyKind::Infer(_) | TyKind::Error => expr_gives_mut_ref(source, ast, types),
+                    _ => false,
+                },
+                Option::None => expr_gives_mut_ref(source, ast, types),
+            },
+            Option::None => expr_gives_mut_ref(source, ast, types),
+        }
+    }
+
+    /// Binds `lid` from `source`. A `&mut` binding writes into each place `source` may point into,
+    /// so those hold whatever it holds.
+    fn alias_mut_binding(
+        &mut self,
+        lid: LocalId,
+        source: ExprId,
+        span: Span,
+        ast: &AstArena,
+        res_map: &ResolveMap,
+        types: &TypeTable,
+        ext: &ExternOwnershipMap,
+        ctx: &mut FnLoanCtx,
+        depth: usize,
+    ) with Alloc {
+        if !self.mut_binding_stores(lid, source, ast, types, ext) {
+            return;
+        }
+        let var = self.get_or_alloc_local_var(ctx, lid);
+        let mut roots: Vec<(LocalId, Vec<u32>)> = Vec::new();
+        let mut suffix: Vec<u32> = Vec::new();
+        let known = place_roots(source, ast, res_map, types, &mut suffix, &mut roots, depth);
+        // A `&mut` out of something that is none, as from a `for` over an iterator, may point anywhere.
+        if !known || (roots.len() == 0usize && !expr_gives_mut_ref(source, ast, types)) {
+            self.constraints.push(LoanConstraint::Unplaced { stored: Option::Some(var), own: Option::None, span });
+        }
+        for k in 0usize..roots.len() {
+            self.union_into_place(ctx, roots[k].0, var, span);
+        }
+    }
+
+    /// Records `let r = &mut place;`, so that what a callee stores through `r` reaches `place`.
+    fn record_mut_ref_root(
+        &self,
+        pat: PatId,
+        init: ExprId,
+        ast: &AstArena,
+        res_map: &ResolveMap,
+        types: &TypeTable,
+        ctx: &mut FnLoanCtx,
+        depth: usize,
+    ) with Alloc {
+        match ast.exprs.get(init) {
+            Option::Some(e) => match &e.kind {
+                ExprKind::Unary { op: UnOp::RefMut, operand } => {
+                    let mut fp: Vec<u32> = Vec::new();
+                    match extract_place_origin(*operand, ast, res_map, types, &mut fp, depth) {
+                        Option::Some(root) => {
+                            let mut bound: Vec<LocalId> = Vec::new();
+                            collect_pat_locals(pat, ast, res_map, &mut bound, depth);
+                            for k in 0usize..bound.len() {
+                                let _ = ctx.mut_ref_roots.insert(bound[k], root);
+                            }
+                        }
+                        Option::None => {}
+                    }
+                }
+                _ => {
+                    let mut bound: Vec<LocalId> = Vec::new();
+                    collect_pat_locals(pat, ast, res_map, &mut bound, depth);
+                    for k in 0usize..bound.len() {
+                        note_mut_root(bound[k], init, ast, res_map, types, ctx, depth);
+                    }
+                }
+            },
+            Option::None => {}
+        }
+    }
+
+    /// The `&mut` closure and handler parameters among `ctx.bound_locals[from..]` point into places
+    /// of a caller this check cannot name.
+    fn unplaced_mut_params(
+        &mut self,
+        from: usize,
+        span: Span,
+        types: &TypeTable,
+        ext: &ExternOwnershipMap,
+        ctx: &mut FnLoanCtx,
+    ) with Alloc {
+        for k in from..ctx.bound_locals.len() {
+            let lid = ctx.bound_locals[k];
+            let stores = match types.local_tys.get(&lid) {
+                Option::Some(t) => match types.arena.tys.get(*t) {
+                    Option::Some(node) => match &node.kind {
+                        TyKind::Ref { is_mut, inner, .. } => {
+                            *is_mut && self.type_carries_loans_with_ext(*inner, types, ext)
+                        }
+                        TyKind::Infer(_) | TyKind::Error => true,
+                        _ => false,
+                    },
+                    Option::None => true,
+                },
+                Option::None => true,
+            };
+            if stores {
+                let var = self.get_or_alloc_local_var(ctx, lid);
+                // What the parameter lends of its own referent (see `lend_params`) is not a store.
+                let own = match ctx.closure_params.get(&lid) {
+                    Option::Some(place) => Option::Some(LoanAtom::ParamRef(CLOSURE_PARAM_ATOMS + *place)),
+                    Option::None => Option::None,
+                };
+                self.constraints.push(LoanConstraint::Unplaced { stored: Option::Some(var), own, span });
+            }
+        }
+    }
+
+    /// Records the store `lhs = rhs`, where `rhs_var` holds what `rhs` borrows.
+    fn store_into(
+        &mut self,
+        lhs: ExprId,
+        rhs: ExprId,
+        rhs_var: LoanVarId,
+        span: Span,
+        ast: &AstArena,
+        res_map: &ResolveMap,
+        types: &TypeTable,
+        ext: &ExternOwnershipMap,
+        ctx: &mut FnLoanCtx,
+        depth: usize,
+    ) with Alloc {
+        // `r = &mut other` points the `&mut` local elsewhere.
+        if let Option::Some(Resolution::Local(lid)) = res_map.expr_res.get(&lhs) {
+            if expr_gives_mut_ref(rhs, ast, types) {
+                self.alias_mut_binding(*lid, rhs, span, ast, res_map, types, ext, ctx, depth);
+            }
+        }
+        let mut roots: Vec<(LocalId, Vec<u32>)> = Vec::new();
+        let mut suffix: Vec<u32> = Vec::new();
+        if !place_roots(lhs, ast, res_map, types, &mut suffix, &mut roots, depth) {
+            self.constraints.push(LoanConstraint::Unplaced { stored: Option::Some(rhs_var), own: Option::None, span });
+        }
+        for k in 0usize..roots.len() {
+            self.union_into_place(ctx, roots[k].0, rhs_var, span);
+        }
+    }
+
+    /// Borrows each place `place` may denote into `into`: a local loan, or what the shared reference
+    /// there already holds.
+    fn borrow_place(
+        &mut self,
+        into: LoanVarId,
+        place: ExprId,
+        loan_expr: ExprId,
+        span: Span,
+        ast: &AstArena,
+        res_map: &ResolveMap,
+        types: &TypeTable,
+        table: &mut LoanTable,
+        ctx: &mut FnLoanCtx,
+        depth: usize,
+    ) with Alloc {
+        let mut roots: Vec<(LocalId, Vec<u32>)> = Vec::new();
+        let mut suffix: Vec<u32> = Vec::new();
+        if !place_roots(place, ast, res_map, types, &mut suffix, &mut roots, depth) {
+            self.constraints.push(LoanConstraint::Unplaced { stored: Option::None, own: Option::None, span });
+        }
+        while let Option::Some((root_lid, path)) = roots.pop()
+            decreases roots.len()
+        {
+            let root_is_shared_ref = ctx.param_carried_vars.contains_key(&root_lid)
+                || ctx.shared_ref_locals.contains_key(&root_lid)
+                || match types.local_tys.get(&root_lid) {
+                    Option::Some(lt) => ty_is_shared_ref(*lt, types),
+                    Option::None => false,
+                };
+            if root_is_shared_ref {
+                let rvar = self.get_or_alloc_local_var(ctx, root_lid);
+                self.constraints.push(LoanConstraint::Subset { sub: rvar, sup: into, span });
+            } else {
+                let loan_id = self.alloc_local_loan(root_lid, path, loan_expr, span, table);
+                self.constraints.push(LoanConstraint::AddAtom {
+                    var: into,
+                    atom: LoanAtom::Local(loan_id),
+                    span,
+                });
+            }
+        }
+    }
+
+    /// Whether `operand` is passed by `&mut` and its type holds a reference, so the callee may
+    /// store a borrow of another operand in it.
+    fn is_loan_sink(
+        &self,
+        operand: ExprId,
+        mut_receiver: bool,
+        types: &TypeTable,
+        ext: &ExternOwnershipMap,
+    ) -> bool {
+        match types.expr_tys.get(&operand) {
+            Option::Some(ty) => {
+                let by_mut = mut_receiver || arg_reborrows(operand, types);
+                by_mut
+                    && (self.type_has_concrete_loan_carrier(*ty, types, ext)
+                        || ty_contains_closures(*ty, types))
+            }
+            Option::None => false,
+        }
+    }
+
+    fn has_loan_sink(
+        &self,
+        callee: Option<DefId>,
+        operands: &Vec<ExprId>,
+        mut_receiver: bool,
+        types: &TypeTable,
+        ext: &ExternOwnershipMap,
+        table: &LoanTable,
+    ) -> bool {
+        for i in 0usize..operands.len() {
+            if self.tracks_stores(
+                callee,
+                i,
+                operands[i],
+                mut_receiver && i == 0usize,
+                types,
+                ext,
+                table,
+            ) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Whether `ty` holds a reference that reaches it from outside: through a type argument, array
+    /// or tuple, not only a struct's own fields, which every `&mut` taker is checked for.
+    fn refs_from_outside(
+        &self,
+        ty: TyId,
+        types: &TypeTable,
+        ext: &ExternOwnershipMap,
+        depth: usize,
+    ) -> bool
+        decreases depth
+    {
+        if depth == 0usize {
+            return true;
+        }
+        match types.arena.tys.get(ty) {
+            Option::Some(node) => match &node.kind {
+                TyKind::Ref { is_mut, inner, .. } => {
+                    !(*is_mut) || self.refs_from_outside(*inner, types, ext, depth - 1usize)
+                }
+                TyKind::Slice(elem) | TyKind::Array { elem, .. } => {
+                    self.refs_from_outside(*elem, types, ext, depth - 1usize)
+                }
+                TyKind::Tuple(elems) => {
+                    for i in 0usize..elems.len() {
+                        if self.refs_from_outside(elems[i], types, ext, depth - 1usize) {
+                            return true;
+                        }
+                    }
+                    false
+                }
+                TyKind::Adt { args, .. } => {
+                    for i in 0usize..args.len() {
+                        if let GenericArgTy::Type(arg_ty) = &args[i] {
+                            if self.type_has_concrete_loan_carrier(*arg_ty, types, ext) {
+                                return true;
+                            }
+                        }
+                    }
+                    false
+                }
+                _ => false,
+            },
+            Option::None => false,
+        }
+    }
+
+    /// Whether a call must track what `callee` stores into operand `i`. A concrete parameter is
+    /// checked in the callee's own body; a generic one only holds a reference once instantiated.
+    fn tracks_stores(
+        &self,
+        callee: Option<DefId>,
+        i: usize,
+        operand: ExprId,
+        mut_receiver: bool,
+        types: &TypeTable,
+        ext: &ExternOwnershipMap,
+        table: &LoanTable,
+    ) -> bool {
+        if !self.is_loan_sink(operand, mut_receiver, types, ext) {
+            return false;
+        }
+        let sig = match callee {
+            Option::Some(def) => match table.fn_sigs.get(&def) {
+                Option::Some(s) => Option::Some(s),
+                Option::None => ext.fn_loan_sigs.get(&def),
+            },
+            Option::None => Option::None,
+        };
+        match sig {
+            Option::Some(s) => i >= s.generic_params.len() || s.generic_params[i],
+            Option::None => match types.expr_tys.get(&operand) {
+                Option::Some(ty) => {
+                    self.refs_from_outside(*ty, types, ext, types.arena.tys.len() + 1usize)
+                }
+                Option::None => false,
+            },
+        }
+    }
+
+    /// Unions the loans of the other operands into each local a callee can store them in.
+    fn flow_into_loan_sinks(
+        &mut self,
+        callee: Option<DefId>,
+        operands: &Vec<ExprId>,
+        mut_receiver: bool,
+        refs: &[LoanVarId],
+        carried: &[LoanVarId],
+        span: Span,
+        ast: &AstArena,
+        res_map: &ResolveMap,
+        types: &TypeTable,
+        ext: &ExternOwnershipMap,
+        table: &LoanTable,
+        ctx: &mut FnLoanCtx,
+        depth: usize,
+    ) with Alloc {
+        for i in 0usize..operands.len() {
+            if self.tracks_stores(
+                callee,
+                i,
+                operands[i],
+                mut_receiver && i == 0usize,
+                types,
+                ext,
+                table,
+            ) {
+                // What the callee may store in operand `i`.
+                let from = self.fresh_var();
+                for j in 0usize..operands.len() {
+                    if j != i && j < refs.len() && j < carried.len() {
+                        // A `&mut` operand never lends its referent, unless the callee takes it as `&`.
+                        let explicit_mut = match ast.exprs.get(operands[j]) {
+                            Option::Some(e) => match &e.kind {
+                                ExprKind::Unary { op: UnOp::RefMut, .. } => !types.downgraded.contains_key(&operands[j]),
+                                _ => false,
+                            },
+                            Option::None => false,
+                        };
+                        if !explicit_mut && !(mut_receiver && j == 0usize) {
+                            self.constraints.push(LoanConstraint::Subset { sub: refs[j], sup: from, span });
+                        }
+                        self.constraints.push(LoanConstraint::Subset { sub: carried[j], sup: from, span });
+                    }
+                }
+                let mut roots: Vec<(LocalId, Vec<u32>)> = Vec::new();
+                let mut suffix: Vec<u32> = Vec::new();
+                if !place_roots(operands[i], ast, res_map, types, &mut suffix, &mut roots, depth) {
+                    self.constraints.push(LoanConstraint::Unplaced { stored: Option::Some(from), own: Option::None, span });
+                }
+                for k in 0usize..roots.len() {
+                    self.union_into_place(ctx, roots[k].0, from, span);
+                }
+            }
+        }
+    }
+
+    /// Whether the result of `call` may hold a reference, and so keep a `&mut` argument
+    /// borrowed. An opaque `T` cannot borrow from the argument.
+    fn result_may_borrow(&self, call: ExprId, types: &TypeTable, ext: &ExternOwnershipMap) -> bool {
+        match types.expr_tys.get(&call) {
+            Option::Some(ty) => self.type_has_concrete_loan_carrier(*ty, types, ext),
+            Option::None => true,
+        }
+    }
+
     /// Checks whether type `ty` carries a shared reference `&`, also consulting `ext`.
     fn type_carries_loans_with_ext(
         &self,
@@ -1961,7 +3091,38 @@ impl LoanSolver {
         ext: &ExternOwnershipMap,
     ) -> bool {
         let bound = types.arena.tys.len() + 1usize;
-        self.type_carries_loans_rec(ty, types, Option::Some(&ext.adt_carries_loans), bound)
+        self.type_carries_loans_rec(ty, types, Option::Some(&ext.adt_carries_loans), true, bound)
+    }
+
+    /// `type_carries_loans_with_ext`, except that a type the checker could not name holds no
+    /// reference: for the result of an unresolved callee, which would borrow every operand.
+    fn named_type_carries_loans(&self, ty: TyId, types: &TypeTable, ext: &ExternOwnershipMap) -> bool {
+        let bound = types.arena.tys.len() + 1usize;
+        self.type_carries_loans_rec(ty, types, Option::Some(&ext.adt_carries_loans), false, bound)
+    }
+
+    /// Whether the error `inner?` returns early with may hold a reference. A `Result<T, E>` hands
+    /// back `E`; an `Option` hands back nothing; a type that is not known may hand back anything.
+    fn try_error_may_borrow(&self, inner: ExprId, types: &TypeTable, ext: &ExternOwnershipMap) -> bool {
+        let ty = match types.expr_tys.get(&inner) {
+            Option::Some(t) => *t,
+            Option::None => return true,
+        };
+        match types.arena.tys.get(ty) {
+            Option::Some(node) => match &node.kind {
+                TyKind::Adt { args, .. } => {
+                    if args.len() < 2usize {
+                        return false;
+                    }
+                    match &args[1usize] {
+                        GenericArgTy::Type(err) => self.type_carries_loans_with_ext(*err, types, ext),
+                        _ => true,
+                    }
+                }
+                _ => true,
+            },
+            Option::None => true,
+        }
     }
 
     /// Looks up a pre-registered `from p` parameter index for `(def, target_span)`.
@@ -2012,21 +3173,41 @@ impl LoanSolver {
                     returns_loans: false,
                     return_loans: LoanSet::static_empty(),
                     param_contribs: Vec::new(),
+                    generic_params: Vec::new(),
                 };
             }
         };
 
         let returns_loans = self.type_carries_loans_with_ext(fn_sig.exec_ret_ty, types, ext);
-        let param_count = fn_sig.param_tys.len();
         let mut param_passings: Vec<ParamPassing> = Vec::new();
         let mut param_inner_carries: Vec<bool> = Vec::new();
         let mut param_contribs: Vec<ParamLoanContribution> = Vec::new();
+        let mut generic_params: Vec<bool> = Vec::new();
+        // One per call operand: the receiver, which `param_tys` leaves out, comes first.
+        let mut operand_tys: Vec<TyId> = Vec::new();
+        if let Option::Some(sty) = fn_sig.self_param_ty {
+            operand_tys.push(sty);
+        }
+        for i in 0usize..fn_sig.param_tys.len() {
+            operand_tys.push(fn_sig.param_tys[i]);
+        }
+        let param_count = operand_tys.len();
+        // A reference can reach a type parameter's slot even beside concrete reference fields.
+        let bound = types.arena.tys.len() + 1usize;
+        for i in 0usize..operand_tys.len() {
+            let pty = operand_tys[i];
+            generic_params.push(
+                self.type_carries_loans_with_ext(pty, types, ext)
+                    && (!self.type_has_concrete_loan_carrier(pty, types, ext)
+                        || ty_mentions_opaque(pty, types, true, bound)),
+            );
+        }
 
         for i in 0usize..param_count {
             let is_self_ref = i == 0usize && fn_sig.has_self_ref;
             let is_self_mut_ref = i == 0usize && fn_sig.has_self_mut_ref;
             let (passing, inner_ty) = classify_param_ty(
-                fn_sig.param_tys[i],
+                operand_tys[i],
                 is_self_ref,
                 is_self_mut_ref,
                 types,
@@ -2134,14 +3315,21 @@ impl LoanSolver {
             Option::None => {
                 if returns_loans {
                     if uses_receiver_elision(receiver) {
-                        // Rust-style receiver elision: `&self` / `&mut self` defaults to `self` alone.
-                        if param_count > 0usize {
-                            let c0 = param_contribs[0usize];
-                            if c0.includes_referent {
-                                return_loans.insert(LoanAtom::ParamRef(0u32));
+                        // Rust-style receiver elision: a `&self` / `&mut self` result borrows `self`
+                        // alone, and only through a reference of its own. A type parameter in the
+                        // result can only copy or move out what some operand holds.
+                        let bound = types.arena.tys.len() + 1usize;
+                        let borrows = self.type_has_concrete_loan_carrier(fn_sig.exec_ret_ty, types, ext)
+                            || ty_mentions_opaque(fn_sig.exec_ret_ty, types, false, bound);
+                        let generic = ty_mentions_opaque(fn_sig.exec_ret_ty, types, true, bound);
+                        for i in 0usize..param_count {
+                            let ci = param_contribs[i];
+                            let p = u32::truncate(i);
+                            if i == 0usize && ci.includes_referent && borrows {
+                                return_loans.insert(LoanAtom::ParamRef(p));
                             }
-                            if c0.includes_carried {
-                                return_loans.insert(LoanAtom::ParamCarried(0u32));
+                            if (i == 0usize || generic) && ci.includes_carried {
+                                return_loans.insert(LoanAtom::ParamCarried(p));
                             }
                         }
                     } else {
@@ -2170,6 +3358,7 @@ impl LoanSolver {
             returns_loans,
             return_loans,
             param_contribs,
+            generic_params,
         }
     }
 
@@ -2195,6 +3384,92 @@ impl LoanSolver {
         }
     }
 
+    /// Unions `sub` into local `root`. What a `&mut` local holds reaches what it points into
+    /// through `alias_mut_binding`.
+    fn union_into_place(
+        &mut self,
+        ctx: &mut FnLoanCtx,
+        root: LocalId,
+        sub: LoanVarId,
+        span: Span,
+    ) with Alloc {
+        let sup = self.get_or_alloc_local_var(ctx, root);
+        self.constraints.push(LoanConstraint::Subset { sub: sub, sup: sup, span: span });
+        // What is written through a reference is carried by it.
+        match ctx.param_carried_vars.get(&root) {
+            Option::Some(cv) => {
+                let cv = *cv;
+                self.constraints.push(LoanConstraint::Subset { sub: sub, sup: cv, span: span });
+            }
+            Option::None => {}
+        }
+    }
+
+    /// Marks what the parameters bound since `param_mark`, of the closure or handler arm at
+    /// `scope`, lend: the body may not keep it past the call.
+    fn lend_params(
+        &mut self,
+        param_mark: usize,
+        scope: u32,
+        span: Span,
+        types: &TypeTable,
+        ext: &ExternOwnershipMap,
+        ctx: &mut FnLoanCtx,
+    ) with Alloc {
+        for i in param_mark..ctx.bound_locals.len() {
+            let lid = ctx.bound_locals[i];
+            let place = u32::truncate(ctx.param_list.len());
+            ctx.param_list.push((lid, scope, span));
+            let _ = ctx.closure_params.insert(lid, place);
+            let lends = match types.local_tys.get(&lid) {
+                Option::Some(lt) => {
+                    ty_is_infer(*lt, types) || ty_is_mut_ref_local(lid, types)
+                        || self.type_has_concrete_loan_carrier(*lt, types, ext)
+                }
+                Option::None => true,
+            };
+            if lends {
+                let lvar = self.get_or_alloc_local_var(ctx, lid);
+                self.constraints.push(LoanConstraint::AddAtom {
+                    var: lvar,
+                    atom: LoanAtom::ParamRef(CLOSURE_PARAM_ATOMS + place),
+                    span,
+                });
+            }
+        }
+    }
+
+    /// Borrows, into closure value `closure_var`, each local the closure body uses but does not
+    /// bind: the closure holds a reference to it.
+    fn borrow_captures(
+        &mut self,
+        closure_var: LoanVarId,
+        scope: u32,
+        expr_mark: usize,
+        bound_mark: usize,
+        short_mark: usize,
+        span: Span,
+        res_map: &ResolveMap,
+        table: &mut LoanTable,
+        ctx: &mut FnLoanCtx,
+    ) with Alloc {
+        let captured = captures_since(expr_mark, bound_mark, short_mark, res_map, ctx);
+        for k in 0usize..captured.len() {
+            let (lid, eid) = captured[k];
+            let _ = ctx.captured.insert(capture_key(scope, lid), true);
+            let lvar = self.get_or_alloc_local_var(ctx, lid);
+            self.constraints.push(LoanConstraint::Subset { sub: lvar, sup: closure_var, span });
+            // The closure points at the variable itself, so a reference variable is borrowed too.
+            let loan = self.alloc_local_loan(lid, Vec::new(), eid, span, table);
+            let _ = ctx.slot_loans.insert(loan.index(), true);
+            self.constraints.push(LoanConstraint::AddAtom {
+                var: closure_var,
+                atom: LoanAtom::Local(loan),
+                span,
+            });
+        }
+    }
+
     /// Allocates a fresh `LoanId` and records its `LocalLoanOrigin` in `table.local_loans`.
     fn alloc_local_loan(
         &mut self,
@@ -2216,6 +3491,175 @@ impl LoanSolver {
             span,
         });
         id
+    }
+
+    /// Records that `site` borrows a temporary into `into`.
+    fn borrow_temporary(
+        &mut self,
+        site: ExprId,
+        into: LoanVarId,
+        span: Span,
+        table: &mut LoanTable,
+        ctx: &mut FnLoanCtx,
+    ) with Alloc {
+        let root = LocalId(TEMPORARY_ROOTS.wrapping_add(site.index()));
+        let _ = ctx.local_scope.insert(root, ctx.rerun_now);
+        let loan = self.alloc_local_loan(root, Vec::new(), site, span, table);
+        self.constraints.push(LoanConstraint::AddAtom { var: into, atom: LoanAtom::Local(loan), span });
+    }
+
+    /// Refuses a local that holds a reference into what ends before it does: a local or temporary
+    /// of an inner block, or of a loop or closure body that runs again and reuses its slot.
+    fn check_scopes(
+        &self,
+        var_sets: &Vec<LoanSet>,
+        ast: &AstArena,
+        types: &TypeTable,
+        table: &LoanTable,
+        ctx: &FnLoanCtx,
+    ) with Diag + Alloc {
+        let msg = "a reference outlives what it borrows: the block or loop iteration declaring it ends first";
+        let help = Option::Some("declare what is borrowed where the reference is, copy the value, or narrow the callee's `from` clause");
+        let mut reported: HashMap<u32, bool> = HashMap::new();
+        for i in 0usize..ctx.local_list.len() {
+            let (holder, var) = ctx.local_list[i];
+            let vu = var.index() as usize;
+            if ctx.ghost_locals.contains_key(&holder) || vu >= var_sets.len() {
+                continue;
+            }
+            let held = ctx.scope_of(holder);
+            // A closure's `&mut` parameter is its caller's memory: it keeps only what it came with.
+            let callers: Option<Span> = match ctx.closure_params.get(&holder) {
+                Option::Some(k) if ty_is_mut_ref_local(holder, types) => {
+                    Option::Some(ctx.param_list[*k as usize].2)
+                }
+                _ => Option::None,
+            };
+            let atoms = var_sets[vu].as_slice();
+            for a in 0usize..atoms.len() {
+                match atoms[a] {
+                    LoanAtom::Local(id) => {
+                        let idx = id.index() as usize;
+                        if idx >= table.local_loans.len() || reported.contains_key(&id.index()) {
+                            continue;
+                        }
+                        let origin = &table.local_loans[idx];
+                        if (callers.is_some() && origin.root_local != holder)
+                            || !ctx.within(held, self.lent_scope(origin, ast, types, ctx))
+                        {
+                            let _ = reported.insert(id.index(), true);
+                            report_loan_error("escaping-local-loan", msg, origin.span, help);
+                        }
+                    }
+                    LoanAtom::ParamRef(q) | LoanAtom::ParamCarried(q) => {
+                        let lent: Option<(LocalId, u32, Span)> =
+                            if q >= CLOSURE_PARAM_ATOMS && ((q - CLOSURE_PARAM_ATOMS) as usize) < ctx.param_list.len() {
+                                Option::Some(ctx.param_list[(q - CLOSURE_PARAM_ATOMS) as usize])
+                            } else {
+                                Option::None
+                            };
+                        // What a closure's parameter lends ends with the call, so the body may not
+                        // put it in what it captures.
+                        let kept: Option<Span> = match lent {
+                            Option::Some((param, scope, span)) => {
+                                if param != holder
+                                    && (callers.is_some()
+                                        || (!ctx.within(held, scope)
+                                            && ctx.captured.contains_key(&capture_key(scope, holder))))
+                                {
+                                    Option::Some(span)
+                                } else {
+                                    Option::None
+                                }
+                            }
+                            Option::None => callers,
+                        };
+                        if let Option::Some(span) = kept {
+                            if !reported.contains_key(&q) {
+                                let _ = reported.insert(q, true);
+                                let what = "a closure or handler arm cannot keep what its parameter borrows: the borrow may end with the call";
+                                report_loan_error("escaping-local-loan", what, span, help);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for i in 0usize..ctx.lends.len() {
+            let (holder, lent, span) = ctx.lends[i];
+            if !ctx.ghost_locals.contains_key(&holder) && !ctx.within(ctx.scope_of(holder), ctx.scope_of(lent)) {
+                report_loan_error("escaping-local-loan", msg, span, help);
+            }
+        }
+        // The perform site, which resumption reaches, is not tracked: only what lives as long
+        // as the function may be resumed with.
+        for i in 0usize..ctx.resumed.len() {
+            let (var, span) = ctx.resumed[i];
+            let vu = var.index() as usize;
+            if vu >= var_sets.len() {
+                continue;
+            }
+            let atoms = var_sets[vu].as_slice();
+            for a in 0usize..atoms.len() {
+                let LoanAtom::Local(id) = atoms[a] else { continue; };
+                let idx = id.index() as usize;
+                if idx < table.local_loans.len()
+                    && self.lent_scope(&table.local_loans[idx], ast, types, ctx) != 0u32
+                {
+                    let what = "a handler cannot resume with a reference to a local or temporary of an inner block";
+                    report_loan_error("escaping-local-loan", what, span, help);
+                    break;
+                }
+            }
+        }
+        for i in 0usize..ctx.closure_returns.len() {
+            let (scope, var, span) = ctx.closure_returns[i];
+            let vu = var.index() as usize;
+            if vu >= var_sets.len() {
+                continue;
+            }
+            let atoms = var_sets[vu].as_slice();
+            for a in 0usize..atoms.len() {
+                let LoanAtom::Local(id) = atoms[a] else { continue; };
+                let idx = id.index() as usize;
+                if idx >= table.local_loans.len() {
+                    continue;
+                }
+                let origin = &table.local_loans[idx];
+                if ctx.within(self.lent_scope(origin, ast, types, ctx), scope) {
+                    let what = "a closure cannot return a reference to its own local or temporary";
+                    report_loan_error("escaping-local-loan", what, span, help);
+                    break;
+                }
+            }
+        }
+    }
+
+    /// The scope of what `origin` borrows: through a `&mut` local, of what that names.
+    fn lent_scope(
+        &self,
+        origin: &LocalLoanOrigin,
+        ast: &AstArena,
+        types: &TypeTable,
+        ctx: &FnLoanCtx,
+    ) -> u32 {
+        let mut root = origin.root_local;
+        if !ctx.slot_loans.contains_key(&origin.id.index()) && !borrows_path(origin.expr, ast) {
+            for _ in 0usize..8usize {
+                if !ty_is_mut_ref_local(root, types) {
+                    break;
+                }
+                // What a `&mut` parameter of a closure names belongs to its caller.
+                if ctx.closure_params.contains_key(&root) {
+                    return 0u32;
+                }
+                match ctx.mut_ref_roots.get(&root) {
+                    Option::Some(n) => root = *n,
+                    Option::None => break,
+                }
+            }
+        }
+        ctx.scope_of(root)
     }
 
     /// Registers heuristic/span-matched `from p` bindings for `fn_item` before calling
@@ -2252,9 +3696,11 @@ impl LoanSolver {
             let mut match_count: u32 = 0u32;
             let mut fallback_len_match: Option<u32> = Option::None;
             let mut idx_u32: u32 = 0u32;
+            // `param_tys` leaves the receiver out.
+            let selves: usize = if fn_item.params.self_param.is_some() { 1usize } else { 0usize };
             for p in 0usize..param_spans.len() {
                 let (is_self_p, p_span) = param_spans[p];
-                if !is_self_p {
+                if !is_self_p && p >= selves {
                     if p_span == src.target {
                         matched = Option::Some(idx_u32);
                         match_count = 1u32;
@@ -2265,12 +3711,12 @@ impl LoanSolver {
                     } else {
                         0u32
                     };
-                    if p_len == target_len && p < fn_sig.param_tys.len() {
+                    if p_len == target_len && p - selves < fn_sig.param_tys.len() {
                         if fallback_len_match.is_none() {
                             fallback_len_match = Option::Some(idx_u32);
                         }
                         let (passing, inner_ty) = classify_param_ty(
-                            fn_sig.param_tys[p],
+                            fn_sig.param_tys[p - selves],
                             false,
                             false,
                             types,
@@ -2378,10 +3824,37 @@ impl LoanSolver {
         }
 
         let scrut_is_ref = expr_is_shared_ref_in_ctx(scrut_expr, ast, res_map, types, &*ctx);
+        // A reference bound inside `*r` carries what `*r` holds, apart from borrowing it.
+        let scrut_carried: Option<LoanVarId> = match res_map.expr_res.get(&scrut_expr) {
+            Option::Some(Resolution::Local(sl)) => match ctx.param_carried_vars.get(sl) {
+                Option::Some(cv) => Option::Some(*cv),
+                Option::None => Option::None,
+            },
+            _ => Option::None,
+        };
         let mut bound_locals: Vec<LocalId> = Vec::new();
         collect_pat_locals(pat_id, ast, res_map, &mut bound_locals, next_depth);
         for k in 0usize..bound_locals.len() {
             let lid = bound_locals[k];
+            ctx.bound_locals.push(lid);
+            self.alias_mut_binding(lid, scrut_expr, span, ast, res_map, types, ext, ctx, next_depth);
+            note_mut_root(lid, scrut_expr, ast, res_map, types, ctx, next_depth);
+            match (scrut_carried, types.local_tys.get(&lid)) {
+                (Option::Some(cv), Option::Some(lt)) => {
+                    if ty_is_shared_ref(*lt, types) {
+                        let bcv = match ctx.param_carried_vars.get(&lid) {
+                            Option::Some(v) => *v,
+                            Option::None => {
+                                let v = self.fresh_var();
+                                let _ = ctx.param_carried_vars.insert(lid, v);
+                                v
+                            }
+                        };
+                        self.constraints.push(LoanConstraint::Subset { sub: cv, sup: bcv, span });
+                    }
+                }
+                _ => {}
+            }
             let local_known_loan_free = match types.local_tys.get(&lid) {
                 Option::Some(lt) => {
                     if ty_is_shared_ref(*lt, types) {
@@ -2433,12 +3906,15 @@ impl LoanSolver {
             Option::Some(b) => b,
             Option::None => return block_var,
         };
+        let is_body = ctx.at_body;
+        ctx.at_body = false;
+        let saved = if is_body { Option::None } else { Option::Some(ctx.enter(false)) };
         for i in 0u32..block.stmts.len() {
             let stmt_id = block.stmts.at(i);
             match ast.stmts.get(stmt_id) {
                 Option::None => {}
                 Option::Some(stmt) => match &stmt.kind {
-                    StmtKind::Let { pat, init, else_block, .. } => {
+                    StmtKind::Let { is_ghost, pat, init, else_block, .. } => {
                         let init_var = self.gen_expr_constraints(
                             *init,
                             ast,
@@ -2461,6 +3937,14 @@ impl LoanSolver {
                             ctx,
                             next_depth,
                         );
+                        self.record_mut_ref_root(*pat, *init, ast, res_map, types, ctx, next_depth);
+                        if *is_ghost {
+                            let mut bound: Vec<LocalId> = Vec::new();
+                            collect_pat_locals(*pat, ast, res_map, &mut bound, next_depth);
+                            for k in 0usize..bound.len() {
+                                let _ = ctx.ghost_locals.insert(bound[k], true);
+                            }
+                        }
                         match else_block {
                             Option::Some(eb) => {
                                 let _ = self.gen_block_constraints(
@@ -2498,24 +3982,27 @@ impl LoanSolver {
                             ctx,
                             next_depth,
                         );
-                        let mut fp: Vec<u32> = Vec::new();
-                        match extract_place_origin(*lhs, ast, res_map, &mut fp, next_depth) {
-                            Option::Some(root_lid) => {
-                                // Assigning a `&`-carrying value into a local or its field unions
-                                // its loans into the local's carried loan set (handling loops).
-                                let lvar = self.get_or_alloc_local_var(ctx, root_lid);
-                                self.constraints.push(LoanConstraint::Subset {
-                                    sub: rhs_var,
-                                    sup: lvar,
-                                    span: stmt.span,
-                                });
+                        // Assigning a `&`-carrying value into a local or its field unions its loans
+                        // into the local's carried loan set (handling loops).
+                        self.store_into(*lhs, *rhs, rhs_var, stmt.span, ast, res_map, types, ext, ctx, next_depth);
+                        // `r = &mut t;` lends `t` to `r`, which no loan records.
+                        if let Option::Some(Resolution::Local(r)) = res_map.expr_res.get(lhs) {
+                            if ty_is_mut_ref_local(*r, types) {
+                                let mut lent: Vec<LocalId> = Vec::new();
+                                mut_lends(*rhs, ast, res_map, types, &mut lent, next_depth);
+                                for k in 0usize..lent.len() {
+                                    ctx.lends.push((*r, lent[k], stmt.span));
+                                }
                             }
-                            Option::None => {}
                         }
                     }
                     StmtKind::Expr { expr, .. }
                     | StmtKind::GhostBlock(expr)
                     | StmtKind::GhostExpr { expr, .. } => {
+                        let was_ghost = ctx.in_ghost;
+                        if let StmtKind::GhostBlock(_) = &stmt.kind {
+                            ctx.in_ghost = true;
+                        }
                         let _ = self.gen_expr_constraints(
                             *expr,
                             ast,
@@ -2526,6 +4013,7 @@ impl LoanSolver {
                             ctx,
                             next_depth,
                         );
+                        ctx.in_ghost = was_ghost;
                     }
                     StmtKind::Defer(db) => {
                         let _ = self.gen_block_constraints(
@@ -2574,6 +4062,9 @@ impl LoanSolver {
                 });
             }
             Option::None => {}
+        }
+        if let Option::Some(s) = saved {
+            ctx.leave(s);
         }
         block_var
     }
@@ -2641,7 +4132,10 @@ impl LoanSolver {
                                     Option::None => val_var,
                                 }
                             }
-                            _ => val_var,
+                            _ => match ctx.expr_carried_vars.get(&arg_expr) {
+                                Option::Some(cv) => *cv,
+                                Option::None => val_var,
+                            },
                         };
                         let ref_var = self.fresh_var();
                         self.constraints.push(LoanConstraint::Subset {
@@ -2674,39 +4168,16 @@ impl LoanSolver {
                                     }
                                 }
                                 Option::None => {
+                                    self.borrow_place(
+                                        ref_var, arg_expr, arg_expr, expr.span, ast, res_map, types, table, ctx,
+                                        next_depth,
+                                    );
                                     let mut fp: Vec<u32> = Vec::new();
-                                    match extract_place_origin(arg_expr, ast, res_map, &mut fp, next_depth) {
-                                        Option::Some(root_lid) => {
-                                            let root_is_shared_ref =
-                                                ctx.param_carried_vars.contains_key(&root_lid)
-                                                    || ctx.shared_ref_locals.contains_key(&root_lid)
-                                                    || match types.local_tys.get(&root_lid) {
-                                                        Option::Some(lt) => ty_is_shared_ref(*lt, types),
-                                                        Option::None => false,
-                                                    };
-                                            if root_is_shared_ref {
-                                                let rvar = self.get_or_alloc_local_var(ctx, root_lid);
-                                                self.constraints.push(LoanConstraint::Subset {
-                                                    sub: rvar,
-                                                    sup: ref_var,
-                                                    span: expr.span,
-                                                });
-                                            } else {
-                                                let loan_id = self.alloc_local_loan(
-                                                    root_lid,
-                                                    fp,
-                                                    arg_expr,
-                                                    expr.span,
-                                                    table,
-                                                );
-                                                self.constraints.push(LoanConstraint::AddAtom {
-                                                    var: ref_var,
-                                                    atom: LoanAtom::Local(loan_id),
-                                                    span: expr.span,
-                                                });
-                                            }
-                                        }
-                                        Option::None => {}
+                                    if extract_place_origin(arg_expr, ast, res_map, types, &mut fp, next_depth).is_none()
+                                        && !expr_may_be_pointer(arg_expr, ast, res_map, types)
+                                        && borrows_temporary(arg_expr, ast, res_map, types, next_depth)
+                                    {
+                                        self.borrow_temporary(arg_expr, ref_var, expr.span, table, ctx);
                                     }
                                 }
                             }
@@ -2720,7 +4191,10 @@ impl LoanSolver {
                                     Option::None => val_var,
                                 }
                             }
-                            _ => val_var,
+                            _ => match ctx.expr_carried_vars.get(&arg_expr) {
+                                Option::Some(cv) => *cv,
+                                Option::None => val_var,
+                            },
                         };
                         (val_var, carried_var)
                     }
@@ -2794,6 +4268,11 @@ impl LoanSolver {
                     ctx,
                     next_depth,
                 );
+                // A `&mut` given where `&` is expected borrows like `&`.
+                let op = match op {
+                    UnOp::RefMut if types.downgraded.contains_key(&expr_id) => UnOp::Ref,
+                    o => *o,
+                };
                 match op {
                     UnOp::Ref => {
                         // `&place`:
@@ -2827,39 +4306,14 @@ impl LoanSolver {
                                     sup: expr_var,
                                     span: sp,
                                 });
+                                self.borrow_place(
+                                    expr_var, *operand, expr_id, sp, ast, res_map, types, table, ctx, next_depth,
+                                );
                                 let mut fp: Vec<u32> = Vec::new();
-                                match extract_place_origin(*operand, ast, res_map, &mut fp, next_depth) {
-                                    Option::Some(root_lid) => {
-                                        let root_is_shared_ref =
-                                            ctx.param_carried_vars.contains_key(&root_lid)
-                                                || ctx.shared_ref_locals.contains_key(&root_lid)
-                                                || match types.local_tys.get(&root_lid) {
-                                                    Option::Some(lt) => ty_is_shared_ref(*lt, types),
-                                                    Option::None => false,
-                                                };
-                                        if root_is_shared_ref {
-                                            let rvar = self.get_or_alloc_local_var(ctx, root_lid);
-                                            self.constraints.push(LoanConstraint::Subset {
-                                                sub: rvar,
-                                                sup: expr_var,
-                                                span: sp,
-                                            });
-                                        } else {
-                                            let loan_id = self.alloc_local_loan(
-                                                root_lid,
-                                                fp,
-                                                expr_id,
-                                                sp,
-                                                table,
-                                            );
-                                            self.constraints.push(LoanConstraint::AddAtom {
-                                                var: expr_var,
-                                                atom: LoanAtom::Local(loan_id),
-                                                span: sp,
-                                            });
-                                        }
-                                    }
-                                    Option::None => {}
+                                if extract_place_origin(*operand, ast, res_map, types, &mut fp, next_depth).is_none()
+                                    && borrows_temporary(*operand, ast, res_map, types, next_depth)
+                                {
+                                    self.borrow_temporary(expr_id, expr_var, sp, table, ctx);
                                 }
                             }
                         }
@@ -2897,6 +4351,9 @@ impl LoanSolver {
                             sup: expr_var,
                             span: sp,
                         });
+                        if *op == UnOp::RefMut && borrows_temporary(*operand, ast, res_map, types, next_depth) {
+                            self.borrow_temporary(expr_id, expr_var, sp, table, ctx);
+                        }
                     }
                 }
             }
@@ -2993,7 +4450,7 @@ impl LoanSolver {
                 // into the struct's unified carried-loan set.
                 for i in 0usize..fields.len() {
                     match &fields[i] {
-                        FieldInitAst::Field { value, .. } => match value {
+                        FieldInitAst::Field { name, value, .. } => match value {
                             Option::Some(v_expr) => {
                                 let fv = self.gen_expr_constraints(
                                     *v_expr,
@@ -3011,7 +4468,18 @@ impl LoanSolver {
                                     span: sp,
                                 });
                             }
-                            Option::None => {}
+                            Option::None => {
+                                // `S { r }` stores the local `r`.
+                                if let Option::Some(lid) = res_map.shorthand_res.get(&(name.file.index(), name.lo, name.hi)) {
+                                    ctx.shorthand_uses.push((*lid, expr_id));
+                                    let lvar = self.get_or_alloc_local_var(ctx, *lid);
+                                    self.constraints.push(LoanConstraint::Subset {
+                                        sub: lvar,
+                                        sup: expr_var,
+                                        span: sp,
+                                    });
+                                }
+                            }
                         },
                         FieldInitAst::Splice(_) => {}
                     }
@@ -3107,7 +4575,7 @@ impl LoanSolver {
             }
 
             ExprKind::Call { callee, args } => {
-                let _ = self.gen_expr_constraints(
+                let callee_var = self.gen_expr_constraints(
                     *callee,
                     ast,
                     res_map,
@@ -3117,12 +4585,25 @@ impl LoanSolver {
                     ctx,
                     next_depth,
                 );
+                let callee_def = match res_map.expr_res.get(callee) {
+                    Option::Some(Resolution::Def(_, d)) => Option::Some(*d),
+                    _ => match res_map.expr_res.get(&expr_id) {
+                        Option::Some(Resolution::Def(_, d)) => Option::Some(*d),
+                        _ => Option::None,
+                    },
+                };
+                let mut operands: Vec<ExprId> = Vec::new();
+                for i in 0usize..args.len() {
+                    operands.push(args[i].expr);
+                }
+                let out_borrows = self.has_loan_sink(callee_def, &operands, false, types, ext, table)
+                    || self.result_may_borrow(expr_id, types, ext);
                 let mut arg_ref_vars: Vec<LoanVarId> = Vec::new();
                 let mut arg_carried_vars: Vec<LoanVarId> = Vec::new();
                 for i in 0usize..args.len() {
                     let (rv, cv) = self.eval_call_arg_loans(
                         args[i].expr,
-                        false,
+                        out_borrows && arg_reborrows(args[i].expr, types),
                         ast,
                         res_map,
                         types,
@@ -3134,13 +4615,8 @@ impl LoanSolver {
                     arg_ref_vars.push(rv);
                     arg_carried_vars.push(cv);
                 }
-                let callee_def = match res_map.expr_res.get(callee) {
-                    Option::Some(Resolution::Def(_, d)) => Option::Some(*d),
-                    _ => match res_map.expr_res.get(&expr_id) {
-                        Option::Some(Resolution::Def(_, d)) => Option::Some(*d),
-                        _ => Option::None,
-                    },
-                };
+                let sum_ref_vars = self.result_operands(expr_id, &operands, arg_ref_vars.as_slice(), types, ctx);
+                let sum_carried_vars = self.result_operands(expr_id, &operands, arg_carried_vars.as_slice(), types, ctx);
                 self.apply_callee_loan_summary(
                     callee_def,
                     false,
@@ -3148,12 +4624,45 @@ impl LoanSolver {
                     expr_id,
                     expr_var,
                     sp,
-                    arg_ref_vars.as_slice(),
-                    arg_carried_vars.as_slice(),
+                    &operands,
+                    sum_ref_vars.as_slice(),
+                    sum_carried_vars.as_slice(),
+                    ast,
                     types,
                     ext,
                     table,
+                    ctx,
                 );
+                self.flow_into_loan_sinks(
+                    callee_def,
+                    &operands,
+                    false,
+                    arg_ref_vars.as_slice(),
+                    arg_carried_vars.as_slice(),
+                    sp,
+                    ast,
+                    res_map,
+                    types,
+                    ext,
+                    table,
+                    ctx,
+                    next_depth,
+                );
+                // What a closure value returns may be what it captured.
+                if callee_def.is_none() {
+                    let may_hold = match types.expr_tys.get(&expr_id) {
+                        Option::Some(rt) => {
+                            let bound = types.arena.tys.len() + 1usize;
+                            ty_mentions_unknown(*rt, types, bound)
+                                || self.type_carries_loans_with_ext(*rt, types, ext)
+                                || ty_mentions_opaque(*rt, types, false, bound)
+                        }
+                        Option::None => true,
+                    };
+                    if may_hold {
+                        self.constraints.push(LoanConstraint::Subset { sub: callee_var, sup: expr_var, span: sp });
+                    }
+                }
             }
 
             ExprKind::MethodCall { receiver, args, .. } => {
@@ -3182,6 +4691,17 @@ impl LoanSolver {
                         },
                     }
                 };
+                let mut operands: Vec<ExprId> = Vec::new();
+                operands.push(*receiver);
+                for i in 0usize..args.len() {
+                    operands.push(args[i].expr);
+                }
+                let mut_receiver = match types.method_self_passing.get(&expr_id) {
+                    Option::Some(3u8) => true,
+                    _ => false,
+                };
+                let out_borrows = self.has_loan_sink(callee_def, &operands, mut_receiver, types, ext, table)
+                    || self.result_may_borrow(expr_id, types, ext);
                 let mut arg_ref_vars: Vec<LoanVarId> = Vec::new();
                 let mut arg_carried_vars: Vec<LoanVarId> = Vec::new();
                 let (recv_ref, recv_carried) = self.eval_call_arg_loans(
@@ -3200,7 +4720,7 @@ impl LoanSolver {
                 for i in 0usize..args.len() {
                     let (rv, cv) = self.eval_call_arg_loans(
                         args[i].expr,
-                        false,
+                        out_borrows && arg_reborrows(args[i].expr, types),
                         ast,
                         res_map,
                         types,
@@ -3212,6 +4732,8 @@ impl LoanSolver {
                     arg_ref_vars.push(rv);
                     arg_carried_vars.push(cv);
                 }
+                let sum_ref_vars = self.result_operands(expr_id, &operands, arg_ref_vars.as_slice(), types, ctx);
+                let sum_carried_vars = self.result_operands(expr_id, &operands, arg_carried_vars.as_slice(), types, ctx);
                 self.apply_callee_loan_summary(
                     callee_def,
                     true,
@@ -3219,15 +4741,34 @@ impl LoanSolver {
                     expr_id,
                     expr_var,
                     sp,
-                    arg_ref_vars.as_slice(),
-                    arg_carried_vars.as_slice(),
+                    &operands,
+                    sum_ref_vars.as_slice(),
+                    sum_carried_vars.as_slice(),
+                    ast,
                     types,
                     ext,
                     table,
+                    ctx,
+                );
+                self.flow_into_loan_sinks(
+                    callee_def,
+                    &operands,
+                    mut_receiver,
+                    arg_ref_vars.as_slice(),
+                    arg_carried_vars.as_slice(),
+                    sp,
+                    ast,
+                    res_map,
+                    types,
+                    ext,
+                    table,
+                    ctx,
+                    next_depth,
                 );
             }
 
             ExprKind::Try(inner) | ExprKind::Cast { expr: inner, .. } => {
+                ctx.early_exits = ctx.early_exits.wrapping_add(1usize);
                 let iv = self.gen_expr_constraints(
                     *inner,
                     ast,
@@ -3243,6 +4784,20 @@ impl LoanSolver {
                     sup: expr_var,
                     span: sp,
                 });
+                // `?` also returns the error it holds, with whatever that borrows.
+                if let ExprKind::Try(_) = &expr.kind {
+                    if ctx.returns_loans && self.try_error_may_borrow(*inner, types, ext) {
+                        self.constraints.push(LoanConstraint::ReturnCheck {
+                            actual: iv,
+                            span: sp,
+                        });
+                    }
+                    if let Option::Some(ret) = ctx.closure_ret {
+                        if self.try_error_may_borrow(*inner, types, ext) {
+                            self.constraints.push(LoanConstraint::Subset { sub: iv, sup: ret, span: sp });
+                        }
+                    }
+                }
             }
 
             ExprKind::Binary { lhs, rhs, .. } => {
@@ -3265,8 +4820,9 @@ impl LoanSolver {
                 }
             }
 
-            ExprKind::Return(opt_val) => match opt_val {
-                Option::Some(v) => {
+            ExprKind::Return(opt_val) => {
+                ctx.early_exits = ctx.early_exits.wrapping_add(1usize);
+                if let Option::Some(v) = opt_val {
                     let vv = self.gen_expr_constraints(
                         *v,
                         ast,
@@ -3283,11 +4839,13 @@ impl LoanSolver {
                             span: sp,
                         });
                     }
+                    if let Option::Some(ret) = ctx.closure_ret {
+                        self.constraints.push(LoanConstraint::Subset { sub: vv, sup: ret, span: sp });
+                    }
                 }
-                Option::None => {}
-            },
+            }
 
-            ExprKind::Break { value, .. } => match value {
+            ExprKind::Break { label, value } => match value {
                 Option::Some(v) => {
                     let vv = self.gen_expr_constraints(
                         *v,
@@ -3299,15 +4857,35 @@ impl LoanSolver {
                         ctx,
                         next_depth,
                     );
-                    match ctx.loop_break_vars.last() {
-                        Option::Some(lvar) => {
+                    // `break 'l v` is the value of `'l: ..`, not of the innermost loop.
+                    let named = match res_map.label_targets.get(&expr_id) {
+                        Option::Some(target) => match ctx.expr_vars.get(target) {
+                            Option::Some(tvar) => Option::Some(*tvar),
+                            Option::None => Option::None,
+                        },
+                        Option::None => Option::None,
+                    };
+                    match named {
+                        Option::Some(tvar) => {
                             self.constraints.push(LoanConstraint::Subset {
                                 sub: vv,
-                                sup: *lvar,
+                                sup: tvar,
                                 span: sp,
                             });
                         }
-                        Option::None => {}
+                        Option::None => {
+                            // A label nothing names may be any enclosing loop's.
+                            let n = ctx.loop_break_vars.len();
+                            let first = if label.is_some() || n == 0usize { 0usize } else { n - 1usize };
+                            for k in first..n {
+                                let lvar = ctx.loop_break_vars[k];
+                                self.constraints.push(LoanConstraint::Subset {
+                                    sub: vv,
+                                    sup: lvar,
+                                    span: sp,
+                                });
+                            }
+                        }
                     }
                 }
                 Option::None => {}
@@ -3325,6 +4903,7 @@ impl LoanSolver {
                         ctx,
                         next_depth,
                     );
+                    ctx.resumed.push((vv, sp));
                     self.constraints.push(LoanConstraint::Subset {
                         sub: vv,
                         sup: expr_var,
@@ -3371,6 +4950,7 @@ impl LoanSolver {
             }
 
             ExprKind::If { cond, then_block, else_expr } => {
+                let saved = ctx.enter(false);
                 let _ = self.gen_expr_constraints(
                     *cond,
                     ast,
@@ -3396,6 +4976,7 @@ impl LoanSolver {
                     sup: expr_var,
                     span: sp,
                 });
+                ctx.leave(saved);
                 match else_expr {
                     Option::Some(ee) => {
                         let ev = self.gen_expr_constraints(
@@ -3458,6 +5039,7 @@ impl LoanSolver {
                     let arm_id = arms.at(i);
                     match ast.arms.get(arm_id) {
                         Option::Some(MatchArm::Arm { pat, guard, body, .. }) => {
+                            let saved = ctx.enter(false);
                             self.bind_pat_loans_from_expr(
                                 *pat,
                                 *scrutinee,
@@ -3524,20 +5106,10 @@ impl LoanSolver {
                                         ctx,
                                         next_depth,
                                     );
-                                    let mut fp: Vec<u32> = Vec::new();
-                                    match extract_place_origin(*lhs, ast, res_map, &mut fp, next_depth) {
-                                        Option::Some(lid) => {
-                                            let lv = self.get_or_alloc_local_var(ctx, lid);
-                                            self.constraints.push(LoanConstraint::Subset {
-                                                sub: rv,
-                                                sup: lv,
-                                                span: sp,
-                                            });
-                                        }
-                                        Option::None => {}
-                                    }
+                                    self.store_into(*lhs, *rhs, rv, sp, ast, res_map, types, ext, ctx, next_depth);
                                 }
                             }
+                            ctx.leave(saved);
                         }
                         _ => {}
                     }
@@ -3545,6 +5117,7 @@ impl LoanSolver {
             }
 
             ExprKind::Loop { body, .. } => {
+                let saved = ctx.enter(true);
                 ctx.loop_break_vars.push(expr_var);
                 let _ = self.gen_block_constraints(
                     *body,
@@ -3557,9 +5130,11 @@ impl LoanSolver {
                     next_depth,
                 );
                 let _ = ctx.loop_break_vars.pop();
+                ctx.leave(saved);
             }
 
             ExprKind::While { cond, body, .. } => {
+                let saved = ctx.enter(true);
                 let _ = self.gen_expr_constraints(*cond, ast, res_map, types, ext, table, ctx, next_depth);
                 ctx.loop_break_vars.push(expr_var);
                 let _ = self.gen_block_constraints(
@@ -3573,6 +5148,7 @@ impl LoanSolver {
                     next_depth,
                 );
                 let _ = ctx.loop_break_vars.pop();
+                ctx.leave(saved);
             }
 
             ExprKind::For { pat, iter_expr, body, .. } => {
@@ -3586,10 +5162,14 @@ impl LoanSolver {
                     ctx,
                     next_depth,
                 );
+                let saved = ctx.enter(true);
                 let mut bound_locals: Vec<LocalId> = Vec::new();
                 collect_pat_locals(*pat, ast, res_map, &mut bound_locals, next_depth);
                 for k in 0usize..bound_locals.len() {
                     let lid = bound_locals[k];
+                    ctx.bound_locals.push(lid);
+                    self.alias_mut_binding(lid, *iter_expr, sp, ast, res_map, types, ext, ctx, next_depth);
+                    note_mut_root(lid, *iter_expr, ast, res_map, types, ctx, next_depth);
                     let loan_free = match types.local_tys.get(&lid) {
                         Option::Some(lt) => {
                             !ty_is_infer(*lt, types)
@@ -3618,6 +5198,7 @@ impl LoanSolver {
                     next_depth,
                 );
                 let _ = ctx.loop_break_vars.pop();
+                ctx.leave(saved);
             }
 
             ExprKind::Handle { scrutinee, arms, .. } => {
@@ -3638,83 +5219,132 @@ impl LoanSolver {
                 });
                 for i in 0u32..arms.len() {
                     let arm_id = arms.at(i);
+                    let bound_mark = ctx.bound_locals.len();
+                    let expr_mark = ctx.expr_list.len();
+                    let short_mark = ctx.shorthand_uses.len();
+                    let saved = ctx.enter(true);
+                    let arm_scope = ctx.scope_now;
                     match ast.handler_arms.get(arm_id) {
-                        Option::Some(arm) => match &arm.body {
-                            ArmBody::Expr(ae) => {
-                                let av = self.gen_expr_constraints(
-                                    *ae,
-                                    ast,
-                                    res_map,
-                                    types,
-                                    ext,
-                                    table,
-                                    ctx,
-                                    next_depth,
-                                );
-                                self.constraints.push(LoanConstraint::Subset {
-                                    sub: av,
-                                    sup: expr_var,
-                                    span: sp,
-                                });
+                        Option::Some(arm) => {
+                            let bound_mark = ctx.bound_locals.len();
+                            let param_mark = bound_mark;
+                            for p in 0usize..arm.params.len() {
+                                collect_pat_locals(arm.params[p], ast, res_map, &mut ctx.bound_locals, next_depth);
                             }
-                            ArmBody::Assign { lhs, rhs, .. } => {
-                                let _ = self.gen_expr_constraints(
-                                    *rhs,
-                                    ast,
-                                    res_map,
-                                    types,
-                                    ext,
-                                    table,
-                                    ctx,
-                                    next_depth,
-                                );
-                                let _ = self.gen_expr_constraints(
-                                    *lhs,
-                                    ast,
-                                    res_map,
-                                    types,
-                                    ext,
-                                    table,
-                                    ctx,
-                                    next_depth,
-                                );
+                            // What an operation's arguments borrow ends with the perform.
+                            self.lend_params(param_mark, arm_scope, sp, types, ext, ctx);
+                            self.unplaced_mut_params(bound_mark, sp, types, ext, ctx);
+                            match &arm.body {
+                                ArmBody::Expr(ae) => {
+                                    let av = self.gen_expr_constraints(
+                                        *ae,
+                                        ast,
+                                        res_map,
+                                        types,
+                                        ext,
+                                        table,
+                                        ctx,
+                                        next_depth,
+                                    );
+                                    self.constraints.push(LoanConstraint::Subset {
+                                        sub: av,
+                                        sup: expr_var,
+                                        span: sp,
+                                    });
+                                }
+                                ArmBody::Assign { lhs, rhs, .. } => {
+                                    let rv = self.gen_expr_constraints(
+                                        *rhs,
+                                        ast,
+                                        res_map,
+                                        types,
+                                        ext,
+                                        table,
+                                        ctx,
+                                        next_depth,
+                                    );
+                                    let _ = self.gen_expr_constraints(
+                                        *lhs,
+                                        ast,
+                                        res_map,
+                                        types,
+                                        ext,
+                                        table,
+                                        ctx,
+                                        next_depth,
+                                    );
+                                    self.store_into(*lhs, *rhs, rv, sp, ast, res_map, types, ext, ctx, next_depth);
+                                }
                             }
-                        },
+                        }
                         Option::None => {}
+                    }
+                    ctx.leave(saved);
+                    let captured = captures_since(expr_mark, bound_mark, short_mark, res_map, ctx);
+                    for k in 0usize..captured.len() {
+                        let _ = ctx.captured.insert(capture_key(arm_scope, captured[k].0), true);
                     }
                 }
             }
 
-            ExprKind::Closure { body, .. } => match body {
-                ClosureBody::TypedBlock { body: bid, .. } => {
-                    let _ = self.gen_block_constraints(
-                        *bid,
-                        ast,
-                        res_map,
-                        types,
-                        ext,
-                        table,
-                        ctx,
-                        next_depth,
-                    );
+            ExprKind::Closure { params, body, .. } => {
+                let bound_mark = ctx.bound_locals.len();
+                let expr_mark = ctx.expr_list.len();
+                let short_mark = ctx.shorthand_uses.len();
+                let saved = ctx.enter(true);
+                let own_scope = ctx.scope_now;
+                let param_mark = ctx.bound_locals.len();
+                for i in 0usize..params.len() {
+                    collect_pat_locals(params[i].pat, ast, res_map, &mut ctx.bound_locals, next_depth);
                 }
-                ClosureBody::Expr(ce) => {
-                    let _ = self.gen_expr_constraints(
-                        *ce,
-                        ast,
-                        res_map,
-                        types,
-                        ext,
-                        table,
-                        ctx,
-                        next_depth,
-                    );
+                self.lend_params(param_mark, own_scope, sp, types, ext, ctx);
+                self.unplaced_mut_params(bound_mark, sp, types, ext, ctx);
+                let exits_mark = ctx.early_exits;
+                let outer_ret = ctx.closure_ret;
+                let ret_var = self.fresh_var();
+                ctx.closure_ret = Option::Some(ret_var);
+                let body_result = match body {
+                    ClosureBody::TypedBlock { body: bid, .. } => {
+                        self.gen_block_constraints(
+                            *bid,
+                            ast,
+                            res_map,
+                            types,
+                            ext,
+                            table,
+                            ctx,
+                            next_depth,
+                        )
+                    }
+                    ClosureBody::Expr(ce) => {
+                        self.gen_expr_constraints(
+                            *ce,
+                            ast,
+                            res_map,
+                            types,
+                            ext,
+                            table,
+                            ctx,
+                            next_depth,
+                        )
+                    }
+                    ClosureBody::Assign { lhs, rhs, .. } => {
+                        let rv = self.gen_expr_constraints(*rhs, ast, res_map, types, ext, table, ctx, next_depth);
+                        let _ = self.gen_expr_constraints(*lhs, ast, res_map, types, ext, table, ctx, next_depth);
+                        self.store_into(*lhs, *rhs, rv, sp, ast, res_map, types, ext, ctx, next_depth);
+                        self.fresh_var()
+                    }
+                };
+                if ctx.early_exits == exits_mark {
+                    let _ = ctx.closure_results.insert(expr_id, body_result);
                 }
-                ClosureBody::Assign { lhs, rhs, .. } => {
-                    let _ = self.gen_expr_constraints(*rhs, ast, res_map, types, ext, table, ctx, next_depth);
-                    let _ = self.gen_expr_constraints(*lhs, ast, res_map, types, ext, table, ctx, next_depth);
-                }
-            },
+                ctx.leave(saved);
+                ctx.closure_ret = outer_ret;
+                self.constraints.push(LoanConstraint::Subset { sub: body_result, sup: ret_var, span: sp });
+                ctx.closure_returns.push((own_scope, ret_var, sp));
+                // The closure holds a reference to each local its body uses.
+                self.borrow_captures(expr_var, own_scope, expr_mark, bound_mark, short_mark, sp, res_map, table, ctx);
+            }
 
             ExprKind::Quant { body, .. } => {
                 let _ = self.gen_block_constraints(*body, ast, res_map, types, ext, table, ctx, next_depth);
@@ -3743,6 +5373,37 @@ impl LoanSolver {
         expr_var
     }
 
+    /// `vars` as the result of `call` draws from them. A closure written as an argument is there to
+    /// be called: unless the result's type may hold the closure itself, the result takes what its
+    /// body returns, not what it captured.
+    fn result_operands(
+        &self,
+        call: ExprId,
+        operands: &Vec<ExprId>,
+        vars: &[LoanVarId],
+        types: &TypeTable,
+        ctx: &FnLoanCtx,
+    ) -> Vec<LoanVarId> with Alloc {
+        let holds_closures = match types.expr_tys.get(&call) {
+            Option::Some(rt) => {
+                let bound = types.arena.tys.len() + 1usize;
+                ty_mentions_unknown(*rt, types, bound) || ty_mentions_opaque(*rt, types, false, bound)
+            }
+            Option::None => true,
+        };
+        let mut out: Vec<LoanVarId> = Vec::with_capacity(vars.len());
+        for i in 0usize..vars.len() {
+            let mut v = vars[i];
+            if !holds_closures && i < operands.len() {
+                if let Option::Some(body) = ctx.closure_results.get(&operands[i]) {
+                    v = *body;
+                }
+            }
+            out.push(v);
+        }
+        out
+    }
+
     /// Instantiates a callee's `FnLoanSig` at a call/method-call site, flowing only the loans
     /// permitted by the callee's summary (respecting receiver elision, cross-crate `ext.fn_loan_sigs`,
     /// raw-pointer by-value receivers, and `from *self` / `from p`).
@@ -3754,12 +5415,24 @@ impl LoanSolver {
         call_expr: ExprId,
         result_var: LoanVarId,
         span: Span,
+        operands: &Vec<ExprId>,
         arg_ref_vars: &[LoanVarId],
         arg_carried_vars: &[LoanVarId],
+        ast: &AstArena,
         types: &TypeTable,
         ext: &ExternOwnershipMap,
         table: &LoanTable,
+        ctx: &mut FnLoanCtx,
     ) with Alloc {
+        // A result whose type at this call holds no reference borrows nothing.
+        if let Option::Some(rt) = types.expr_tys.get(&call_expr) {
+            let bound = types.arena.tys.len() + 1usize;
+            if !ty_is_infer(*rt, types) && !self.type_carries_loans_with_ext(*rt, types, ext)
+                && !ty_mentions_opaque(*rt, types, false, bound) && !ty_mentions_opaque(*rt, types, true, bound)
+            {
+                return;
+            }
+        }
         let sig_opt = match callee_def {
             Option::Some(def) => match table.fn_sigs.get(&def) {
                 Option::Some(s) => Option::Some(s),
@@ -3772,8 +5445,30 @@ impl LoanSolver {
                 if !callee_sig.returns_loans {
                     return;
                 }
+                // A reference a call returns carries what the operands it draws from carry.
+                let mut out_carried: Option<LoanVarId> = Option::None;
+                if let Option::Some(rt) = types.expr_tys.get(&call_expr) {
+                    if ty_is_shared_ref(*rt, types) {
+                        let v = self.fresh_var();
+                        let _ = ctx.expr_carried_vars.insert(call_expr, v);
+                        out_carried = Option::Some(v);
+                    }
+                }
                 let atoms = callee_sig.return_loans.as_slice();
                 for i in 0usize..atoms.len() {
+                    if let Option::Some(cv) = out_carried {
+                        let pu = match atoms[i] {
+                            LoanAtom::ParamRef(p) | LoanAtom::ParamCarried(p) => p as usize,
+                            LoanAtom::Local(_) => arg_carried_vars.len(),
+                        };
+                        if pu < arg_carried_vars.len() {
+                            self.constraints.push(LoanConstraint::Subset {
+                                sub: arg_carried_vars[pu],
+                                sup: cv,
+                                span,
+                            });
+                        }
+                    }
                     match atoms[i] {
                         LoanAtom::ParamRef(p) => {
                             let pu = p as usize;
@@ -3794,6 +5489,19 @@ impl LoanSolver {
                                     span,
                                 });
                             }
+                            // A reference passed by value is itself what the parameter carries.
+                            if pu < callee_sig.param_contribs.len()
+                                && !callee_sig.param_contribs[pu].includes_referent
+                                && pu < operands.len()
+                                && pu < arg_ref_vars.len()
+                                && expr_gives_shared_ref(operands[pu], ast, types)
+                            {
+                                self.constraints.push(LoanConstraint::Subset {
+                                    sub: arg_ref_vars[pu],
+                                    sup: result_var,
+                                    span,
+                                });
+                            }
                         }
                         LoanAtom::Local(_) => {}
                     }
@@ -3806,7 +5514,7 @@ impl LoanSolver {
         // External / unresolved callee fallback: apply default rule iff return type carries loans.
         let ret_ty_opt = types.expr_tys.get(&call_expr);
         let ret_carries = match ret_ty_opt {
-            Option::Some(rt) => self.type_carries_loans_with_ext(*rt, types, ext),
+            Option::Some(rt) => self.named_type_carries_loans(*rt, types, ext),
             Option::None => true,
         };
         if !ret_carries {
@@ -3833,8 +5541,8 @@ impl LoanSolver {
             // methods return only loans carried inside `*self`, NEVER a borrow of `self` itself.
             // Likewise, by parametricity, a method returning a type with zero concrete loan carriers
             // (`&T` or a `&`-holding ADT — i.e. carrying loans ONLY through opaque generic `Param`s,
-            // such as `Copy::copy`, `Clone::clone`, `Opnd<MirD<Wo, X>>::clone`) can ONLY return
-            // loans carried inside `*self`, never a fresh borrow of `self`'s referent (`ParamRef(0)`).
+            // such as `Copy::copy`, `Clone::clone`, `Opnd<MirD<Wo, X>>::clone`) can ONLY copy or
+            // move out what its operands carry, never a fresh borrow of `self`'s referent.
             let is_mut_self = match types.method_self_passing.get(&call_expr) {
                 Option::Some(p) => *p == 3u8,
                 Option::None => false,
@@ -3843,7 +5551,24 @@ impl LoanSolver {
                 Option::Some(rt) => self.type_has_concrete_loan_carrier(*rt, types, ext),
                 Option::None => true,
             };
-            if (is_mut_self || !ret_has_concrete_carrier) && arg_carried_vars.len() > 0usize {
+            if !ret_has_concrete_carrier {
+                for i in 0usize..arg_carried_vars.len() {
+                    self.constraints.push(LoanConstraint::Subset {
+                        sub: arg_carried_vars[i],
+                        sup: result_var,
+                        span,
+                    });
+                    if i < operands.len() && i < arg_ref_vars.len()
+                        && (expr_is_shared_borrow(operands[i], ast) || types.downgraded.contains_key(&operands[i]))
+                    {
+                        self.constraints.push(LoanConstraint::Subset {
+                            sub: arg_ref_vars[i],
+                            sup: result_var,
+                            span,
+                        });
+                    }
+                }
+            } else if is_mut_self && arg_carried_vars.len() > 0usize {
                 self.constraints.push(LoanConstraint::Subset {
                     sub: arg_carried_vars[0usize],
                     sup: result_var,
@@ -3888,11 +5613,28 @@ impl LoanSolver {
                 return;
             }
         }
-        let sig = match table.fn_sigs.get(&def) {
-            Option::Some(s) => s,
-            Option::None => return,
+        // Impl and trait members have no registered signature (their callers use the default
+        // rule), but the premise of `tracks_stores` is checked in their bodies too: what a `&mut`
+        // parameter or receiver keeps.
+        let (sig, member) = match table.fn_sigs.get(&def) {
+            Option::Some(s) => (s.clone_sig(), false),
+            Option::None => {
+                self.bind_fn_from_sources(def, fn_item, ast, types, ext);
+                (self.compute_fn_loan_sig_with_ext(def, fn_item.tail.loans.as_ref(), types, ext), true)
+            }
         };
-        let allowed_return = sig.return_loans.clone_set();
+        // A generic caller reads only the trait's signature, so an `impl` method lends no more.
+        let own_return = sig.return_loans.clone_set();
+        let allowed_return = match types.impl_trait_methods.get(&def) {
+            Option::Some(tm) => match table.fn_sigs.get(tm) {
+                Option::Some(of) => lent_as_trait(&own_return, of),
+                Option::None => match ext.fn_loan_sigs.get(tm) {
+                    Option::Some(of) => lent_as_trait(&own_return, of),
+                    Option::None => own_return.clone_set(),
+                },
+            },
+            Option::None => own_return.clone_set(),
+        };
         let returns_loans = sig.returns_loans;
         let has_explicit_from = sig.has_explicit_from;
         let param_contribs_len = sig.param_contribs.len();
@@ -3902,6 +5644,9 @@ impl LoanSolver {
         for i in 0usize..param_contribs_len {
             contribs.push(sig.param_contribs[i]);
         }
+
+        // `&mut` parameters, checked after solving: (variable, local, index, span).
+        let mut kept: Vec<(LoanVarId, LocalId, u32, Span)> = Vec::new();
 
         // Reset per-function constraint worklist.
         self.constraints.clear();
@@ -3913,8 +5658,17 @@ impl LoanSolver {
         let mut p_us: usize = 0usize;
         let pat_depth = ast.pats.len() + 1usize;
         if fn_item.params.self_param.is_some() {
-            let self_local = find_self_local_id(fn_item, body_id, ast, res_map, pat_depth);
+            let self_local = match res_map.self_locals.get(&body_id) {
+                Option::Some(lid) => *lid,
+                Option::None => LocalId(0u32),
+            };
             let self_var = self.get_or_alloc_local_var(&mut ctx, self_local);
+            match fn_item.params.self_param {
+                Option::Some(sp) => if sp.is_ref && sp.is_mut {
+                    kept.push((self_var, self_local, 0u32, fn_item.params.span));
+                },
+                Option::None => {}
+            }
             let carried_var = self.fresh_var();
             if p_us < contribs.len() {
                 let c0 = contribs[p_us];
@@ -3953,6 +5707,19 @@ impl LoanSolver {
             for k in 0usize..plocals.len() {
                 let lid = plocals[k];
                 let lvar = self.get_or_alloc_local_var(&mut ctx, lid);
+                let by_mut = match types.local_tys.get(&lid) {
+                    Option::Some(t) => match types.arena.tys.get(*t) {
+                        Option::Some(node) => match &node.kind {
+                            TyKind::Ref { is_mut, .. } => *is_mut,
+                            _ => false,
+                        },
+                        Option::None => false,
+                    },
+                    Option::None => false,
+                };
+                if by_mut {
+                    kept.push((lvar, lid, p_idx, vp.span));
+                }
                 if p_us < contribs.len() {
                     let cp = contribs[p_us];
                     if cp.includes_referent {
@@ -3989,6 +5756,16 @@ impl LoanSolver {
 
         // Walk body AST to populate `self.constraints` and `table.local_loans`.
         let expr_depth = ast.exprs.len() + ast.blocks.len() + 4usize;
+        ctx.at_body = true;
+        for i in 0usize..fn_item.params.params.len() {
+            if fn_item.params.params[i].is_ghost {
+                let mut bound: Vec<LocalId> = Vec::new();
+                collect_pat_locals(fn_item.params.params[i].pat, ast, res_map, &mut bound, pat_depth);
+                for k in 0usize..bound.len() {
+                    let _ = ctx.ghost_locals.insert(bound[k], true);
+                }
+            }
+        }
         let body_var = self.gen_block_constraints(
             body_id,
             ast,
@@ -4045,7 +5822,7 @@ impl LoanSolver {
                         });
                     }
                 }
-                LoanConstraint::ReturnCheck { .. } => {}
+                LoanConstraint::ReturnCheck { .. } | LoanConstraint::Unplaced { .. } => {}
             }
         }
 
@@ -4070,7 +5847,8 @@ impl LoanSolver {
                             }
                         }
                     }
-                    LoanConstraint::AddAtom { .. } | LoanConstraint::ReturnCheck { .. } => {}
+                    LoanConstraint::AddAtom { .. } | LoanConstraint::ReturnCheck { .. }
+                    | LoanConstraint::Unplaced { .. } => {}
                 }
             }
             iter += 1usize;
@@ -4082,7 +5860,7 @@ impl LoanSolver {
             match &self.constraints[i] {
                 LoanConstraint::ReturnCheck { actual, span } => {
                     let au = actual.index() as usize;
-                    if au < var_sets.len() {
+                    if !member && au < var_sets.len() {
                         match var_sets[au].first_local_loan() {
                             Option::Some(_) => {
                                 fn_rejected = true;
@@ -4094,9 +5872,11 @@ impl LoanSolver {
                                 );
                             }
                             Option::None => {
-                                if !var_sets[au].is_subset_of(&allowed_return) {
+                                if has_disallowed_param(&var_sets[au], &allowed_return) {
                                     fn_rejected = true;
-                                    let help = if has_explicit_from {
+                                    let help = if !has_disallowed_param(&var_sets[au], &own_return) {
+                                        "an `impl` method lends its result only what the trait's method lends, which is all a generic caller sees"
+                                    } else if has_explicit_from {
                                         "widen the `from` clause to include the borrowed parameter (e.g. `from self, p` or `from *self`)"
                                     } else {
                                         "methods default to borrowing `self` only; add an explicit `from p` or `from *self` clause on the return type"
@@ -4112,9 +5892,68 @@ impl LoanSolver {
                         }
                     }
                 }
+                LoanConstraint::Unplaced { stored, own, span } => {
+                    let refused = match stored {
+                        Option::Some(v) => {
+                            let vu = v.index() as usize;
+                            let mut other = false;
+                            if vu < var_sets.len() {
+                                let atoms = var_sets[vu].as_slice();
+                                for a in 0usize..atoms.len() {
+                                    if Option::Some(atoms[a]) != *own { other = true; }
+                                }
+                            }
+                            other
+                        }
+                        Option::None => true,
+                    };
+                    if refused {
+                        report_loan_error(
+                            "escaping-local-loan",
+                            "the loan check cannot tell which place this borrows or stores into",
+                            *span,
+                            Option::Some("borrow or store through a local, field or index"),
+                        );
+                    }
+                }
                 LoanConstraint::Subset { .. } | LoanConstraint::AddAtom { .. } => {}
             }
         }
+
+        // A `&mut` parameter outlives the body, and callers do not see what is stored in it:
+        // it may keep only what it arrived with.
+        for i in 0usize..kept.len() {
+            let (kvar, lid, pi, kspan) = kept[i];
+            let ku = kvar.index() as usize;
+            let holds_ref = match types.local_tys.get(&lid) {
+                Option::Some(t) => self.type_has_concrete_loan_carrier(*t, types, ext),
+                Option::None => true,
+            };
+            if holds_ref && ku < var_sets.len() {
+                let mut own = LoanSet::static_empty();
+                own.insert(LoanAtom::ParamCarried(pi));
+                own.insert(LoanAtom::ParamRef(pi));
+                // What closure parameters lend is checked against their closures' scopes.
+                let atoms = var_sets[ku].as_slice();
+                for a in 0usize..atoms.len() {
+                    if let LoanAtom::ParamRef(q) = atoms[a] {
+                        if q >= CLOSURE_PARAM_ATOMS {
+                            own.insert(atoms[a]);
+                        }
+                    }
+                }
+                if !var_sets[ku].is_subset_of(&own) {
+                    report_loan_error(
+                        "escaping-local-loan",
+                        "a `&mut` parameter cannot keep a borrow of a local or of another parameter",
+                        kspan,
+                        Option::Some("store an owned value instead"),
+                    );
+                }
+            }
+        }
+
+        self.check_scopes(&var_sets, ast, types, table, &ctx);
 
         // Update loan-inference adoption telemetry counters.
         if returns_loans {
@@ -4189,7 +6028,12 @@ impl LoanSolver {
                         for m in 0usize..impl_item.members.len() {
                             match &impl_item.members[m].kind {
                                 ImplMemberKind::Fn(fn_item) => {
-                                    match find_member_def(impl_item.members[m].span, span_to_def) {
+                                    if carried_only_from(&fn_item.tail.loans) {
+                                        if let Option::Some(def) = find_named_member_def(fn_item.name, impl_item.members[m].span, span_to_def) {
+                                            let _ = table.fn_carried_only.insert(def, true);
+                                        }
+                                    }
+                                    match find_named_member_def(fn_item.name, impl_item.members[m].span, span_to_def) {
                                         Option::Some(def) => {
                                             self.bind_fn_from_sources(def, fn_item, ast, types, ext);
                                             let sig = self.compute_fn_loan_sig_with_ext(
@@ -4214,7 +6058,12 @@ impl LoanSolver {
                         for m in 0usize..trait_item.members.len() {
                             match &trait_item.members[m].kind {
                                 TraitMemberKind::Fn(fn_item) => {
-                                    match find_member_def(trait_item.members[m].span, span_to_def) {
+                                    if carried_only_from(&fn_item.tail.loans) {
+                                        if let Option::Some(def) = find_named_member_def(fn_item.name, trait_item.members[m].span, span_to_def) {
+                                            let _ = table.fn_carried_only.insert(def, true);
+                                        }
+                                    }
+                                    match find_named_member_def(fn_item.name, trait_item.members[m].span, span_to_def) {
                                         Option::Some(def) => {
                                             self.bind_fn_from_sources(def, fn_item, ast, types, ext);
                                             let sig = self.compute_fn_loan_sig_with_ext(
@@ -4327,7 +6176,7 @@ impl LoanSolver {
                         for m in 0usize..impl_item.members.len() {
                             match &impl_item.members[m].kind {
                                 ImplMemberKind::Fn(fn_item) => {
-                                    match find_member_def(impl_item.members[m].span, span_to_def) {
+                                    match find_named_member_def(fn_item.name, impl_item.members[m].span, span_to_def) {
                                         Option::Some(def) => {
                                             self.solve_fn_body(def, fn_item, ast, res_map, types, ext, table);
                                         }
@@ -4342,7 +6191,7 @@ impl LoanSolver {
                         for m in 0usize..trait_item.members.len() {
                             match &trait_item.members[m].kind {
                                 TraitMemberKind::Fn(fn_item) => {
-                                    match find_member_def(trait_item.members[m].span, span_to_def) {
+                                    match find_named_member_def(fn_item.name, trait_item.members[m].span, span_to_def) {
                                         Option::Some(def) => {
                                             self.solve_fn_body(def, fn_item, ast, res_map, types, ext, table);
                                         }
@@ -4410,6 +6259,7 @@ impl LoanSolver {
         let mut table = LoanTable {
             mode: self.mode,
             fn_sigs: HashMap::new(),
+            fn_carried_only: HashMap::new(),
             adt_carries_loans: HashMap::new(),
             local_loans: Vec::new(),
             expr_loans: HashMap::new(),
@@ -4588,6 +6438,41 @@ fn build_span_def_index(res_map: &ResolveMap) -> HashMap<(u32, u32, u32), DefId>
     index
 }
 
+/// Whether a `from` clause lends a result only what `self` carries (`from *self`, `from 'static`).
+pub fn carried_only_from(loans: &Option<LoanListAst>) -> bool {
+    match loans {
+        Option::Some(LoanListAst::Label(_)) => true,
+        Option::Some(LoanListAst::Sources(sources, _)) => {
+            for i in 0usize..sources.len() {
+                if !(sources[i].is_self && sources[i].deref) {
+                    return false;
+                }
+            }
+            true
+        }
+        Option::None => false,
+    }
+}
+
+/// A member's `DefId`: its `DefInfo` records the span of its name, not of the whole member.
+fn find_named_member_def(
+    name: DeclIdent,
+    member_span: Span,
+    span_to_def: &HashMap<(u32, u32, u32), DefId>,
+) -> Option<DefId> {
+    let name_span = match name {
+        DeclIdent::Ident(sp) => sp,
+        DeclIdent::Splice(s) => match s {
+            SpliceAst::Ident(sp) => sp,
+            SpliceAst::Expr(_, sp) => sp,
+        },
+    };
+    match find_member_def(name_span, span_to_def) {
+        Option::Some(def) => Option::Some(def),
+        Option::None => find_member_def(member_span, span_to_def),
+    }
+}
+
 /// Resolves an impl/trait/effect member `DefId` by its declaration span in O(1).
 fn find_member_def(
     span: Span,
@@ -4597,366 +6482,6 @@ fn find_member_def(
         Option::Some(def) => Option::Some(*def),
         Option::None => Option::None,
     }
-}
-
-/// Recursively walks block `block_id` looking for the first `self` path resolving to a `LocalId`,
-/// visiting only this body's own AST nodes (O(body_size), stopping immediately on the first hit).
-fn find_self_local_in_block(
-    block_id: BlockId,
-    ast: &AstArena,
-    res_map: &ResolveMap,
-    depth: usize,
-) -> Option<LocalId>
-    decreases depth
-{
-    if depth == 0usize {
-        return Option::None;
-    }
-    let next_depth = depth - 1usize;
-    let block = match ast.blocks.get(block_id) {
-        Option::Some(b) => b,
-        Option::None => return Option::None,
-    };
-    for i in 0u32..block.stmts.len() {
-        match ast.stmts.get(block.stmts.at(i)) {
-            Option::None => {}
-            Option::Some(stmt) => match &stmt.kind {
-                StmtKind::Let { init, else_block, .. } => {
-                    match find_self_local_in_expr(*init, ast, res_map, next_depth) {
-                        Option::Some(lid) => return Option::Some(lid),
-                        Option::None => {}
-                    }
-                    match else_block {
-                        Option::Some(eb) => {
-                            match find_self_local_in_block(*eb, ast, res_map, next_depth) {
-                                Option::Some(lid) => return Option::Some(lid),
-                                Option::None => {}
-                            }
-                        }
-                        Option::None => {}
-                    }
-                }
-                StmtKind::Assign { lhs, rhs, .. } | StmtKind::GhostAssign { lhs, rhs, .. } => {
-                    match find_self_local_in_expr(*lhs, ast, res_map, next_depth) {
-                        Option::Some(lid) => return Option::Some(lid),
-                        Option::None => {}
-                    }
-                    match find_self_local_in_expr(*rhs, ast, res_map, next_depth) {
-                        Option::Some(lid) => return Option::Some(lid),
-                        Option::None => {}
-                    }
-                }
-                StmtKind::Expr { expr, .. }
-                | StmtKind::GhostBlock(expr)
-                | StmtKind::GhostExpr { expr, .. }
-                | StmtKind::Assert { pred: expr, .. } => {
-                    match find_self_local_in_expr(*expr, ast, res_map, next_depth) {
-                        Option::Some(lid) => return Option::Some(lid),
-                        Option::None => {}
-                    }
-                }
-                StmtKind::Defer(db) => {
-                    match find_self_local_in_block(*db, ast, res_map, next_depth) {
-                        Option::Some(lid) => return Option::Some(lid),
-                        Option::None => {}
-                    }
-                }
-                StmtKind::Empty | StmtKind::LocalItem(_) => {}
-            },
-        }
-    }
-    match block.tail {
-        Option::Some(te) => find_self_local_in_expr(te, ast, res_map, next_depth),
-        Option::None => Option::None,
-    }
-}
-
-/// Recursively walks expression `expr_id` looking for the first `self` path resolving to a `LocalId`.
-fn find_self_local_in_expr(
-    expr_id: ExprId,
-    ast: &AstArena,
-    res_map: &ResolveMap,
-    depth: usize,
-) -> Option<LocalId>
-    decreases depth
-{
-    if depth == 0usize {
-        return Option::None;
-    }
-    let next_depth = depth - 1usize;
-    let expr = match ast.exprs.get(expr_id) {
-        Option::Some(e) => e,
-        Option::None => return Option::None,
-    };
-    match &expr.kind {
-        ExprKind::Path(tp) => {
-            if tp.segs.len() == 1usize {
-                match tp.segs[0usize].kind {
-                    PathSegKind::SelfLower(_) => match res_map.expr_res.get(&expr_id) {
-                        Option::Some(Resolution::Local(lid)) => return Option::Some(*lid),
-                        _ => {}
-                    },
-                    _ => {}
-                }
-            }
-            Option::None
-        }
-        ExprKind::Field { base, .. }
-        | ExprKind::TupleIndex { base, .. }
-        | ExprKind::Try(base)
-        | ExprKind::Unary { operand: base, .. }
-        | ExprKind::Cast { expr: base, .. }
-        | ExprKind::Labeled { body: base, .. }
-        | ExprKind::CondLet { scrutinee: base, .. } => {
-            find_self_local_in_expr(*base, ast, res_map, next_depth)
-        }
-        ExprKind::Binary { lhs, rhs, .. }
-        | ExprKind::Index { base: lhs, index: rhs }
-        | ExprKind::Repeat { elem: lhs, count: rhs } => {
-            match find_self_local_in_expr(*lhs, ast, res_map, next_depth) {
-                Option::Some(lid) => Option::Some(lid),
-                Option::None => find_self_local_in_expr(*rhs, ast, res_map, next_depth),
-            }
-        }
-        ExprKind::Range { lo, hi, .. } => {
-            match lo {
-                Option::Some(e) => match find_self_local_in_expr(*e, ast, res_map, next_depth) {
-                    Option::Some(lid) => return Option::Some(lid),
-                    Option::None => {}
-                },
-                Option::None => {}
-            }
-            match hi {
-                Option::Some(e) => find_self_local_in_expr(*e, ast, res_map, next_depth),
-                Option::None => Option::None,
-            }
-        }
-        ExprKind::Call { callee, args } => {
-            match find_self_local_in_expr(*callee, ast, res_map, next_depth) {
-                Option::Some(lid) => return Option::Some(lid),
-                Option::None => {}
-            }
-            for i in 0usize..args.len() {
-                match find_self_local_in_expr(args[i].expr, ast, res_map, next_depth) {
-                    Option::Some(lid) => return Option::Some(lid),
-                    Option::None => {}
-                }
-            }
-            Option::None
-        }
-        ExprKind::MethodCall { receiver, args, .. } => {
-            match find_self_local_in_expr(*receiver, ast, res_map, next_depth) {
-                Option::Some(lid) => return Option::Some(lid),
-                Option::None => {}
-            }
-            for i in 0usize..args.len() {
-                match find_self_local_in_expr(args[i].expr, ast, res_map, next_depth) {
-                    Option::Some(lid) => return Option::Some(lid),
-                    Option::None => {}
-                }
-            }
-            Option::None
-        }
-        ExprKind::Tuple(args) => {
-            for i in 0usize..args.len() {
-                match find_self_local_in_expr(args[i].expr, ast, res_map, next_depth) {
-                    Option::Some(lid) => return Option::Some(lid),
-                    Option::None => {}
-                }
-            }
-            Option::None
-        }
-        ExprKind::Array(elems) => {
-            for i in 0usize..elems.len() {
-                match find_self_local_in_expr(elems[i], ast, res_map, next_depth) {
-                    Option::Some(lid) => return Option::Some(lid),
-                    Option::None => {}
-                }
-            }
-            Option::None
-        }
-        ExprKind::StructLit { fields, base, .. } => {
-            for i in 0usize..fields.len() {
-                match &fields[i] {
-                    FieldInitAst::Field { value: Option::Some(v), .. } => {
-                        match find_self_local_in_expr(*v, ast, res_map, next_depth) {
-                            Option::Some(lid) => return Option::Some(lid),
-                            Option::None => {}
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            match base {
-                Option::Some(b) => find_self_local_in_expr(*b, ast, res_map, next_depth),
-                Option::None => Option::None,
-            }
-        }
-        ExprKind::Return(opt) | ExprKind::Break { value: opt, .. } | ExprKind::Resume(opt) => {
-            match opt {
-                Option::Some(e) => find_self_local_in_expr(*e, ast, res_map, next_depth),
-                Option::None => Option::None,
-            }
-        }
-        ExprKind::Block(bid) | ExprKind::Loop { body: bid, .. } | ExprKind::Quant { body: bid, .. } => {
-            find_self_local_in_block(*bid, ast, res_map, next_depth)
-        }
-        ExprKind::While { cond, body, .. } => {
-            match find_self_local_in_expr(*cond, ast, res_map, next_depth) {
-                Option::Some(lid) => Option::Some(lid),
-                Option::None => find_self_local_in_block(*body, ast, res_map, next_depth),
-            }
-        }
-        ExprKind::For { iter_expr, body, .. } => {
-            match find_self_local_in_expr(*iter_expr, ast, res_map, next_depth) {
-                Option::Some(lid) => Option::Some(lid),
-                Option::None => find_self_local_in_block(*body, ast, res_map, next_depth),
-            }
-        }
-        ExprKind::If { cond, then_block, else_expr } => {
-            match find_self_local_in_expr(*cond, ast, res_map, next_depth) {
-                Option::Some(lid) => return Option::Some(lid),
-                Option::None => {}
-            }
-            match find_self_local_in_block(*then_block, ast, res_map, next_depth) {
-                Option::Some(lid) => return Option::Some(lid),
-                Option::None => {}
-            }
-            match else_expr {
-                Option::Some(ee) => find_self_local_in_expr(*ee, ast, res_map, next_depth),
-                Option::None => Option::None,
-            }
-        }
-        ExprKind::Match { scrutinee, arms } => {
-            match find_self_local_in_expr(*scrutinee, ast, res_map, next_depth) {
-                Option::Some(lid) => return Option::Some(lid),
-                Option::None => {}
-            }
-            for i in 0u32..arms.len() {
-                match ast.arms.get(arms.at(i)) {
-                    Option::Some(MatchArm::Arm { guard, body, .. }) => {
-                        match guard {
-                            Option::Some(g) => {
-                                match find_self_local_in_expr(*g, ast, res_map, next_depth) {
-                                    Option::Some(lid) => return Option::Some(lid),
-                                    Option::None => {}
-                                }
-                            }
-                            Option::None => {}
-                        }
-                        match body {
-                            ArmBody::Expr(e) => {
-                                match find_self_local_in_expr(*e, ast, res_map, next_depth) {
-                                    Option::Some(lid) => return Option::Some(lid),
-                                    Option::None => {}
-                                }
-                            }
-                            ArmBody::Assign { lhs, rhs, .. } => {
-                                match find_self_local_in_expr(*lhs, ast, res_map, next_depth) {
-                                    Option::Some(lid) => return Option::Some(lid),
-                                    Option::None => {}
-                                }
-                                match find_self_local_in_expr(*rhs, ast, res_map, next_depth) {
-                                    Option::Some(lid) => return Option::Some(lid),
-                                    Option::None => {}
-                                }
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            Option::None
-        }
-        ExprKind::Handle { scrutinee, arms, .. } => {
-            match find_self_local_in_expr(*scrutinee, ast, res_map, next_depth) {
-                Option::Some(lid) => return Option::Some(lid),
-                Option::None => {}
-            }
-            for i in 0u32..arms.len() {
-                match ast.handler_arms.get(arms.at(i)) {
-                    Option::Some(arm) => match &arm.body {
-                        ArmBody::Expr(e) => {
-                            match find_self_local_in_expr(*e, ast, res_map, next_depth) {
-                                Option::Some(lid) => return Option::Some(lid),
-                                Option::None => {}
-                            }
-                        }
-                        ArmBody::Assign { lhs, rhs, .. } => {
-                            match find_self_local_in_expr(*lhs, ast, res_map, next_depth) {
-                                Option::Some(lid) => return Option::Some(lid),
-                                Option::None => {}
-                            }
-                            match find_self_local_in_expr(*rhs, ast, res_map, next_depth) {
-                                Option::Some(lid) => return Option::Some(lid),
-                                Option::None => {}
-                            }
-                        }
-                    },
-                    Option::None => {}
-                }
-            }
-            Option::None
-        }
-        ExprKind::Closure { body, .. } => match body {
-            ClosureBody::TypedBlock { body: bid, .. } => {
-                find_self_local_in_block(*bid, ast, res_map, next_depth)
-            }
-            ClosureBody::Expr(ce) => find_self_local_in_expr(*ce, ast, res_map, next_depth),
-            ClosureBody::Assign { lhs, rhs, .. } => {
-                match find_self_local_in_expr(*lhs, ast, res_map, next_depth) {
-                    Option::Some(lid) => Option::Some(lid),
-                    Option::None => find_self_local_in_expr(*rhs, ast, res_map, next_depth),
-                }
-            }
-        },
-        ExprKind::Calc { start, steps } => {
-            match find_self_local_in_expr(*start, ast, res_map, next_depth) {
-                Option::Some(lid) => return Option::Some(lid),
-                Option::None => {}
-            }
-            for i in 0usize..steps.len() {
-                match find_self_local_in_expr(steps[i].rhs, ast, res_map, next_depth) {
-                    Option::Some(lid) => return Option::Some(lid),
-                    Option::None => {}
-                }
-            }
-            Option::None
-        }
-        ExprKind::Lit(_)
-        | ExprKind::QualPath(_)
-        | ExprKind::Continue { .. }
-        | ExprKind::Induction { .. }
-        | ExprKind::Quote { .. }
-        | ExprKind::Splice(_)
-        | ExprKind::ByExpr(_)
-        | ExprKind::Error => Option::None,
-    }
-}
-
-/// Locates the `LocalId` assigned to a method's `self` receiver by walking `body_id`'s AST
-/// (O(body_size), stopping on the first `self` path), falling back to the slot preceding
-/// the first value parameter.
-fn find_self_local_id(
-    fn_item: &FnItem,
-    body_id: BlockId,
-    ast: &AstArena,
-    res_map: &ResolveMap,
-    pat_depth: usize,
-) -> LocalId with Alloc {
-    let body_depth = ast.exprs.len() + ast.blocks.len() + 8usize;
-    match find_self_local_in_block(body_id, ast, res_map, body_depth) {
-        Option::Some(lid) => return lid,
-        Option::None => {}
-    }
-    if fn_item.params.params.len() > 0usize {
-        let mut first_pl: Vec<LocalId> = Vec::new();
-        collect_pat_locals(fn_item.params.params[0usize].pat, ast, res_map, &mut first_pl, pat_depth);
-        if first_pl.len() > 0usize && first_pl[0usize].index() > 0u32 {
-            return LocalId(first_pl[0usize].index() - 1u32);
-        }
-    }
-    LocalId(0u32)
 }
 
 // ---- Laws -------------------------------------------------------------------------------------------

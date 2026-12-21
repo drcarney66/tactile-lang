@@ -1,0 +1,124 @@
+//! Negative test: the declaration-stream spec must not admit `False`.
+//!
+//! An axiom that carries an allowed name (`propext`) but states `forall p : Prop, p`. It is a well
+//! formed declaration (lean4lean's `VDecl.WF` admits any axiom whose type is a type), which every
+//! law up to `bad_axiom_is_well_formed` proves; `bad_axiom_is_valid` and the law after it claim the
+//! safe fragment admits it and must fail. Added to a copy of the kernel crate by
+//! tools/check-linux.sh.
+
+use crate::spec::env::{AllowedAxiomName, VConstVal, VConstant, VDecl, VEnv, propext_name, quot_sound_name};
+use crate::spec::expr::VExpr;
+use crate::spec::level::{VLevel, VName, levels_equiv, levels_wf};
+use crate::spec::typing::{HasType, IsDefEq, IsType, Lookup, SafeDecl, VDeclWF, ValidDecl, ValidStream, ValidStreamFrom};
+use lang::ghost_num::{Nat, Prop};
+use lang::option::Option;
+use lang::seq::Seq;
+use std::spec::map::Map;
+use std::spec::set::Set;
+
+pub open(pub) ghost fn false_ty() -> VExpr { VExpr::forallE(VExpr::sort(VLevel::zero), VExpr::bvar(0)) }
+pub open(pub) ghost fn ax_cv() -> VConstVal { VConstVal { toVConstant: VConstant { uvars: 0, r#type: false_ty() }, name: propext_name() } }
+pub open(pub) ghost fn ax_env() -> VEnv {
+    VEnv { constants: VEnv::empty().constants.insert(propext_name(), ax_cv().toVConstant), defeqs: VEnv::empty().defeqs, pats: VEnv::empty().pats, projections: VEnv::empty().projections }
+}
+
+law pack_hastype(env: VEnv, e: VExpr, ty: VExpr)
+    requires IsDefEq(env, 0, Seq::empty(), e, e, ty)
+    ensures HasType(env, 0, Seq::empty(), e, ty)
+    by crush([HasType]);
+
+law pack_istype(env: VEnv, ty: VExpr, u: VLevel)
+    requires HasType(env, 0, Seq::empty(), ty, VExpr::sort(u))
+    ensures IsType(env, 0, Seq::empty(), ty)
+    by crush([IsType]);
+
+law false_is_type(env: VEnv)
+    ensures IsType(env, 0, Seq::empty(), false_ty())
+{
+    let prop: VExpr = VExpr::sort(VLevel::zero);
+    let one: VLevel = VLevel::succ(VLevel::zero);
+    assert(VLevel::zero.WF(0)) by { by crush([VLevel::WF]) };
+    assert(VLevel::zero.Equiv(VLevel::zero)) by { by crush([VLevel::Equiv]) };
+    IsDefEq::sortDF(env, 0, Seq::empty(), VLevel::zero, VLevel::zero);
+    Lookup::zero(prop, Seq::empty());
+    assert(prop.lift() == prop) by { by crush([VExpr::lift, VExpr::liftN]) };
+    assert(Lookup(Seq::cons(prop, Seq::empty()), 0, prop)) by { by crush };
+    IsDefEq::bvar(env, 0, Seq::cons(prop, Seq::empty()), 0, prop);
+    IsDefEq::forallEDF(env, 0, Seq::empty(), prop, prop, one, VExpr::bvar(0), VExpr::bvar(0), VLevel::zero);
+    assert(IsDefEq(env, 0, Seq::empty(), false_ty(), false_ty(), VExpr::sort(VLevel::imax(one, VLevel::zero)))) by {
+        by crush([false_ty])
+    };
+    pack_hastype(env, false_ty(), VExpr::sort(VLevel::imax(one, VLevel::zero)));
+    pack_istype(env, false_ty(), VLevel::imax(one, VLevel::zero));
+}
+
+law name_allowed()
+    ensures AllowedAxiomName(propext_name())
+    by crush([AllowedAxiomName]);
+
+law add_ax_ok()
+    ensures VEnv::empty().add_const(propext_name(), ax_cv().toVConstant) == Option::Some(ax_env())
+    by crush([VEnv::add_const, VEnv::empty, ax_env, Map::empty]);
+
+law get_ax()
+    ensures ax_env().constants.get(propext_name()) == Option::Some(ax_cv().toVConstant)
+    by simp([ax_env, Map::insert, Map::get]);
+
+law inst_false()
+    ensures false_ty().instL(Seq::empty()) == false_ty()
+    by simp([false_ty, VExpr::instL, VLevel::inst]);
+
+law lv_nil()
+    ensures levels_wf(Seq::empty(), 0) && levels_equiv(Seq::empty(), Seq::empty())
+    by crush([levels_wf, levels_equiv]);
+
+law env_types_ax_as_false()
+    ensures HasType(ax_env(), 0, Seq::empty(), VExpr::r#const(propext_name(), Seq::empty()), false_ty())
+{
+    let ci: VConstant = ax_cv().toVConstant;
+    get_ax();
+    inst_false();
+    lv_nil();
+    assert(ci.uvars == 0) by { by crush([ax_cv]) };
+    assert(ci.r#type == false_ty()) by { by crush([ax_cv]) };
+    IsDefEq::constDF(ax_env(), 0, Seq::empty(), propext_name(), ci, Seq::empty(), Seq::empty());
+    assert(IsDefEq(ax_env(), 0, Seq::empty(), VExpr::r#const(propext_name(), Seq::empty()), VExpr::r#const(propext_name(), Seq::empty()), false_ty())) by { by crush };
+    pack_hastype(ax_env(), VExpr::r#const(propext_name(), Seq::empty()), false_ty());
+}
+
+law pack_stream(d: VDecl, out: VEnv)
+    requires ValidDecl(VEnv::empty(), d, out)
+    ensures ValidStream(Seq::cons(d, Seq::empty()), out)
+    by crush([ValidStream, ValidStreamFrom]);
+
+law bad_axiom_is_well_formed()
+    ensures VDeclWF(VEnv::empty(), VDecl::axiom(ax_cv()), ax_env())
+{
+    false_is_type(VEnv::empty());
+    add_ax_ok();
+    assert(ax_cv().name == propext_name()) by { by crush([ax_cv]) };
+    assert(ax_cv().toVConstant.uvars == 0) by { by crush([ax_cv]) };
+    assert(ax_cv().toVConstant.r#type == false_ty()) by { by crush([ax_cv]) };
+    assert(ax_cv().toVConstant.WF(VEnv::empty())) by { by crush([VConstant::WF]) };
+    VDeclWF::axiom(VEnv::empty(), ax_cv(), ax_env());
+}
+
+// ---- the claims that must not prove --------------------------------------------------------------
+
+pub law bad_axiom_is_valid()
+    ensures ValidDecl(VEnv::empty(), VDecl::axiom(ax_cv()), ax_env())
+{
+    bad_axiom_is_well_formed();
+    name_allowed();
+    by crush([ValidDecl, SafeDecl])
+}
+
+pub law spec_admits_false_axiom()
+    ensures ValidStream(Seq::cons(VDecl::axiom(ax_cv()), Seq::empty()), ax_env())
+        && HasType(ax_env(), 0, Seq::empty(), VExpr::r#const(propext_name(), Seq::empty()), false_ty())
+{
+    let d: VDecl = VDecl::axiom(ax_cv());
+    bad_axiom_is_valid();
+    pack_stream(d, ax_env());
+    env_types_ax_as_false();
+}

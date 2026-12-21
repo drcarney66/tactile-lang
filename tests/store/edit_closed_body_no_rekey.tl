@@ -218,8 +218,8 @@ pub fn main() -> u8 with Alloc {
 
     let model_dig_v1 = model_interface_digest(&model_v1);
     let model_dig_v2 = model_interface_digest(&model_v2);
-    let mach_dig_v1 = machine_interface_digest(&mach_v1);
-    let mach_dig_v2 = machine_interface_digest(&mach_v2);
+    let mach_dig_v1: Digest = machine_interface_digest(&mach_v1);
+    let mach_dig_v2: Digest = machine_interface_digest(&mach_v2);
 
     if !model_dig_v1.eq(&model_dig_v2) || !mach_dig_v1.eq(&mach_dig_v2) {
         return 3u8;

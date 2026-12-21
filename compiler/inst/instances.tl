@@ -422,7 +422,7 @@ fn convert_prog_dialect<
     B: Dialect<ValX = A::ValX, OpX = A::OpX, TyX = A::TyX, SpecX = A::SpecX>,
 >(
     p: &ProgArena<A>,
-) -> (out: ProgArena<B>) with Alloc
+) -> (out: ProgArena<B>) from *p with Alloc
     requires tree_entries_sorted(p.funs.view())
     requires tree_entries_sorted(p.externs.view())
     ensures tree_entries_sorted(out.funs.view())

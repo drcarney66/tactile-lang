@@ -1379,12 +1379,12 @@ impl BuildGraph {
         };
         let qkey = QueryKey {
             kind: QueryKind::ModelEmit,
-            subject: emitted.gen_hash.copy(),
+            subject: emitted.gen_hash.0.copy(),
             variant_salt: fun_id.raw(),
         };
         let marker = ObjectKey {
             kind: ObjectKind::Declaration,
-            digest: emitted.gen_hash.copy(),
+            digest: emitted.gen_hash.0.copy(),
         };
         self.record_memo_entry(qkey, Vec::new(), marker, 1u64);
         Result::Ok((shape, emitted, obs_plan))
@@ -1464,7 +1464,7 @@ impl BuildGraph {
             Option::Some(o) => Option::Some(o),
             Option::None => {
                 let mut root_name = String::from_str("receipt-");
-                let hex = unit_key.to_hex_buf();
+                let hex = unit_key.to_hex_string();
                 root_name.push_str(hex.as_str());
                 let rk_opt = match Store::get_root(root_name.as_str()) {
                     Result::Ok(rk) => rk,

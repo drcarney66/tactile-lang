@@ -1,0 +1,9 @@
+[package]
+name = "prelude_trait_shadow_refused"
+version = "0.1.0"
+kind = "bin"
+entry = "main.tl"
+
+[dependencies]
+lang = { path = "../../../lang" }
+std = { path = "../../../std" }

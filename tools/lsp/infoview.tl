@@ -535,7 +535,7 @@ fn format_ob_label_string(label: &ObLabel) -> (s: String) with Alloc {
 
 /// Formats a `Digest` to its canonical 12-hex-character prefix.
 fn format_digest_short12(d: &Digest) -> (s: String) with Alloc {
-    let hex = d.to_hex_buf();
+    let hex = d.to_hex_string();
     String::from_str(hex.as_str().sub_slice(0usize, 12usize))
 }
 

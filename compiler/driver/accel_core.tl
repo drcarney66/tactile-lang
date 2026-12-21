@@ -635,19 +635,15 @@ pub fn bv_add_mod64_native(a: u64, b: u64) -> (r: u64)
     hi_sum * 4_294_967_296u64 + (lo_sum & 0xffff_ffffu64)
 }
 
-pub open(pub) ghost fn bv_sub_mod64_ref(a: Nat, b: Nat) -> Nat {
-    if a >= b { a - b } else { (0xffff_ffff_ffff_ffff - (b - a)) + 1 }
+/// 64-bit subtraction: `(a - b) mod 2^64` over two machine words.
+pub open(pub) ghost fn bv_sub_mod64_ref(a: u64, b: u64) -> u64 {
+    a.wrapping_sub(b)
 }
 
 pub fn bv_sub_mod64_native(a: u64, b: u64) -> (r: u64)
-    ensures (r as Nat) == bv_sub_mod64_ref(a as Nat, b as Nat)
+    ensures r == bv_sub_mod64_ref(a, b)
 {
-    let res: u64 = if a >= b {
-        a - b
-    } else {
-        (0xffff_ffff_ffff_ffffu64 - (b - a)) + 1u64
-    };
-    res
+    a.wrapping_sub(b)
 }
 
 pub open(pub) ghost fn bv_mul_mod64_ref(a: Nat, b: Nat) -> Nat {
@@ -757,16 +753,16 @@ pub fn bv_eval_notneg_native(op: u32, va: u64, m: u64) -> (r: u64)
     }
 }
 
-pub open(pub) ghost fn bv_eval_submul_ref(op: Nat, va: Nat, vb: Nat) -> Nat {
+pub open(pub) ghost fn bv_eval_submul_ref(op: Nat, va: u64, vb: u64) -> Nat {
     if op == 3 {
-        bv_sub_mod64_ref(va, vb)
+        bv_sub_mod64_ref(va, vb) as Nat
     } else {
-        bv_mul_mod64_ref(va, vb)
+        bv_mul_mod64_ref(va as Nat, vb as Nat)
     }
 }
 
 pub fn bv_eval_submul_native(op: u32, va: u64, vb: u64) -> (r: u64)
-    ensures (r as Nat) == bv_eval_submul_ref(op as Nat, va as Nat, vb as Nat)
+    ensures (r as Nat) == bv_eval_submul_ref(op as Nat, va, vb)
 {
     if op == 3u32 {
         bv_sub_mod64_native(va, vb)
@@ -775,16 +771,16 @@ pub fn bv_eval_submul_native(op: u32, va: u64, vb: u64) -> (r: u64)
     }
 }
 
-pub open(pub) ghost fn bv_eval_addsubmul_ref(op: Nat, va: Nat, vb: Nat) -> Nat {
+pub open(pub) ghost fn bv_eval_addsubmul_ref(op: Nat, va: u64, vb: u64) -> Nat {
     if op == 2 {
-        bv_add_mod64_ref(va, vb)
+        bv_add_mod64_ref(va as Nat, vb as Nat)
     } else {
         bv_eval_submul_ref(op, va, vb)
     }
 }
 
 pub fn bv_eval_addsubmul_native(op: u32, va: u64, vb: u64) -> (r: u64)
-    ensures (r as Nat) == bv_eval_addsubmul_ref(op as Nat, va as Nat, vb as Nat)
+    ensures (r as Nat) == bv_eval_addsubmul_ref(op as Nat, va, vb)
 {
     if op == 2u32 {
         bv_add_mod64_native(va, vb)
@@ -793,16 +789,16 @@ pub fn bv_eval_addsubmul_native(op: u32, va: u64, vb: u64) -> (r: u64)
     }
 }
 
-pub open(pub) ghost fn bv_eval_neg_rest_ref(op: Nat, va: Nat, vb: Nat, m: Nat) -> Nat {
+pub open(pub) ghost fn bv_eval_neg_rest_ref(op: Nat, va: u64, vb: u64, m: Nat) -> Nat {
     if op == 1 {
-        bv_eval_neg_ref(va, m)
+        bv_eval_neg_ref(va as Nat, m)
     } else {
         bv_eval_addsubmul_ref(op, va, vb)
     }
 }
 
 pub fn bv_eval_neg_rest_native(op: u32, va: u64, vb: u64, m: u64) -> (r: u64)
-    ensures (r as Nat) == bv_eval_neg_rest_ref(op as Nat, va as Nat, vb as Nat, m as Nat)
+    ensures (r as Nat) == bv_eval_neg_rest_ref(op as Nat, va, vb, m as Nat)
 {
     let res: u64 = if op == 1u32 {
         bv_eval_neg_native(va, m)
@@ -812,16 +808,16 @@ pub fn bv_eval_neg_rest_native(op: u32, va: u64, vb: u64, m: u64) -> (r: u64)
     res
 }
 
-pub open(pub) ghost fn bv_eval_arith_ref(op: Nat, va: Nat, vb: Nat, m: Nat) -> Nat {
+pub open(pub) ghost fn bv_eval_arith_ref(op: Nat, va: u64, vb: u64, m: Nat) -> Nat {
     if op == 0 {
-        bv_eval_not_ref(va, m)
+        bv_eval_not_ref(va as Nat, m)
     } else {
         bv_eval_neg_rest_ref(op, va, vb, m)
     }
 }
 
 pub fn bv_eval_arith_native(op: u32, va: u64, vb: u64, m: u64) -> (r: u64)
-    ensures (r as Nat) == bv_eval_arith_ref(op as Nat, va as Nat, vb as Nat, m as Nat)
+    ensures (r as Nat) == bv_eval_arith_ref(op as Nat, va, vb, m as Nat)
 {
     let res: u64 = if op == 0u32 {
         bv_eval_not_native(va, m)
@@ -916,16 +912,16 @@ pub fn bv_eval_non_arith_native(op: u32, w: u32, va: u64, vb: u64) -> (r: u64)
     res
 }
 
-pub open(pub) ghost fn bv_eval_raw_ref(op: Nat, w: Nat, va: Nat, vb: Nat, m: Nat) -> Nat {
+pub open(pub) ghost fn bv_eval_raw_ref(op: Nat, w: Nat, va: u64, vb: u64, m: Nat) -> Nat {
     if op < 5 {
         bv_eval_arith_ref(op, va, vb, m)
     } else {
-        bv_eval_non_arith_ref(op, w, va, vb)
+        bv_eval_non_arith_ref(op, w, va as Nat, vb as Nat)
     }
 }
 
 pub fn bv_eval_raw_native(op: u32, w: u32, va: u64, vb: u64, m: u64) -> (r: u64)
-    ensures (r as Nat) == bv_eval_raw_ref(op as Nat, w as Nat, va as Nat, vb as Nat, m as Nat)
+    ensures (r as Nat) == bv_eval_raw_ref(op as Nat, w as Nat, va, vb, m as Nat)
 {
     let res: u64 = if op < 5u32 {
         bv_eval_arith_native(op, va, vb, m)
@@ -935,16 +931,16 @@ pub fn bv_eval_raw_native(op: u32, w: u32, va: u64, vb: u64, m: u64) -> (r: u64)
     res
 }
 
-pub open(pub) ghost fn bv_eval_op_ref(op: Nat, w: Nat, a: Nat, b: Nat) -> Nat {
-    let va = if w == 8 { a & 0xff } else if w == 16 { a & 0xffff } else if w == 32 { a & 0xffff_ffff } else { a };
-    let vb = if w == 8 { b & 0xff } else if w == 16 { b & 0xffff } else if w == 32 { b & 0xffff_ffff } else { b };
+pub open(pub) ghost fn bv_eval_op_ref(op: Nat, w: Nat, a: u64, b: u64) -> Nat {
+    let va: u64 = if w == 8 { a & 0xff } else if w == 16 { a & 0xffff } else if w == 32 { a & 0xffff_ffff } else { a };
+    let vb: u64 = if w == 8 { b & 0xff } else if w == 16 { b & 0xffff } else if w == 32 { b & 0xffff_ffff } else { b };
     let m = if w == 8 { 0xff } else if w == 16 { 0xffff } else if w == 32 { 0xffff_ffff } else { 0xffff_ffff_ffff_ffff };
     let raw = bv_eval_raw_ref(op, w, va, vb, m);
     if w == 8 { raw & 0xff } else if w == 16 { raw & 0xffff } else if w == 32 { raw & 0xffff_ffff } else { raw }
 }
 
 pub fn bv_eval_op_native(op: u32, w: u32, a: u64, b: u64) -> (r: u64)
-    ensures (r as Nat) == bv_eval_op_ref(op as Nat, w as Nat, a as Nat, b as Nat)
+    ensures (r as Nat) == bv_eval_op_ref(op as Nat, w as Nat, a, b)
 {
     let va = if w == 8u32 { a & 0xffu64 } else if w == 16u32 { a & 0xffffu64 } else if w == 32u32 { a & 0xffff_ffffu64 } else { a };
     let vb = if w == 8u32 { b & 0xffu64 } else if w == 16u32 { b & 0xffffu64 } else if w == 32u32 { b & 0xffff_ffffu64 } else { b };
@@ -963,7 +959,7 @@ pub open(pub) ghost fn bv_check_rows_prefix(
         true
     } else {
         let hyp_ok = hyp_rows.index_at(n - 1) != 0u64;
-        let eval_v = bv_eval_op_ref(op, w, lhs_rows.index_at(n - 1) as Nat, rhs_rows.index_at(n - 1) as Nat);
+        let eval_v = bv_eval_op_ref(op, w, lhs_rows.index_at(n - 1), rhs_rows.index_at(n - 1));
         let row_ok = !hyp_ok || (eval_v == (exp_rows.index_at(n - 1) as Nat));
         bv_check_rows_prefix(op, w, lhs_rows, rhs_rows, hyp_rows, exp_rows, n - 1) && row_ok
     }
@@ -2288,8 +2284,13 @@ pub open(pub) ghost fn a64_decode_g2_ref(w: Nat) -> Nat {
     let b28_24 = (w >> 24) & 0x1f;
     let b21 = (w >> 21) & 1;
     let sh2 = (w >> 22) & 3;
+    let b31 = (w >> 31) & 1;
+    let b22 = (w >> 22) & 1;
+    let b15 = (w >> 15) & 1;
+    let opc6 = (w >> 10) & 0x3f;
     if b28_23 == 0x25 {
-        if opc_hi == 2 { 21 }
+        if b31 == 0 && b22 == 1 { 0 }
+        else if opc_hi == 2 { 21 }
         else if opc_hi == 3 { 22 }
         else { 0 }
     } else if w == 0xd65f_03c0 {
@@ -2303,9 +2304,9 @@ pub open(pub) ghost fn a64_decode_g2_ref(w: Nat) -> Nat {
     } else if b31_10 == 0x35_8fc0 && lo5 == 0 {
         39
     } else if b30_16 == 0x5ac0 {
-        29
+        if opc6 == 0 || opc6 == 4 { 29 } else { 0 }
     } else if b28_24 == 0x0b && b21 == 0 {
-        if sh2 < 3 { 12 } else { 0 }
+        if sh2 < 3 && (b31 == 1 || b15 == 0) { 12 } else { 0 }
     } else {
         0
     }
@@ -2323,8 +2324,13 @@ pub fn a64_decode_g2_native(w: u32) -> (r: u32)
     let b28_24 = (w >> 24u32) & 0x1fu32;
     let b21 = (w >> 21u32) & 1u32;
     let sh2 = (w >> 22u32) & 3u32;
+    let b31 = (w >> 31u32) & 1u32;
+    let b22 = (w >> 22u32) & 1u32;
+    let b15 = (w >> 15u32) & 1u32;
+    let opc6 = (w >> 10u32) & 0x3fu32;
     let res: u32 = if b28_23 == 0x25u32 {
-        if opc_hi == 2u32 { 21u32 }
+        if b31 == 0u32 && b22 == 1u32 { 0u32 }
+        else if opc_hi == 2u32 { 21u32 }
         else if opc_hi == 3u32 { 22u32 }
         else { 0u32 }
     } else if w == 0xd65f_03c0u32 {
@@ -2338,9 +2344,9 @@ pub fn a64_decode_g2_native(w: u32) -> (r: u32)
     } else if b31_10 == 0x35_8fc0u32 && lo5 == 0u32 {
         39u32
     } else if b30_16 == 0x5ac0u32 {
-        29u32
+        if opc6 == 0u32 || opc6 == 4u32 { 29u32 } else { 0u32 }
     } else if b28_24 == 0x0bu32 && b21 == 0u32 {
-        if sh2 < 3u32 { 12u32 } else { 0u32 }
+        if sh2 < 3u32 && (b31 == 1u32 || b15 == 0u32) { 12u32 } else { 0u32 }
     } else {
         0u32
     };
@@ -2361,9 +2367,15 @@ pub open(pub) ghost fn a64_decode_g3_ref(w: Nat) -> Nat {
     let b15 = (w >> 15) & 1;
     let op2 = (w >> 10) & 0x3f;
     let b30_23 = (w >> 23) & 0xff;
+    let opt = (w >> 13) & 7;
+    let rt1 = w & 0x1f;
+    let rn = (w >> 5) & 0x1f;
+    let rt2 = (w >> 10) & 0x1f;
+    let b31 = (w >> 31) & 1;
+    let b21_u = (w >> 21) & 1;
     if b30_25 == 0x1a {
         if ((w >> 24) & 1) == 1 { 34 } else { 33 }
-    } else if b29_24 == 0x38 && b21 == 1 && b11_10 == 2 {
+    } else if b29_24 == 0x38 && b21 == 1 && b11_10 == 2 && opt == 3 {
         if opc_mem == 1 { 15 }
         else if opc_mem == 0 { 16 }
         else { 0 }
@@ -2372,7 +2384,8 @@ pub open(pub) ghost fn a64_decode_g3_ref(w: Nat) -> Nat {
     } else if b30_21 == 0xd4 && b11_10 == 1 {
         20
     } else if b29_25 == 0x14 {
-        if (b31_30 == 2 || b31_30 == 0) && (mode_b == 1 || mode_b == 2 || mode_b == 3) {
+        if (b22 == 1 && rt1 == rt2) || ((mode_b == 0 || mode_b == 1 || mode_b == 3) && rn < 31 && (rn == rt1 || rn == rt2)) { 0 }
+        else if (b31_30 == 2 || b31_30 == 0) && (mode_b == 1 || mode_b == 2 || mode_b == 3) {
             if b22 == 1 { 18 } else { 17 }
         } else { 0 }
     } else if b30_21 == 0xd8 {
@@ -2383,7 +2396,8 @@ pub open(pub) ghost fn a64_decode_g3_ref(w: Nat) -> Nat {
         else if op2 == 9 { 27 }
         else { 0 }
     } else if b30_23 == 0xa6 {
-        28
+        if (b31 == 1 && b22 == 1) || (b31 == 0 && b22 == 0 && b21_u == 0 && b15 == 0) { 28 }
+        else { 0 }
     } else {
         0
     }
@@ -2405,9 +2419,15 @@ pub fn a64_decode_g3_native(w: u32) -> (r: u32)
     let b15 = (w >> 15u32) & 1u32;
     let op2 = (w >> 10u32) & 0x3fu32;
     let b30_23 = (w >> 23u32) & 0xffu32;
+    let opt = (w >> 13u32) & 7u32;
+    let rt1 = w & 0x1fu32;
+    let rn = (w >> 5u32) & 0x1fu32;
+    let rt2 = (w >> 10u32) & 0x1fu32;
+    let b31 = (w >> 31u32) & 1u32;
+    let b21_u = (w >> 21u32) & 1u32;
     let res: u32 = if b30_25 == 0x1au32 {
         if ((w >> 24u32) & 1u32) == 1u32 { 34u32 } else { 33u32 }
-    } else if b29_24 == 0x38u32 && b21 == 1u32 && b11_10 == 2u32 {
+    } else if b29_24 == 0x38u32 && b21 == 1u32 && b11_10 == 2u32 && opt == 3u32 {
         if opc_mem == 1u32 { 15u32 }
         else if opc_mem == 0u32 { 16u32 }
         else { 0u32 }
@@ -2416,7 +2436,8 @@ pub fn a64_decode_g3_native(w: u32) -> (r: u32)
     } else if b30_21 == 0xd4u32 && b11_10 == 1u32 {
         20u32
     } else if b29_25 == 0x14u32 {
-        if (b31_30 == 2u32 || b31_30 == 0u32) && (mode_b == 1u32 || mode_b == 2u32 || mode_b == 3u32) {
+        if (b22 == 1u32 && rt1 == rt2) || ((mode_b == 0u32 || mode_b == 1u32 || mode_b == 3u32) && rn < 31u32 && (rn == rt1 || rn == rt2)) { 0u32 }
+        else if (b31_30 == 2u32 || b31_30 == 0u32) && (mode_b == 1u32 || mode_b == 2u32 || mode_b == 3u32) {
             if b22 == 1u32 { 18u32 } else { 17u32 }
         } else { 0u32 }
     } else if b30_21 == 0xd8u32 {
@@ -2427,7 +2448,8 @@ pub fn a64_decode_g3_native(w: u32) -> (r: u32)
         else if op2 == 9u32 { 27u32 }
         else { 0u32 }
     } else if b30_23 == 0xa6u32 {
-        28u32
+        if (b31 == 1u32 && b22 == 1u32) || (b31 == 0u32 && b22 == 0u32 && b21_u == 0u32 && b15 == 0u32) { 28u32 }
+        else { 0u32 }
     } else {
         0u32
     };
@@ -2829,12 +2851,13 @@ pub fn wf_extern_freshness_native(ext_returns_tok: &[u8], ext_has_fresh_post: &[
     }
 }
 
-pub open(pub) ghost fn wf_sites_coverage_ref(required_sites_mask: Nat, covered_sites_mask: Nat) -> bool {
-    bv_bitwise64_ref(5, required_sites_mask, 0xffff_ffff_ffff_ffff - covered_sites_mask) == 0
+/// Every required site is covered: `required AND NOT covered` is zero over 64-bit site sets.
+pub open(pub) ghost fn wf_sites_coverage_ref(required_sites_mask: u64, covered_sites_mask: u64) -> bool {
+    bv_bitwise64_ref(5, required_sites_mask as Nat, !covered_sites_mask as Nat) == 0
 }
 
 pub fn wf_sites_coverage_native(required_sites_mask: u64, covered_sites_mask: u64) -> (r: bool)
-    ensures r == wf_sites_coverage_ref(required_sites_mask as Nat, covered_sites_mask as Nat)
+    ensures r == wf_sites_coverage_ref(required_sites_mask, covered_sites_mask)
 {
     bv_bitwise64_native(5u32, required_sites_mask, 0xffff_ffff_ffff_ffffu64 - covered_sites_mask) == 0u64
 }
@@ -2852,8 +2875,8 @@ pub open(pub) ghost fn pcb_wf_ref(
     blk_rank: Seq<u32>,
     ext_returns_tok: Seq<u8>,
     ext_has_fresh_post: Seq<u8>,
-    required_sites_mask: Nat,
-    covered_sites_mask: Nat,
+    required_sites_mask: u64,
+    covered_sites_mask: u64,
 ) -> bool {
     let t_ok = if has_child.len() == child_ty.len() && is_lin.len() == child_ty.len() {
         wf_types_prefix_ref(child_ty, has_child, is_lin, child_ty.len())
@@ -2892,7 +2915,7 @@ pub fn accel_pcb_wf_core(
         linear_mask as Nat, uses.view(), num_toks as Nat,
         edge_src.view(), edge_dst.view(), is_cut_edge.view(), blk_rank.view(),
         ext_returns_tok.view(), ext_has_fresh_post.view(),
-        required_sites_mask as Nat, covered_sites_mask as Nat,
+        required_sites_mask, covered_sites_mask,
     )
 {
     let t_ok = wf_types_native(child_ty, has_child, is_lin);
@@ -2928,7 +2951,7 @@ pub law pcb_wf_equiv(
         linear_mask as Nat, uses.view(), num_toks as Nat,
         edge_src.view(), edge_dst.view(), is_cut_edge.view(), blk_rank.view(),
         ext_returns_tok.view(), ext_has_fresh_post.view(),
-        required_sites_mask as Nat, covered_sites_mask as Nat,
+        required_sites_mask, covered_sites_mask,
     )
     by crush;
 
@@ -3195,16 +3218,21 @@ pub fn link_reloc_adrp_ldr_native(word0: u32, word1: u32, site_addr: u64, target
         && (is_ldr && rn == rd && scale <= 4u32 && (target_addr & 4095u64) == scaled_off)
 }
 
+/// The address an x86-64 `rel32` field names: the next instruction's address plus the displacement
+/// sign-extended to 64 bits, modulo 2^64.
+pub open(pub) ghost fn x64_rel32_target_ref(site_addr: u64, disp32: u32) -> u64 {
+    let sext: u64 = if disp32 < 0x8000_0000 { disp32 as u64 } else { (disp32 as u64) + 0xffff_ffff_0000_0000 };
+    site_addr.wrapping_add(4).wrapping_add(sext)
+}
+
 pub open(pub) ghost fn link_reloc_x64_abs_ref(
-    kind: Nat, word0: Nat, site_addr: Nat, target_addr: Nat, abs64_val: Nat, has_fixup: bool, fixup_kind: Nat,
+    kind: Nat, word0: u32, site_addr: u64, target_addr: u64, abs64_val: u64, has_fixup: bool, fixup_kind: Nat,
 ) -> bool {
     if kind == 3 {
-        if word0 < 0x8000_0000 {
-            site_addr <= 0x7fff_ffff_ffff_ffff && site_addr + 4 + word0 == target_addr
-        } else {
-            let back = 0x1_0000_0000 - word0;
-            site_addr <= 0x7fff_ffff_ffff_ffff && site_addr + 4 >= back && (site_addr + 4) - back == target_addr
-        }
+        // Accepted sites are in the lower half, and a backward displacement must not wrap below 0.
+        site_addr <= 0x7fff_ffff_ffff_ffff
+            && (word0 < 0x8000_0000 || (site_addr as Nat) + 4 >= 0x1_0000_0000 - (word0 as Nat))
+            && x64_rel32_target_ref(site_addr, word0) == target_addr
     } else if kind == 4 {
         abs64_val == target_addr || (has_fixup && (fixup_kind == 1 || fixup_kind == 2))
     } else {
@@ -3216,18 +3244,15 @@ pub fn link_reloc_x64_abs_native(
     kind: u32, word0: u32, site_addr: u64, target_addr: u64, abs64_val: u64, has_fixup: bool, fixup_kind: u32,
 ) -> (r: bool)
     ensures r == link_reloc_x64_abs_ref(
-        kind as Nat, word0 as Nat, site_addr as Nat, target_addr as Nat,
-        abs64_val as Nat, has_fixup, fixup_kind as Nat,
+        kind as Nat, word0, site_addr, target_addr, abs64_val, has_fixup, fixup_kind as Nat,
     )
 {
     let d32 = word0 as u64;
     let res: bool = if kind == 3u32 {
-        if d32 < 0x8000_0000u64 {
-            site_addr <= 0x7fff_ffff_ffff_ffffu64 && site_addr + 4u64 + d32 == target_addr
-        } else {
-            let back = 0x1_0000_0000u64 - d32;
-            site_addr <= 0x7fff_ffff_ffff_ffffu64 && site_addr + 4u64 >= back && (site_addr + 4u64) - back == target_addr
-        }
+        let sext: u64 = if word0 < 0x8000_0000u32 { d32 } else { d32 + 0xffff_ffff_0000_0000u64 };
+        site_addr <= 0x7fff_ffff_ffff_ffffu64
+            && (word0 < 0x8000_0000u32 || site_addr + 4u64 >= 0x1_0000_0000u64 - d32)
+            && site_addr.wrapping_add(4u64).wrapping_add(sext) == target_addr
     } else if kind == 4u32 {
         abs64_val == target_addr || (has_fixup && (fixup_kind == 1u32 || fixup_kind == 2u32))
     } else {
@@ -3276,16 +3301,16 @@ pub fn link_reloc_a64_native(kind: u32, word0: u32, word1: u32, site_addr: u64, 
 
 pub open(pub) ghost fn link_check_reloc_ref(
     kind: Nat,
-    word0: Nat,
+    word0: u32,
     word1: Nat,
-    site_addr: Nat,
-    target_addr: Nat,
-    abs64_val: Nat,
+    site_addr: u64,
+    target_addr: u64,
+    abs64_val: u64,
     has_fixup: bool,
     fixup_kind: Nat,
 ) -> bool {
     if kind < 3 {
-        link_reloc_a64_ref(kind, word0, word1, site_addr, target_addr)
+        link_reloc_a64_ref(kind, word0 as Nat, word1, site_addr as Nat, target_addr as Nat)
     } else {
         link_reloc_x64_abs_ref(kind, word0, site_addr, target_addr, abs64_val, has_fixup, fixup_kind)
     }
@@ -3302,8 +3327,8 @@ pub fn link_check_reloc_native(
     fixup_kind: u32,
 ) -> (r: bool)
     ensures r == link_check_reloc_ref(
-        kind as Nat, word0 as Nat, word1 as Nat, site_addr as Nat, target_addr as Nat,
-        abs64_val as Nat, has_fixup, fixup_kind as Nat,
+        kind as Nat, word0, word1 as Nat, site_addr, target_addr,
+        abs64_val, has_fixup, fixup_kind as Nat,
     )
 {
     let res: bool = if kind < 3u32 {
@@ -3333,8 +3358,8 @@ pub open(pub) ghost fn link_relocs_prefix_ref(
         let i = n - 1;
         link_relocs_prefix_ref(r_kind, r_w0, r_w1, r_site, r_tgt, r_abs64, r_has_fx, r_fx_kind, i)
             && link_check_reloc_ref(
-                r_kind.index_at(i) as Nat, r_w0.index_at(i) as Nat, r_w1.index_at(i) as Nat,
-                r_site.index_at(i) as Nat, r_tgt.index_at(i) as Nat, r_abs64.index_at(i) as Nat,
+                r_kind.index_at(i) as Nat, r_w0.index_at(i), r_w1.index_at(i) as Nat,
+                r_site.index_at(i), r_tgt.index_at(i), r_abs64.index_at(i),
                 r_has_fx.index_at(i) != 0u8, r_fx_kind.index_at(i) as Nat,
             )
     }

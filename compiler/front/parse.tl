@@ -21,7 +21,7 @@ use crate::lex::{
     ReservedKw, Span, TokKind, Token, is_member_token,
 };
 use derive::copy::derive;
-use door::types::{Diagnostic, DoorDiag};
+use door::types::{Diagnostic, DoorDiag, SourceSpan};
 use ir::pass::Diag;
 use lang::bool::bool;
 use lang::char::char;
@@ -34,6 +34,7 @@ use std::alloc::alloc::Alloc;
 use std::alloc::arena::{Arena, Id, IdRange};
 use std::alloc::string::String;
 use std::alloc::vec::Vec;
+use std::tools::blake3::Digest;
 use tactics_api::attrs::simp;
 
 // ---- Parser Limits & Fatal Errors -------------------------------------------------------------------
@@ -241,6 +242,8 @@ pub struct ItemMods {
     pub order_error: bool,
     /// Full span covering all written modifiers.
     pub span: Span,
+    /// Set on the items a `ghost enum NAME(..) -> Prop` family expands to, not written.
+    pub family: bool,
 }
 
 // ---- Generics, Bounds, Effects & Types --------------------------------------------------------------
@@ -1382,9 +1385,25 @@ pub struct AstArena {
     pub ind_arms: Arena<IndArm>,
     pub clauses: Arena<Clause>,
     pub attrs: Arena<AttrAst>,
+    /// Items a family expanded to, until the item loop appends them.
+    pub family_items: Vec<Item>,
+    /// Refused attributes and `cfg` predicates found while parsing; the resolver reports them.
+    pub meta_errors: Vec<MetaError>,
+}
+
+/// An attribute or `#[cfg(..)]` predicate that would be silently ignored, and why.
+pub struct MetaError {
+    pub span: Span,
+    pub code: String,
+    pub msg: String,
 }
 
 impl AstArena {
+    /// Records that the attribute at `span` is refused.
+    pub fn refuse_meta(&mut self, span: Span, code: &str, msg: &str) with Alloc {
+        self.meta_errors.push(MetaError { span, code: String::from_str(code), msg: String::from_str(msg) });
+    }
+
     /// Creates an empty `AstArena`.
     pub fn new() -> (a: AstArena) with Alloc
         ensures a.items.len() == 0usize && a.exprs.len() == 0usize
@@ -1401,7 +1420,19 @@ impl AstArena {
             ind_arms: Arena::new(),
             clauses: Arena::with_capacity(256usize),
             attrs: Arena::with_capacity(256usize),
+            family_items: Vec::new(),
+            meta_errors: Vec::new(),
         }
+    }
+
+    /// More than the length of any path through one of these trees, which left-nested operator and
+    /// method chains make far deeper than `MAX_PARSE_NESTING`: a walk given this many steps reaches
+    /// every node.
+    pub fn depth_bound(&self) -> u32 {
+        u32::truncate(
+            self.items.len() + self.exprs.len() + self.types.len() + self.pats.len() + self.stmts.len()
+                + self.blocks.len() + self.arms.len() + self.handler_arms.len() + self.ind_arms.len() + 8usize,
+        )
     }
 }
 
@@ -1569,6 +1600,8 @@ pub struct Parser {
     pos: usize,
     pending: SplitPending,
     nesting: u32,
+    /// Source bytes read by `#[cfg(..)]`; empty keeps every item (the formatter).
+    cfg_src: Vec<u8>,
 } invariant {
     self.toks.len() > 0usize
         && self.pos < self.toks.len()
@@ -1617,6 +1650,7 @@ impl Parser {
             pos: 0usize,
             pending: SplitPending::None,
             nesting: 0u32,
+            cfg_src: Vec::new(),
         }
     }
 
@@ -1737,10 +1771,24 @@ impl Parser {
         }
     }
 
-    /// Parses one complete source file into `AstFile`, populating `arena`.
+    /// Parses one complete source file `src` into `AstFile`, populating `arena` with the items its
+    /// `cfg`s keep.
     ///
     /// Recovers at item boundaries and consumes the stream to `Eof`.
     pub fn parse_source_file(
+        &mut self,
+        arena: &mut AstArena,
+        src: &[u8],
+    ) -> (file_ast: AstFile) with Diag + Fail<ParseErr> + Alloc
+        ensures self.advanced(old(self)) && self.at_eof() && file_ast.file == self.file_id()
+        exits self.advanced(old(self))
+    {
+        self.cfg_src.clear();
+        self.cfg_src.extend_from_slice(src);
+        self.parse_whole_file(arena)
+    }
+
+    fn parse_whole_file(
         &mut self,
         arena: &mut AstArena,
     ) -> (file_ast: AstFile) with Diag + Fail<ParseErr> + Alloc
@@ -1755,8 +1803,10 @@ impl Parser {
         {
             let before_pos = self.pos;
             let before_pending = self.pending;
-            let item = self.parse_item_val(arena, false, false);
-            local_items.push(item);
+            if let Option::Some(item) = self.parse_item_val(arena, false, false) {
+                local_items.push(item);
+            }
+            take_family_items(arena, &mut local_items);
             if self.pos == before_pos && self.pending == before_pending && !self.at_eof() {
                 self.recover_to_item();
                 if self.pos == before_pos && self.pending == before_pending && !self.at_eof() {
@@ -1772,17 +1822,19 @@ impl Parser {
         }
     }
 
-    /// Parses one top-level or local `Item`.
+    /// Parses one top-level or local `Item`; `Option::None` when `cfg` removes it.
     pub fn parse_item(
         &mut self,
         arena: &mut AstArena,
         is_local: bool,
-    ) -> (id: ItemId) with Diag + Fail<ParseErr> + Alloc
+    ) -> (id: Option<ItemId>) with Diag + Fail<ParseErr> + Alloc
         ensures self.advanced(old(self))
         exits self.advanced(old(self))
     {
-        let item = self.parse_item_val(arena, is_local, false);
-        arena.items.alloc(item)
+        match self.parse_item_val(arena, is_local, false) {
+            Option::Some(item) => Option::Some(arena.items.alloc(item)),
+            Option::None => Option::None,
+        }
     }
 
     /// Parses a `TypeAst`, applying parser-side `&&` and `<<`/`>>` splits.
@@ -1919,6 +1971,24 @@ fn emit_parse_diag(code: &str, msg: &str, help: Option<&str>) with Diag + Alloc 
     Diag::report(d);
 }
 
+/// The message for one of the ten keywords Tactile adds to Rust's, written where a name belongs;
+/// empty for every other token.
+fn keyword_name_msg(kind: TokKind) -> &'static str {
+    match kind {
+        TokKind::Kw(Keyword::Ghost) => "`ghost` is a keyword and cannot be used as a name",
+        TokKind::Kw(Keyword::Law) => "`law` is a keyword and cannot be used as a name",
+        TokKind::Kw(Keyword::Effect) => "`effect` is a keyword and cannot be used as a name",
+        TokKind::Kw(Keyword::Handle) => "`handle` is a keyword and cannot be used as a name",
+        TokKind::Kw(Keyword::Resume) => "`resume` is a keyword and cannot be used as a name",
+        TokKind::Kw(Keyword::Forall) => "`forall` is a keyword and cannot be used as a name",
+        TokKind::Kw(Keyword::Exists) => "`exists` is a keyword and cannot be used as a name",
+        TokKind::Kw(Keyword::Assert) => "`assert` is a keyword and cannot be used as a name",
+        TokKind::Kw(Keyword::Calc) => "`calc` is a keyword and cannot be used as a name",
+        TokKind::Kw(Keyword::By) => "`by` is a keyword and cannot be used as a name",
+        _ => "",
+    }
+}
+
 fn alloc_items(arena: &mut AstArena, items: Vec<Item>) -> IdRange<Item> with Alloc {
     if items.is_empty() {
         return IdRange::empty();
@@ -2011,6 +2081,44 @@ fn empty_meta_header() -> MetaHeader {
     }
 }
 
+/// The visibility of a family's declaration, for the items it expands to.
+fn family_member_mods(of: &ItemMods, sp: Span) -> ItemMods {
+    let vis = match &of.vis {
+        VisAst::Pub(s) => VisAst::Pub(*s),
+        VisAst::PubCrate(s) => VisAst::PubCrate(*s),
+        _ => VisAst::Private,
+    };
+    let mut mods = empty_item_mods(sp);
+    mods.vis = vis;
+    mods.ghost_span = of.ghost_span;
+    mods.family = true;
+    mods
+}
+
+fn one_seg(seg: GenericPathSeg) -> Vec<GenericPathSeg> with Alloc {
+    let mut segs: Vec<GenericPathSeg> = Vec::new();
+    segs.push(seg);
+    segs
+}
+
+/// Appends the items a family expanded to, in the order they were pushed.
+fn take_family_items(arena: &mut AstArena, items: &mut Vec<Item>) with Alloc {
+    if arena.family_items.is_empty() {
+        return;
+    }
+    let mut back: Vec<Item> = Vec::new();
+    while let Option::Some(it) = arena.family_items.pop()
+        decreases arena.family_items.len()
+    {
+        back.push(it);
+    }
+    while let Option::Some(it) = back.pop()
+        decreases back.len()
+    {
+        items.push(it);
+    }
+}
+
 fn empty_item_mods(sp: Span) -> ItemMods {
     ItemMods {
         vis: VisAst::Private,
@@ -2019,6 +2127,7 @@ fn empty_item_mods(sp: Span) -> ItemMods {
         ghost_span: Option::None,
         order_error: false,
         span: sp,
+        family: false,
     }
 }
 
@@ -2217,7 +2326,7 @@ fn reattach_bare_block_clause(
         return Option::None;
     }
     let last_idx = clauses.len() - 1usize;
-    let candidate = match &clauses[last_idx].by_call {
+    let candidate: Option<(BlockId, Span)> = match &clauses[last_idx].by_call {
         Option::Some(_) => Option::None,
         Option::None => {
             let expr_id = clauses[last_idx].expr;
@@ -2553,12 +2662,14 @@ impl Parser {
     fn at_module_only_item_start(&self) -> bool {
         let t1 = self.peek().kind;
         let t2 = self.peek2().kind;
+        // A keyword counts only with a declaration head after it, so that `law` written as a
+        // name (`let law = ..`) does not end the block.
         match t1 {
-            TokKind::Kw(Keyword::Impl)
-            | TokKind::Kw(Keyword::Trait)
+            TokKind::Kw(Keyword::Impl) => is_path_seg_start(t2) || t2 == TokKind::Punct(Punct::Lt),
+            TokKind::Kw(Keyword::Trait)
             | TokKind::Kw(Keyword::Mod)
             | TokKind::Kw(Keyword::Effect)
-            | TokKind::Kw(Keyword::Law) => true,
+            | TokKind::Kw(Keyword::Law) => is_ident_tok(t2),
             TokKind::Ident(Option::Some(ContextKw::Asm)) => t2 == TokKind::Kw(Keyword::Fn),
             _ => false,
         }
@@ -2625,6 +2736,26 @@ impl Parser {
         }
     }
 
+    /// Reports a keyword written where a name belongs; `false` when the current token is not one.
+    /// The span has `line == 0` and the 1-based byte offset in `col` (the parser holds no line map),
+    /// as `ws_resolve_single_file_line` and `note_syntax_error` read it.
+    fn report_keyword_name(&self) -> bool with Diag + Alloc {
+        let tok = self.peek();
+        let msg = keyword_name_msg(tok.kind);
+        if msg.is_empty() {
+            return false;
+        }
+        let mut d = DoorDiag::error(String::from_str("keyword-as-name"), String::from_str(msg));
+        d.span = Option::Some(SourceSpan {
+            file: Digest { bytes: [0u8; 32] },
+            line: 0u32,
+            col: tok.span.lo.saturating_add(1u32),
+            len: 0u32,
+        });
+        Diag::report(d);
+        true
+    }
+
     fn parse_decl_ident(
         &mut self,
         arena: &mut AstArena,
@@ -2645,6 +2776,9 @@ impl Parser {
         } else if is_ident_tok(self.peek().kind) {
             let tok = self.bump();
             (DeclIdent::Ident(tok.span), tok.span)
+        } else if self.report_keyword_name() {
+            let sp = self.bump().span;
+            (DeclIdent::Ident(sp), sp)
         } else {
             emit_parse_diag("expected-ident", "expected declaration identifier", Option::None);
             let sp = self.empty_span_here();
@@ -2716,7 +2850,6 @@ impl Parser {
     ) -> ExprId with Diag + Fail<ParseErr> + Alloc
         ensures self.advanced(old(self))
         exits self.advanced(old(self))
-        decreases fuel
         decreases (self.remaining_steps(), self.remaining_nesting())
     {
         if is_ident_tok(self.peek().kind) && self.peek2().kind == TokKind::Punct(Punct::Eq) {
@@ -2876,12 +3009,207 @@ impl Parser {
                 }
                 TokKind::Punct(Punct::Pound) => {
                     let a = self.parse_attr(arena, true, in_quote);
+                    if self.is_cfg_attr(&a) {
+                        arena.refuse_meta(a.span, "misplaced-attribute", "`#![cfg(..)]` is not applied; put `#[cfg(..)]` on the item");
+                    }
                     attrs.push(a);
                 }
                 _ => break,
             }
         }
         (docs, alloc_attrs(arena, attrs))
+    }
+
+    /// The meta header of a `trait`, `impl` or `effect` member: only items are `cfg`-filtered.
+    fn parse_member_meta(
+        &mut self,
+        arena: &mut AstArena,
+        in_quote: bool,
+    ) -> MetaHeader with Diag + Fail<ParseErr> + Alloc
+        ensures self.advanced(old(self))
+        exits self.advanced(old(self))
+        decreases (self.remaining_steps(), self.remaining_nesting())
+    {
+        let meta = self.parse_meta_header(arena, in_quote);
+        for i in 0u32..meta.attrs.len() {
+            let mut bad: Option<Span> = Option::None;
+            if let Option::Some(a) = arena.attrs.get(meta.attrs.at(i)) {
+                if self.is_cfg_attr(a) {
+                    bad = Option::Some(a.span);
+                }
+            }
+            if let Option::Some(sp) = bad {
+                arena.refuse_meta(sp, "misplaced-attribute", "`cfg` on a member is not applied; put it on the whole item");
+            }
+        }
+        meta
+    }
+
+    /// A meta header where nothing reads attributes (fields, variants, parameters, arms, ..).
+    fn parse_unread_meta(
+        &mut self,
+        arena: &mut AstArena,
+        in_quote: bool,
+    ) -> MetaHeader with Diag + Fail<ParseErr> + Alloc
+        ensures self.advanced(old(self))
+        exits self.advanced(old(self))
+        decreases (self.remaining_steps(), self.remaining_nesting())
+    {
+        let meta = self.parse_meta_header(arena, in_quote);
+        for i in 0u32..meta.attrs.len() {
+            let mut sp: Option<Span> = Option::None;
+            if let Option::Some(a) = arena.attrs.get(meta.attrs.at(i)) {
+                sp = Option::Some(a.span);
+            }
+            if let Option::Some(sp) = sp {
+                arena.refuse_meta(sp, "misplaced-attribute", "nothing reads an attribute here (only items and `trait`, `impl`, `effect` members and rules carry them)");
+            }
+        }
+        meta
+    }
+
+    /// The source text of `sp`, without a raw-identifier `r#`; empty when this parser keeps every
+    /// item.
+    fn cfg_text(&self, sp: Span) -> &[u8] {
+        let mut lo = sp.lo as usize;
+        let hi = sp.hi as usize;
+        if lo <= hi && hi <= self.cfg_src.len() {
+            let src = self.cfg_src.as_slice();
+            if hi - lo > 2usize && src[lo] == b'r' && src[lo + 1usize] == b'#' {
+                lo = lo + 2usize;
+            }
+            src.sub_slice(lo, hi)
+        } else {
+            b""
+        }
+    }
+
+    /// The single identifier `e` names, or nothing.
+    fn cfg_word(&self, arena: &AstArena, e: ExprId) -> &[u8] {
+        if let Option::Some(x) = arena.exprs.get(e) {
+            if let ExprKind::Path(tp) = &x.kind {
+                if tp.segs.len() == 1usize {
+                    if let PathSegKind::Ident(sp) = tp.segs[0usize].kind {
+                        return self.cfg_text(sp);
+                    }
+                }
+            }
+        }
+        b""
+    }
+
+    fn is_cfg_attr(&self, a: &AttrAst) -> bool {
+        if a.path.segs.len() != 1usize {
+            return false;
+        }
+        match a.path.segs[0usize] {
+            PathSegKind::Ident(sp) => match self.cfg_text(sp) {
+                b"cfg" => true,
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    /// Whether every `#[cfg(..)]` in `attrs` holds on x86_64 Linux, the one target `tlc` verifies.
+    /// A predicate that is not understood is refused.
+    fn cfg_keeps(&self, arena: &mut AstArena, attrs: IdRange<AttrAst>) -> bool with Alloc {
+        let mut refused: Vec<Span> = Vec::new();
+        let keep = self.cfg_eval(arena, attrs, &mut refused);
+        for i in 0usize..refused.len() {
+            arena.refuse_meta(refused[i], "unknown-cfg", "`cfg` takes `test`, `target_os` (\"linux\", \"macos\"), `target_arch` (\"x86_64\", \"aarch64\") and `all`, `any`, `not`");
+        }
+        keep
+    }
+
+    /// Whether the understood `cfg`s of `attrs` all hold; the others' spans go to `refused`.
+    fn cfg_eval(&self, arena: &AstArena, attrs: IdRange<AttrAst>, refused: &mut Vec<Span>) -> bool with Alloc {
+        let mut keep = true;
+        for i in 0u32..attrs.len() {
+            let Option::Some(a) = arena.attrs.get(attrs.at(i)) else { continue; };
+            if self.is_cfg_attr(a) {
+                match self.cfg_attr_holds(arena, a) {
+                    Option::Some(v) => { keep = keep && v; }
+                    Option::None => { refused.push(a.span); }
+                }
+            }
+        }
+        keep
+    }
+
+    /// `Option::None` when the predicate of `a` is not understood.
+    fn cfg_attr_holds(&self, arena: &AstArena, a: &AttrAst) -> Option<bool> {
+        let Option::Some(args) = &a.args else { return Option::None; };
+        if args.len() == 0usize {
+            return Option::None;
+        }
+        let mut all = true;
+        for i in 0usize..args.len() {
+            let v = match &args[i] {
+                AttrArgAst::Pos(e) => self.cfg_pred(arena, *e, 16u32),
+                AttrArgAst::Named { name, value, span: _ } => self.cfg_eq(arena, self.cfg_text(*name), *value),
+            };
+            let Option::Some(b) = v else { return Option::None; };
+            all = all && b;
+        }
+        Option::Some(all)
+    }
+
+    fn cfg_pred(&self, arena: &AstArena, e: ExprId, depth: u32) -> Option<bool>
+        decreases depth
+    {
+        if depth == 0u32 {
+            return Option::None;
+        }
+        let Option::Some(x) = arena.exprs.get(e) else { return Option::None; };
+        match &x.kind {
+            ExprKind::Path(_) => match self.cfg_word(arena, e) {
+                b"test" => Option::Some(false),
+                _ => Option::None,
+            },
+            ExprKind::Binary { op: BinOp::Eq, lhs, rhs } => self.cfg_eq(arena, self.cfg_word(arena, *lhs), *rhs),
+            ExprKind::Call { callee, args } => {
+                let any = match self.cfg_word(arena, *callee) {
+                    b"not" => {
+                        if args.len() != 1usize {
+                            return Option::None;
+                        }
+                        let Option::Some(b) = self.cfg_pred(arena, args[0usize].expr, depth - 1u32) else { return Option::None; };
+                        return Option::Some(!b);
+                    }
+                    b"all" => false,
+                    b"any" => true,
+                    _ => return Option::None,
+                };
+                let mut acc = !any;
+                for i in 0usize..args.len() {
+                    let Option::Some(b) = self.cfg_pred(arena, args[i].expr, depth - 1u32) else { return Option::None; };
+                    acc = if any { acc || b } else { acc && b };
+                }
+                Option::Some(acc)
+            }
+            _ => Option::None,
+        }
+    }
+
+    /// `key = value`, for the two keys and their known values.
+    fn cfg_eq(&self, arena: &AstArena, key: &[u8], value: ExprId) -> Option<bool> {
+        let Option::Some(x) = arena.exprs.get(value) else { return Option::None; };
+        let ExprKind::Lit(LitAst::Str(sp)) = &x.kind else { return Option::None; };
+        let val = self.cfg_text(*sp);
+        match key {
+            b"target_os" => match val {
+                b"\"linux\"" => Option::Some(true),
+                b"\"macos\"" => Option::Some(false),
+                _ => Option::None,
+            },
+            b"target_arch" => match val {
+                b"\"x86_64\"" => Option::Some(true),
+                b"\"aarch64\"" => Option::Some(false),
+                _ => Option::None,
+            },
+            _ => Option::None,
+        }
     }
 
     fn parse_meta_header(
@@ -3055,6 +3383,7 @@ impl Parser {
             ghost_span,
             order_error,
             span,
+            family: false,
         }
     }
 
@@ -4287,7 +4616,7 @@ impl Parser {
                     let spl = self.parse_splice(arena);
                     fields.push(FieldPatAst::Splice(spl));
                 } else {
-                    let meta = self.parse_meta_header(arena, in_quote);
+                    let meta = self.parse_unread_meta(arena, in_quote);
                     let fstart = self.cur_span();
                     let is_ghost = self.eat_kw(Keyword::Ghost).is_some();
                     let is_mut = self.eat_kw(Keyword::Mut).is_some();
@@ -4638,6 +4967,8 @@ impl Parser {
                 let mut_sp = self.bump().span;
                 let name = if is_ident_tok(self.peek().kind) {
                     self.bump().span
+                } else if self.report_keyword_name() {
+                    self.bump().span
                 } else {
                     emit_parse_diag("expected-ident", "expected identifier after `mut` in pattern", Option::None);
                     self.empty_span_here()
@@ -4685,6 +5016,9 @@ impl Parser {
                     let path = self.parse_expr_path(arena, in_quote);
                     let sp = path.span;
                     self.parse_pat_after_path(arena, ExprPathOrQual::Path(path), sp, in_quote)
+                } else if self.report_keyword_name() {
+                    let sp = self.bump().span;
+                    arena.pats.alloc(Pat { kind: PatKind::Error, span: sp })
                 } else {
                     emit_parse_diag("expected-pattern", "expected pattern", Option::None);
                     arena.pats.alloc(Pat { kind: PatKind::Error, span: self.empty_span_here() })
@@ -4957,7 +5291,7 @@ impl Parser {
             decreases self.remaining_steps()
         {
             let before_pos = self.pos;
-            let meta = self.parse_meta_header(arena, in_quote);
+            let meta = self.parse_unread_meta(arena, in_quote);
             let pstart = self.cur_span();
             let is_ghost = self.eat_kw(Keyword::Ghost).is_some();
 
@@ -5415,7 +5749,7 @@ impl Parser {
                     decreases self.remaining_steps()
                 {
                     let before_pos = self.pos;
-                    let meta = self.parse_meta_header(arena, in_quote);
+                    let meta = self.parse_unread_meta(arena, in_quote);
                     let pstart = self.cur_span();
                     let is_ghost = self.eat_kw(Keyword::Ghost).is_some();
                     let pat = self.parse_pat_no_top(arena, in_quote);
@@ -5516,7 +5850,7 @@ impl Parser {
                 let spl = self.parse_splice(arena);
                 fields.push(FieldDeclAst::Splice(spl));
             } else {
-                let meta = self.parse_meta_header(arena, in_quote);
+                let meta = self.parse_unread_meta(arena, in_quote);
                 let fstart = self.cur_span();
                 let vis = self.parse_vis();
                 let is_ghost = self.eat_kw(Keyword::Ghost).is_some();
@@ -5560,7 +5894,7 @@ impl Parser {
             decreases self.remaining_steps()
         {
             let before_pos = self.pos;
-            let meta = self.parse_meta_header(arena, in_quote);
+            let meta = self.parse_unread_meta(arena, in_quote);
             let fstart = self.cur_span();
             let vis = self.parse_vis();
             // LL(2) rule: `ghost` + `fn` is the type `ghost fn(..)`, not a field marker.
@@ -5694,17 +6028,104 @@ impl Parser {
         }
     }
 
-    fn parse_enum_item(
+    /// The rest of `ghost enum NAME(params) -> Prop { rule(..) requires .. ensures NAME(..), .. }`
+    /// after the name, an indexed family of propositions. Returns the bodiless `ghost fn NAME`, and
+    /// leaves in `arena.family_items` an empty `enum NAME`, so that `NAME::rule` is a path, and
+    /// `impl NAME` with one law per rule.
+    fn parse_family(
         &mut self,
         arena: &mut AstArena,
+        mods: &ItemMods,
+        start: Span,
+        name: DeclIdent,
+        name_sp: Span,
+        in_quote: bool,
+    ) -> (ItemKind, Span) with Diag + Fail<ParseErr> + Alloc
+        ensures self.advanced(old(self))
+        exits self.advanced(old(self))
+        decreases (self.remaining_steps(), self.remaining_nesting())
+    {
+        let params = self.parse_params(arena, in_quote);
+        let _ = self.expect_punct(Punct::Arrow, "expected `-> Prop` after the parameters of a family");
+        let ret = self.parse_ret_type(arena, in_quote);
+        let _ = self.expect_punct(Punct::LBrace, "expected `{` to open the rules of a family");
+        let mut rules: Vec<ImplMember> = Vec::new();
+        while !self.at_eof() && !self.at_punct(Punct::RBrace)
+            invariant self.advanced(old(self))
+            decreases self.remaining_steps()
+        {
+            let before_pos = self.pos;
+            let meta = self.parse_member_meta(arena, in_quote);
+            let rstart = self.cur_span();
+            let (rname, rsp) = self.parse_decl_ident(arena, in_quote);
+            let rparams = self.parse_params(arena, in_quote);
+            let mut end = rparams.span;
+            let (clauses, _) = self.parse_fn_clauses_vec(arena, in_quote);
+            if clauses.len() > 0usize {
+                end = clauses[clauses.len() - 1usize].span;
+            }
+            let body = arena.blocks.alloc(Block { stmts: IdRange::empty(), tail: Option::None, span: rsp });
+            let rule = LawItem {
+                name: rname,
+                generics: Vec::new(),
+                params: rparams,
+                row: Option::None,
+                where_preds: Vec::new(),
+                clauses: alloc_clauses(arena, clauses),
+                body: LawBody::Block(body),
+                is_impl_law: false,
+            };
+            rules.push(ImplMember {
+                meta,
+                mods: family_member_mods(mods, rsp),
+                kind: ImplMemberKind::Law(rule),
+                span: rstart.merge(end),
+            });
+            if self.eat_punct(Punct::Comma).is_none() {
+                break;
+            }
+            if self.pos == before_pos {
+                let _ = self.bump();
+            }
+        }
+        let close = self.expect_punct(Punct::RBrace, "expected `}` to close the rules of a family");
+        let span = start.merge(close);
+        let self_ty = arena.types.alloc(TypeAst {
+            kind: TypeKind::Path {
+                path: TypePathAst {
+                    segs: one_seg(GenericPathSeg { kind: PathSegKind::Ident(name_sp), args: Option::None, span: name_sp }),
+                    span: name_sp,
+                },
+                index_expr: Option::None,
+            },
+            span: name_sp,
+        });
+        let imp = ImplItem { generics: Vec::new(), trait_ty: Option::None, self_ty, where_preds: Vec::new(), members: rules };
+        arena.family_items.push(Item { meta: empty_meta_header(), mods: family_member_mods(mods, name_sp), kind: ItemKind::Impl(imp), span });
+        let empty = EnumItem { name, generics: Vec::new(), where_preds: Vec::new(), variants: Vec::new() };
+        arena.family_items.push(Item { meta: empty_meta_header(), mods: family_member_mods(mods, name_sp), kind: ItemKind::Enum(empty), span });
+        let tail = FnTail {
+            ret: Option::Some(ret),
+            loans: Option::None,
+            row: Option::None,
+            where_preds: Vec::new(),
+            clauses: IdRange::empty(),
+            clause_order_error: false,
+        };
+        (ItemKind::Fn(FnItem { name, generics: Vec::new(), params, tail, body: Option::None }), span)
+    }
+
+    fn parse_enum_rest(
+        &mut self,
+        arena: &mut AstArena,
+        start: Span,
+        name: DeclIdent,
         in_quote: bool,
     ) -> (EnumItem, Span) with Diag + Fail<ParseErr> + Alloc
         ensures self.advanced(old(self))
         exits self.advanced(old(self))
         decreases (self.remaining_steps(), self.remaining_nesting())
     {
-        let start = self.expect_kw(Keyword::Enum, "expected `enum`");
-        let (name, _) = self.parse_decl_ident(arena, in_quote);
         let generics = self.parse_generics_opt(arena, in_quote);
         let where_preds = self.parse_where_clause_opt(arena, in_quote);
         let _ = self.expect_punct(Punct::LBrace, "expected `{` to open `enum` body");
@@ -5714,7 +6135,7 @@ impl Parser {
             decreases self.remaining_steps()
         {
             let before_pos = self.pos;
-            let meta = self.parse_meta_header(arena, in_quote);
+            let meta = self.parse_unread_meta(arena, in_quote);
             let vstart = self.cur_span();
             let (vname, vsp) = self.parse_decl_ident(arena, in_quote);
             let (vbody, mut vend) = if self.at_punct(Punct::LBrace) {
@@ -5797,7 +6218,7 @@ impl Parser {
             decreases self.remaining_steps()
         {
             let before_pos = self.pos;
-            let meta = self.parse_meta_header(arena, in_quote);
+            let meta = self.parse_member_meta(arena, in_quote);
             let mstart = self.cur_span();
             let mods = self.parse_item_mods();
             if self.at_kw(Keyword::Fn) {
@@ -5905,7 +6326,7 @@ impl Parser {
             decreases self.remaining_steps()
         {
             let before_pos = self.pos;
-            let meta = self.parse_meta_header(arena, in_quote);
+            let meta = self.parse_member_meta(arena, in_quote);
             let mstart = self.cur_span();
             let mods = self.parse_item_mods();
             if self.at_kw(Keyword::Fn) {
@@ -6004,7 +6425,7 @@ impl Parser {
             decreases self.remaining_steps()
         {
             let before_pos = self.pos;
-            let meta = self.parse_meta_header(arena, in_quote);
+            let meta = self.parse_member_meta(arena, in_quote);
             let mstart = self.cur_span();
             let vis = self.parse_vis();
             if self.at_ctx(ContextKw::Open) || self.at_kw(Keyword::Ghost) {
@@ -6076,7 +6497,10 @@ impl Parser {
             {
                 let before_pos = self.pos;
                 let before_pending = self.pending;
-                local_items.push(self.parse_item_val(arena, false, in_quote));
+                if let Option::Some(item) = self.parse_item_val(arena, false, in_quote) {
+                    local_items.push(item);
+                }
+                take_family_items(arena, &mut local_items);
                 if self.pos == before_pos && self.pending == before_pending && !self.at_eof() && !self.at_punct(Punct::RBrace) {
                     let _ = self.bump();
                 }
@@ -6200,12 +6624,13 @@ impl Parser {
         (ComptimeItem { callee, args }, start.merge(semi))
     }
 
+    /// One item with its meta header; `Option::None` when its `cfg` removes it.
     fn parse_item_val(
         &mut self,
         arena: &mut AstArena,
         is_local: bool,
         in_quote: bool,
-    ) -> Item with Diag + Fail<ParseErr> + Alloc
+    ) -> Option<Item> with Diag + Fail<ParseErr> + Alloc
         ensures self.advanced(old(self))
         exits self.advanced(old(self))
         decreases (self.remaining_steps(), self.remaining_nesting())
@@ -6213,6 +6638,34 @@ impl Parser {
         let start = self.cur_span();
         self.enter_nesting(start);
         let meta = self.parse_meta_header(arena, in_quote);
+        if self.cfg_keeps(arena, meta.attrs) {
+            let (mods, kind, span) = self.parse_item_rest(arena, is_local, in_quote);
+            self.leave_nesting();
+            return Option::Some(Item { meta, mods, kind, span });
+        }
+        // Removed: parsed into a throwaway arena, so syntax errors are still found and no later
+        // pass sees any part of it.
+        let mut scratch = AstArena::new();
+        let (_, kind, span) = self.parse_item_rest(&mut scratch, is_local, in_quote);
+        self.leave_nesting();
+        if let ItemKind::Mod(m) = &kind {
+            if m.inline_body.is_none() {
+                arena.refuse_meta(span, "misplaced-attribute", "`cfg` cannot remove a module in its own file; put `#[cfg(..)]` on the items in the file");
+            }
+        }
+        Option::None
+    }
+
+    fn parse_item_rest(
+        &mut self,
+        arena: &mut AstArena,
+        is_local: bool,
+        in_quote: bool,
+    ) -> (ItemMods, ItemKind, Span) with Diag + Fail<ParseErr> + Alloc
+        ensures self.advanced(old(self))
+        exits self.advanced(old(self))
+        decreases (self.remaining_steps(), self.remaining_nesting())
+    {
         let item_start = self.cur_span();
         if in_quote && self.at_punct(Punct::Dollar) {
             let spl = self.parse_splice(arena);
@@ -6220,15 +6673,9 @@ impl Parser {
                 SpliceAst::Ident(s) => s,
                 SpliceAst::Expr(_, s) => s,
             };
-            self.leave_nesting();
-            return Item {
-                meta,
-                mods: empty_item_mods(self.empty_span_here()),
-                kind: ItemKind::Splice(spl),
-                span: item_start.merge(sp),
-            };
+            return (empty_item_mods(self.empty_span_here()), ItemKind::Splice(spl), item_start.merge(sp));
         }
-        let mods = self.parse_item_mods();
+        let mut mods = self.parse_item_mods();
         let (kind, body_sp) = if self.at_kw(Keyword::Fn) {
             let (f, sp) = self.parse_fn_item(arena, !is_local, in_quote);
             (ItemKind::Fn(f), sp)
@@ -6242,8 +6689,18 @@ impl Parser {
             let (s, sp) = self.parse_struct_item(arena, in_quote);
             (ItemKind::Struct(s), sp)
         } else if self.at_kw(Keyword::Enum) {
-            let (e, sp) = self.parse_enum_item(arena, in_quote);
-            (ItemKind::Enum(e), sp)
+            let estart = self.expect_kw(Keyword::Enum, "expected `enum`");
+            let (name, name_sp) = self.parse_decl_ident(arena, in_quote);
+            if self.at_punct(Punct::LParen) {
+                if is_local {
+                    emit_parse_diag("local-family", "a family of propositions is declared at module level", Option::None);
+                }
+                mods.family = true;
+                self.parse_family(arena, &mods, estart, name, name_sp, in_quote)
+            } else {
+                let (e, sp) = self.parse_enum_rest(arena, estart, name, in_quote);
+                (ItemKind::Enum(e), sp)
+            }
         } else if self.at_kw(Keyword::Type) {
             let (t, sp) = self.parse_type_item(arena, in_quote);
             (ItemKind::TypeAlias(t), sp)
@@ -6277,13 +6734,7 @@ impl Parser {
             }
             (ItemKind::Error, bad)
         };
-        self.leave_nesting();
-        Item {
-            meta,
-            mods,
-            kind,
-            span: item_start.merge(body_sp),
-        }
+        (mods, kind, item_start.merge(body_sp))
     }
 
     // ---- Statements & Blocks ------------------------------------------------------------------------
@@ -6362,13 +6813,18 @@ impl Parser {
                 let sp = self.bump().span;
                 local_stmts.push(Stmt { kind: StmtKind::Empty, span: sp });
             } else if self.at_outer_meta_start() || self.at_local_item_start() {
-                let item = self.parse_item_val(arena, true, in_quote);
-                let sp = item.span;
-                let item_id = arena.items.alloc(item);
-                local_stmts.push(Stmt { kind: StmtKind::LocalItem(item_id), span: sp });
+                if let Option::Some(item) = self.parse_item_val(arena, true, in_quote) {
+                    let sp = item.span;
+                    let item_id = arena.items.alloc(item);
+                    local_stmts.push(Stmt { kind: StmtKind::LocalItem(item_id), span: sp });
+                }
             } else if self.at_kw(Keyword::Let) {
                 let lstart = self.bump().span;
-                let is_ghost = self.eat_kw(Keyword::Ghost).is_some();
+                // In `let ghost = ..` the word is the binding's name, not the ghost marker.
+                let after = self.peek2().kind;
+                let is_ghost = after != TokKind::Punct(Punct::Eq)
+                    && after != TokKind::Punct(Punct::Colon)
+                    && self.eat_kw(Keyword::Ghost).is_some();
                 let pat = self.parse_pattern_inner(arena, true, in_quote);
                 let ty = if self.eat_punct(Punct::Colon).is_some() {
                     Option::Some(self.parse_type_inner(arena, in_quote))
@@ -6684,7 +7140,7 @@ impl Parser {
             }
             self.pos = saved;
         }
-        let meta = self.parse_meta_header(arena, in_quote);
+        let meta = self.parse_unread_meta(arena, in_quote);
         let start = self.cur_span();
         let pat = self.parse_pattern_inner(arena, true, in_quote);
         let guard = if self.eat_kw(Keyword::If).is_some() {
@@ -6894,7 +7350,7 @@ impl Parser {
                 }
                 self.pos = saved;
             }
-            let meta = self.parse_meta_header(arena, in_quote);
+            let meta = self.parse_unread_meta(arena, in_quote);
             let astart = self.cur_span();
             let op_path = self.parse_expr_path(arena, in_quote);
             let _ = self.expect_punct(Punct::LParen, "expected `(` after handler operation path");
@@ -7190,7 +7646,9 @@ impl Parser {
             {
                 let before_pos = self.pos;
                 let before_pending = self.pending;
-                items.push(self.parse_item_val(arena, false, true));
+                if let Option::Some(item) = self.parse_item_val(arena, false, true) {
+                    items.push(item);
+                }
                 if self.pos == before_pos && self.pending == before_pending && !self.at_eof() && !self.at_punct(Punct::RBrace) {
                     let _ = self.bump();
                 }
@@ -7331,7 +7789,7 @@ impl Parser {
                 decreases self.remaining_steps()
             {
                 let before_pos = self.pos;
-                let meta = self.parse_meta_header(arena, mode.in_quote);
+                let meta = self.parse_unread_meta(arena, mode.in_quote);
                 let pstart = self.cur_span();
                 let is_ghost = self.eat_kw(Keyword::Ghost).is_some();
                 let pat = self.parse_pat_no_top(arena, mode.in_quote);
@@ -7456,7 +7914,7 @@ impl Parser {
                 let spl = self.parse_splice(arena);
                 fields.push(FieldInitAst::Splice(spl));
             } else {
-                let meta = self.parse_meta_header(arena, in_quote);
+                let meta = self.parse_unread_meta(arena, in_quote);
                 let fstart = self.cur_span();
                 let is_ghost = self.eat_kw(Keyword::Ghost).is_some();
                 let ftok = self.peek();
@@ -7764,7 +8222,11 @@ impl Parser {
                         (id, LitChainState::None)
                     }
                 } else {
-                    emit_parse_diag("expected-expr", "expected expression", Option::None);
+                    if self.report_keyword_name() {
+                        let _ = self.bump();
+                    } else {
+                        emit_parse_diag("expected-expr", "expected expression", Option::None);
+                    }
                     let id = arena.exprs.alloc(Expr { kind: ExprKind::Error, span: self.empty_span_here() });
                     (id, LitChainState::None)
                 }
@@ -8334,7 +8796,8 @@ enum LitChainState {
     IntMethod,
 }
 
-/// Top-level entry point: parses a lexed source file into `(AstFile, AstArena)`.
+/// Parses a lexed source file into `(AstFile, AstArena)` as written, keeping every item whatever
+/// its `cfg` says (the formatter and syntax checks).  Compilation uses `Parser::parse_source_file`.
 pub fn parse_file(
     lex_out: &LexOutput,
 ) -> (out: (AstFile, AstArena)) with Diag + Fail<ParseErr> + Alloc
@@ -8343,7 +8806,7 @@ pub fn parse_file(
 {
     let mut arena = AstArena::new();
     let mut parser = Parser::new(lex_out);
-    let file_ast = parser.parse_source_file(&mut arena);
+    let file_ast = parser.parse_whole_file(&mut arena);
     (file_ast, arena)
 }
 

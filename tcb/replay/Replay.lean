@@ -741,6 +741,83 @@ private def verifyT9ConstantIfKnown (label : String) (kenv : Kernel.Environment)
     if actualHash != expectedHash then
       throw s!"{label}: well-known definition-hash mismatch for `{n}` (got {actualHash}, expected {expectedHash})"
 
+/-! ## Pinned dependency closures
+
+The kernel computes the accelerated `Nat` operations on literals and trusts `propext` by name. A
+definition hash covers a constant's own type and value and only names the rest, so for these
+everything they depend on is pinned too: a changed helper would make unfolding disagree with the
+literal arithmetic, and a weaker `Iff` would let `propext` prove `False`. The digests are those of
+the pinned base. -/
+
+def t9ClosurePins : Array (Name × String) := #[
+  (`Nat.add, "ab70984069610cbf5cda6003aa3bccc2537aecdd5adbebd0f2f2b927725f13e8"), (`Nat.sub, "9771e6759e2e88f22ea9867913b6fc4a1a6ba32292c4e4a8a2495da24f7b6ba9"),
+  (`Nat.mul, "a0de81ae063b69648401301968851d8b6a07fd99e28532fd720af96746efd985"), (`Nat.div, "dc53ae2503eedf909fcfee52355b81a1643dc166f81db0659d491dcd17f63236"),
+  (`Nat.mod, "995f527ec6fe61b139f8762512004a5f39edda54a77f500b00cbcc670e1f4a99"), (`Nat.pow, "41829d887bfebe489ed24e4e7370f7482a6712f7c38ef0b730e19090f0dbaaf0"),
+  (`Nat.gcd, "b6077bd4231307b58562fb51e6cd9f9d0b7325ce6b7f56fd6095774af350f1f0"), (`Nat.beq, "58c8440a16effa341330a1bda41a5902f3088c16db1ef1f3ddca162b161feb31"),
+  (`Nat.ble, "813dbfdf246cc9607d8594509f3bb5cf7f4a95dc1f2e3ecb27f6a84bbdfc2c29"), (`Nat.land, "b2b61a5596c1b83ef15bff2571d644e2fef7d26da5ecca95c4b07446fa6501c5"),
+  (`Nat.lor, "c81ca4b49ef2a09bc5fc8c0dd903cab5ea85d0712115f744b392896ba0f1592e"), (`Nat.xor, "ac46f9766d44613e7e5263b302e22733ffe2396d1d23acbbf459cbbe72ccb498"),
+  (`Nat.shiftLeft, "40b060aa683398af6db37b44d3a4cce5ab68e4e1c35d32872b5074462b76bebc"), (`Nat.shiftRight, "2c11ce24f377912212fe9aebbcf355bd4eec17e400122a985cf8fb0c8070ea25"),
+  (`propext, "595f6d6d880146a3d698aa291f2c5872dde7e172dbf504017f7a29660f46e848")
+]
+
+/-- The constants `root` names, a literal standing for the constants it expands to. -/
+private def namedConstants (root : Expr) : Array Name := Id.run do
+  let mut out : Array Name := #[]; let mut seen : Std.HashSet Expr := {}; let mut stack : Array Expr := #[root]
+  while !stack.isEmpty do
+    let e := stack.back!; stack := stack.pop
+    unless seen.contains e do
+      seen := seen.insert e
+      match e with
+      | .const n _ => out := out.push n
+      | .app f a => stack := (stack.push a).push f
+      | .lam _ t b _ | .forallE _ t b _ => stack := (stack.push b).push t
+      | .letE _ t v b _ => stack := ((stack.push b).push v).push t
+      | .mdata _ x => stack := stack.push x
+      | .proj t _ x => out := out.push t; stack := stack.push x
+      | .lit (.natVal _) => out := out.push `Nat
+      | .lit (.strVal _) => out := (out.push `String.ofList).push `Char.ofNat
+      | _ => pure ()
+  return out
+
+/-- A theorem's proof is left out: any proof of the same statement computes the same. -/
+private def closureHash (ci : ConstantInfo) : String :=
+  match ci with
+  | .thmInfo v => constDefHash (.thmInfo { v with value := .bvar 0 })
+  | _ => constDefHash ci
+
+/-- SHA-256 over the hashes of `root` and of everything it depends on, in the order a depth-first
+walk of their types and definitions meets them. `memo` keeps the hashes between roots. -/
+private def dependencyClosureDigest (label : String) (kenv : Kernel.Environment) (root : Name)
+    (memo : Std.HashMap Name String) : Except String (String × Std.HashMap Name String) := do
+  let mut memo := memo; let mut done : NameSet := {}; let mut todo : Array Name := #[root]; let mut buf : String := ""
+  while !todo.isEmpty do
+    let n := todo.back!; todo := todo.pop
+    unless done.contains n do
+      done := done.insert n
+      let some ci := kenv.find? n | throw s!"{label}: missing constant `{n}` in a pinned closure"
+      let h := match memo[n]? with | some h => h | none => closureHash ci
+      memo := memo.insert n h
+      buf := buf ++ h
+      todo := todo ++ namedConstants ci.type
+      match ci with
+      | .defnInfo v | .opaqueInfo v => todo := todo ++ namedConstants v.value
+      | .inductInfo v => todo := todo ++ v.all.toArray ++ v.ctors.toArray
+      | .ctorInfo v => todo := todo.push v.induct
+      | .recInfo v => todo := todo ++ v.all.toArray
+      | _ => pure ()
+  return (Sha256.hashHex buf.toUTF8, memo)
+
+/-- Checks the closure of every pinned name `kenv` declares and `before` does not. -/
+private def verifyClosurePins (label : String) (before kenv : Kernel.Environment) : Except String Unit := do
+  let mut memo : Std.HashMap Name String := {}
+  let mut bad : Array String := #[]
+  for (n, want) in t9ClosurePins do
+    if (kenv.find? n).isSome && (before.find? n).isNone then
+      let (got, memo') ← dependencyClosureDigest label kenv n memo
+      memo := memo'
+      if got != want then bad := bad.push s!"`{n}` (got {got}, expected {want})"
+  unless bad.isEmpty do throw s!"{label}: pinned dependency closure mismatch for {", ".intercalate bad.toList}"
+
 private def verifyPinSetPresent (label : String) (kenv : Kernel.Environment) (req : Array Name) : Except String Unit := do
   for n in req do
     let some expectedHash := t9Map[n]? | throw s!"{label}: internal missing pin for `{n}`"
@@ -874,6 +951,7 @@ def replayParsedStream (label : String) (isBase requireFullT9 : Bool)
   if ps.sawNatLit then verifyPinSetPresent label kenvFinal t9NatLitRequired
   if ps.sawStrLit then verifyPinSetPresent label kenvFinal t9StrLitRequired
   if requireFullT9 then verifyPinSetPresent label kenvFinal t9CoreRequired
+  verifyClosurePins label st0.env.toKernelEnv kenvFinal
   return st
 
 /-! # Section 5: Tarjan SCC Transitive Declared-or-Used Axiom Closure over Structured `Lean.Name`s -/

@@ -1,0 +1,178 @@
+//! Differential driver for `kernel/level.tl` (`tools/fuzz-kernel/level.py`).
+//!
+//! Reads the case file named by argv[1] and writes one result line per query. A case is
+//! `nnodes (op a b)* nq (kind i j k)*`. Node ops: 0 zero, 1 succ(a), 2 max(a, b), 3 imax(a, b),
+//! 4 param(name a); node references are case-local indices of earlier nodes. Every case gets a
+//! fresh arena. Queries: 0 is_leq, 1 is_eq, 2 is_leq_fast, 3 is_eq_fast, 4 is_zero, 5 is_nonzero,
+//! 6 normal-form atoms of node i, 7 subst(node i, param j := node k).
+
+use kernel::level::{LVL_ZERO, LevelArena, LevelNode};
+use lang::bool::bool;
+use lang::int::{u8, u32, u64, usize};
+use lang::option::Option;
+use lang::result::Result;
+use lang::world::World;
+use std::alloc::alloc::Alloc;
+use std::alloc::string::String;
+use std::alloc::vec::Vec;
+use std::os::env::args_str;
+use std::os::fs::read;
+use std::os::io::{STDOUT, write_all};
+
+fn next_tok(data: &[u8], pos: &mut usize) -> Option<u64> with div {
+    let mut p = *pos;
+    while p < data.len() && (data[p] == 32u8 || data[p] == 10u8) { p += 1usize; }
+    if p >= data.len() { *pos = p; return Option::None; }
+    let mut v: u64 = 0u64;
+    while p < data.len() && data[p] >= 48u8 && data[p] <= 57u8 {
+        v = v.wrapping_mul(10u64).wrapping_add((data[p] - 48u8) as u64);
+        p += 1usize;
+    }
+    *pos = p;
+    Option::Some(v)
+}
+
+fn tok(data: &[u8], pos: &mut usize) -> u64 with div {
+    match next_tok(data, pos) { Option::Some(v) => v, Option::None => 0u64 }
+}
+
+fn push_dec(out: &mut Vec<u8>, v: u64) with Alloc + div {
+    let mut buf: [u8; 24usize] = [48u8; 24usize];
+    let mut x = v;
+    let mut n: usize = 0usize;
+    while n == 0usize || x > 0u64 {
+        buf[n] = 48u8 + u8::truncate(x % 10u64);
+        x /= 10u64;
+        n += 1usize;
+    }
+    while n > 0usize { n -= 1usize; out.push(buf[n]); }
+}
+
+/// Prints the raw level DAG under `id`: `D n (id tag args)* root`, children first (a node's
+/// children have smaller arena ids). Tags: 0 zero, 1 succ, 2 max, 3 imax, 4 param.
+fn push_dag(out: &mut Vec<u8>, a: &LevelArena, id: u32) with Alloc + div {
+    let n = a.nodes.len();
+    let mut seen: Vec<bool> = Vec::filled(n, false);
+    let mut stack: Vec<u32> = Vec::new();
+    stack.push(id);
+    let mut count: usize = 0usize;
+    while stack.len() > 0usize {
+        let cur = match stack.pop() { Option::Some(v) => v, Option::None => break };
+        if (cur as usize) >= n || seen[cur as usize] { continue; }
+        seen.update(cur as usize, |x| *x = true);
+        count += 1usize;
+        match a.node(cur) {
+            LevelNode::Succ(l) => stack.push(l),
+            LevelNode::Max(x, y) => { stack.push(x); stack.push(y); }
+            LevelNode::IMax(x, y) => { stack.push(x); stack.push(y); }
+            _ => {}
+        }
+    }
+    out.extend_from_slice(b" D ");
+    push_dec(out, count as u64);
+    for k in 0usize..n {
+        if !seen[k] { continue; }
+        out.push(32u8);
+        push_dec(out, k as u64);
+        match a.node(u32::truncate(k)) {
+            LevelNode::Zero => out.extend_from_slice(b" 0 0 0"),
+            LevelNode::Succ(l) => { out.extend_from_slice(b" 1 "); push_dec(out, l as u64); out.extend_from_slice(b" 0"); }
+            LevelNode::Max(x, y) => { out.extend_from_slice(b" 2 "); push_dec(out, x as u64); out.push(32u8); push_dec(out, y as u64); }
+            LevelNode::IMax(x, y) => { out.extend_from_slice(b" 3 "); push_dec(out, x as u64); out.push(32u8); push_dec(out, y as u64); }
+            LevelNode::Param(p) => { out.extend_from_slice(b" 4 "); push_dec(out, p as u64); out.extend_from_slice(b" 0"); }
+        }
+    }
+    out.push(32u8);
+    push_dec(out, id as u64);
+}
+
+fn emit_bool(out: &mut Vec<u8>, v: bool) with Alloc {
+    if v { out.extend_from_slice(b"B 1\n"); } else { out.extend_from_slice(b"B 0\n"); }
+}
+
+fn node_of(ids: &Vec<u32>, k: u64) -> u32 {
+    if (k as usize) < ids.len() { ids[k as usize] } else { LVL_ZERO }
+}
+
+fn run_case(data: &[u8], pos: &mut usize, nnodes: u64, out: &mut Vec<u8>) with Alloc + div {
+    let mut arena = LevelArena::new();
+    let mut ids: Vec<u32> = Vec::new();
+    let mut i: u64 = 0u64;
+    while i < nnodes {
+        let op = tok(data, pos);
+        let a = tok(data, pos);
+        let b = tok(data, pos);
+        let id = if op == 1u64 {
+            arena.mk_succ(node_of(&ids, a))
+        } else if op == 2u64 {
+            arena.mk_max(node_of(&ids, a), node_of(&ids, b))
+        } else if op == 3u64 {
+            arena.mk_imax(node_of(&ids, a), node_of(&ids, b))
+        } else if op == 4u64 {
+            arena.mk_param(u32::truncate(a))
+        } else {
+            arena.mk_zero()
+        };
+        ids.push(id);
+        i += 1u64;
+    }
+    let nq = tok(data, pos);
+    let mut q: u64 = 0u64;
+    while q < nq {
+        let kind = tok(data, pos);
+        let x = tok(data, pos);
+        let y = tok(data, pos);
+        let z = tok(data, pos);
+        let a = node_of(&ids, x);
+        let b = node_of(&ids, y);
+        if kind == 0u64 { let r = arena.is_leq(a, b); emit_bool(out, r); }
+        else if kind == 1u64 { let r = arena.is_eq(a, b); emit_bool(out, r); }
+        else if kind == 2u64 { let r = arena.is_leq_fast(a, b); emit_bool(out, r); }
+        else if kind == 3u64 { let r = arena.is_eq_fast(a, b); emit_bool(out, r); }
+        else if kind == 4u64 { let r = arena.is_zero(a); emit_bool(out, r); }
+        else if kind == 5u64 { let r = arena.is_nonzero(a); emit_bool(out, r); }
+        else if kind == 6u64 {
+            if (a as usize) < arena.norm_atoms.len() {
+                let n = arena.norm_atoms[a as usize].len();
+                out.extend_from_slice(b"A ");
+                push_dec(out, n as u64);
+                for k in 0usize..n {
+                    let (base, off) = arena.norm_atoms[a as usize][k];
+                    out.extend_from_slice(b" ; ");
+                    push_dec(out, off as u64);
+                    if base == LVL_ZERO { out.extend_from_slice(b" C"); } else { push_dag(out, &arena, base); }
+                }
+                out.push(10u8);
+            } else {
+                out.extend_from_slice(b"A OUT\n");
+            }
+        }
+        else {
+            let params: [u32; 1usize] = [u32::truncate(y)];
+            let vals: [u32; 1usize] = [node_of(&ids, z)];
+            let r = arena.subst(a, &params, &vals);
+            out.extend_from_slice(b"L");
+            push_dag(out, &arena, r);
+            out.push(10u8);
+        }
+        q += 1u64;
+    }
+}
+
+pub fn main() -> (code: u8) with World + Alloc + div {
+    let args = match args_str() { Result::Ok(a) => a, Result::Err(_) => return 2u8 };
+    if args.len() != 2usize { return 2u8; }
+    let data = match read(args[1usize].as_str()) { Result::Ok(d) => d, Result::Err(_) => return 3u8 };
+    let mut out: Vec<u8> = Vec::new();
+    let mut pos: usize = 0usize;
+    loop {
+        let nnodes = match next_tok(data.as_slice(), &mut pos) { Option::Some(v) => v, Option::None => break };
+        run_case(data.as_slice(), &mut pos, nnodes, &mut out);
+        if out.len() > 65536usize {
+            match write_all(STDOUT, out.as_slice()) { Result::Ok(_) => {} Result::Err(_) => return 4u8 }
+            out.truncate(0usize);
+        }
+    }
+    match write_all(STDOUT, out.as_slice()) { Result::Ok(_) => {} Result::Err(_) => return 4u8 }
+    0u8
+}

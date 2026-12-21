@@ -7,9 +7,9 @@ use crate::bound::{bound, bound_with_pivots};
 use lang::ghost_num::{Int, Nat};
 use lang::int::{u8, u32, u64, usize};
 
-/// Window fit law: exact `len <= cap - base` implies `base + len <= cap`.
+/// Window fit law: a length that fits after `base` ends within `cap`.
 pub law window_fits(base: u64, len: u64, cap: u64)
-    requires len <= cap - base
+    requires base <= cap && len <= cap - base
     ensures base + len <= cap
     by bound;
 

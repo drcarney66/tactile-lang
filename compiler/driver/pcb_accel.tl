@@ -1412,7 +1412,7 @@ pub fn cc_check_native(d: &CcProblem, c: &CcCert) -> bool with Alloc {
     let mut node_arg3: Vec<u32> = Vec::with_capacity(node_n);
     let mut node_arity: Vec<u8> = Vec::with_capacity(node_n);
     for i in 0usize..node_n {
-        let node = match d.nodes.get(u32::truncate(i)) {
+        let node = match d.nodes.get(i) {
             Option::Some(nd) => *nd,
             Option::None => return false,
         };
@@ -1451,7 +1451,7 @@ pub fn cc_check_native(d: &CcProblem, c: &CcCert) -> bool with Alloc {
     let mut hyp_lhs: Vec<u32> = Vec::with_capacity(hyp_n);
     let mut hyp_rhs: Vec<u32> = Vec::with_capacity(hyp_n);
     for h in 0usize..hyp_n {
-        let eq = match d.hyps.get(u32::truncate(h)) {
+        let eq = match d.hyps.get(h) {
             Option::Some(e) => *e,
             Option::None => return false,
         };
@@ -1467,7 +1467,7 @@ pub fn cc_check_native(d: &CcProblem, c: &CcCert) -> bool with Alloc {
     let mut step_p3: Vec<u32> = Vec::with_capacity(n);
 
     for k in 0usize..n {
-        let step = match c.steps.get(u32::truncate(k)) {
+        let step = match c.steps.get(k) {
             Option::Some(s) => *s,
             Option::None => return false,
         };
@@ -1605,7 +1605,7 @@ fn lia_accum_term(
         return false;
     }
     let next = fuel - 1u32;
-    let node = match d.nodes.get(idx) {
+    let node = match d.nodes.get(idx as usize) {
         Option::Some(n) => *n,
         Option::None => return false,
     };
@@ -1665,7 +1665,7 @@ fn lia_collect_ineqs(
         return false;
     }
     let next = fuel - 1u32;
-    let node = match d.nodes.get(idx) {
+    let node = match d.nodes.get(idx as usize) {
         Option::Some(n) => *n,
         Option::None => return false,
     };
@@ -1730,7 +1730,7 @@ fn lia_check_farkas_rows(d: &LiaProblem, mults: &Radix<u64>, rows: &[(u32, u32, 
     }
 
     for r in 0usize..num_rows {
-        let m = match mults.get(u32::truncate(r)) {
+        let m = match mults.get(r) {
             Option::Some(v) => *v,
             Option::None => 0u64,
         };
@@ -1793,7 +1793,7 @@ fn lia_check_farkas_rows(d: &LiaProblem, mults: &Radix<u64>, rows: &[(u32, u32, 
 /// verifies a non-negative Farkas multiplier certificate `hyps && !goal |- 1 <= 0`
 /// directly through certified `lia_farkas_check_native`.
 pub fn lia_check_native(d: &LiaProblem, c: &FarkasCert) -> bool with Alloc {
-    match d.nodes.get(d.goal) {
+    match d.nodes.get(d.goal as usize) {
         Option::Some(LiaNode::Eq(x, y)) => {
             let mut r1: Vec<(u32, u32, i64)> = Vec::new();
             if !lia_collect_ineqs(d, d.hyps, false, &mut r1, 64u32) {
@@ -1837,7 +1837,7 @@ fn bv_eval_node(d: &BvProblem, idx: u32, env: &[u64], fuel: u32) -> Option<u64>
         return Option::None;
     }
     let next = fuel - 1u32;
-    let node = match d.nodes.get(idx) {
+    let node = match d.nodes.get(idx as usize) {
         Option::Some(n) => *n,
         Option::None => return Option::None,
     };
@@ -1970,7 +1970,7 @@ pub fn bv_check_native(d: &BvProblem, c: &BvCert) -> bool with Alloc {
         }
         let mut hyps_ok: u64 = 1u64;
         for hi in 0u32..d.hyp_count {
-            let hnode = match d.hyps.get(hi) {
+            let hnode = match d.hyps.get(hi as usize) {
                 Option::Some(hn) => *hn,
                 Option::None => return false,
             };
@@ -2167,7 +2167,7 @@ fn ring_norm_node(d: &RingProblem, idx: u32, fuel: u32) -> Option<Poly> with All
         return Option::None;
     }
     let next = fuel - 1u32;
-    let node = match d.nodes.get(idx) {
+    let node = match d.nodes.get(idx as usize) {
         Option::Some(n) => *n,
         Option::None => return Option::None,
     };
@@ -2198,7 +2198,7 @@ fn ring_norm_node(d: &RingProblem, idx: u32, fuel: u32) -> Option<Poly> with All
             _ => Option::None,
         },
         RingNode::Pow(base, exp_idx) => {
-            let exp_val = match d.exps.get(exp_idx) {
+            let exp_val = match d.exps.get(exp_idx as usize) {
                 Option::Some(ExpNode::Const(k)) => *k,
                 _ => return Option::None,
             };
@@ -2255,14 +2255,14 @@ pub fn ring_check_native(d: &RingProblem, c: &RingCert) -> bool with Alloc {
     };
     let mut cf_sum = poly_zero();
     for ci in 0u32..c.cofactor_count {
-        let cf = match c.cofactors.get(ci) {
+        let cf = match c.cofactors.get(ci as usize) {
             Option::Some(x) => *x,
             Option::None => return false,
         };
         if cf.hyp >= d.hyp_count {
             return false;
         }
-        let eq = match d.hyps.get(cf.hyp) {
+        let eq = match d.hyps.get(cf.hyp as usize) {
             Option::Some(e) => *e,
             Option::None => return false,
         };

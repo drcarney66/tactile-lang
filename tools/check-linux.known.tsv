@@ -1,0 +1,10 @@
+# id	kind	diagnostic	reason
+pass.refuse-ratchet	known	rc=4 verdict=codegen_err detail=plugin_exec: clang failed to link worker	the compiler pass plugin worker is an arm64 Mach-O object, which clang cannot link on x86
+unit.run.examples.budget	known	emit rc=1 error: C back end: a handler arm that does not `resume` (it would exit the `handle`) is not supported [fn=tl_f_N_with_budget]	C back end: an arm that exits the handle was compiled as one that resumes; now refused until supported
+unit.run.examples.monoid_fold	known	emit rc=2 verdict=check_err [phase=borrow code=move-out-of-index count=1]	not compiled: the borrow checker rejects the unit
+unit.run.examples.sum_concat	known	emit rc=2 verdict=check_err [phase=borrow code=move-out-of-index count=1]	not compiled: the borrow checker rejects the unit
+unit.run.tests.L2_poly.dict_poly	known	emit rc=1 error: c_lower: unresolved method .copied on std::slice::SliceIter in w::main [fn=tl_main]	C lowering cannot resolve a standard library method
+unit.run.tests.L2_poly.traits_laws	known	emit rc=2 verdict=check_err [phase=borrow code=move-out-of-index count=1]	not compiled: the borrow checker rejects the unit
+unit.run.tests.L4_eff.handlers_abort_exits	known	emit rc=1 error: C back end: a handler arm that does not `resume` (it would exit the `handle`) is not supported [fn=tl_f_N_with_budget]	C back end: an arm that exits the handle was compiled as one that resumes; now refused until supported
+unit.run.tests.zero_cost.iter_vs_loop	known	emit rc=1 error: c_lower: unresolved method .copied on std::slice::SliceIter in w::main [fn=tl_f_N_fold_u64_iter]	C lowering cannot resolve `.copied` on a slice iterator; c_lower is part of the C seed, so the fix needs a reseed
+ws.run.userland_stackmaps	known	cc undefined reference to `__tl_sect___tl_smap_start'	C back end emits no __tl_smap section, so the link fails on ELF

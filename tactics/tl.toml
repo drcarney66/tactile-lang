@@ -1,0 +1,13 @@
+[package]
+name = "tactics"
+version = "0.1.0"
+kind = "lib"
+
+[dependencies]
+door = { path = "../door" }
+ir = { path = "../ir" }
+lang = { path = "../lang" }
+pcb = { path = "../pcb" }
+std = { path = "../std" }
+tactics_api = { path = "../tactics_api" }
+term = { path = "../term" }

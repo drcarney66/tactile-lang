@@ -1236,7 +1236,9 @@ fn check_expr_modes(
         }
         HirExprKind::CallValue { callee_expr, args } => {
             errs += check_expr_modes(hir, *callee_expr, env, old_pos, allow_result_binder);
-            for ai in 0usize..args.len() {
+            // The callee already covers a receiver it wraps.
+            let first = if hir.callee_is_field_of_receiver(*callee_expr, args) { 1usize } else { 0usize };
+            for ai in first..args.len() {
                 let (ae, is_ghost_arg) = args[ai];
                 if is_ghost_arg {
                     let saved = env.active_mode;

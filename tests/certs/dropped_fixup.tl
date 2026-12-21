@@ -36,7 +36,7 @@ use machine::a64::emit::{encode_nop, encode_ret};
 use machine::a64::isa::A64Isa;
 use pcb::corelang::ext::EmptyExts;
 use pcb::layout::isa::{
-    Image as GhostImage, ObjArch as GhostObjArch, ObjOs as GhostObjOs, SegPerm as GhostSegPerm,
+    ByteMap as GhostByteMap, Image as GhostImage, ObjArch as GhostObjArch, ObjOs as GhostObjOs, SegPerm as GhostSegPerm,
     Segment as GhostSegment, SymId as GhostSymId, Symbol as GhostSymbol,
 };
 use pcb::layout::link::{
@@ -287,10 +287,10 @@ pub open(pub) ghost fn ghost_dropped_fixup_macos_image() -> GhostImage {
         memsz: 16384,
         align: 16384,
         perm: GhostSegPerm::RX,
-        bytes: GhostRadix::of_seq(Seq::from([
+        bytes: GhostByteMap::Bytes(GhostRadix::of_seq(Seq::from([
             0x1fu8, 0x20u8, 0x03u8, 0xd5u8,
             0xc0u8, 0x03u8, 0x5fu8, 0xd6u8,
-        ])),
+        ]))),
     };
     let data_seg = GhostSegment {
         name: GhostName(2u64),
@@ -299,9 +299,9 @@ pub open(pub) ghost fn ghost_dropped_fixup_macos_image() -> GhostImage {
         memsz: 16384,
         align: 16384,
         perm: GhostSegPerm::RW,
-        bytes: GhostRadix::of_seq(Seq::from([
+        bytes: GhostByteMap::Bytes(GhostRadix::of_seq(Seq::from([
             0x00u8, 0x40u8, 0x00u8, 0x00u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8,
-        ])),
+        ]))),
     };
     let sym0 = GhostSymbol {
         id: GhostSymId { raw: 0u32 },

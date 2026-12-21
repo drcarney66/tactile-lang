@@ -886,7 +886,7 @@ impl BinderSideTable {
     }
 
     /// Appends the initial display name for a newly allocated `TermId` slot.
-    pub(crate) fn push(&mut self, name: NameId) with Alloc
+    pub(crate) fn push_name(&mut self, name: NameId) with Alloc
         requires self.len() <= (MAX_BVAR_INDEX as usize)
         ensures self.len() == old(self).len() + 1usize
         ensures self.get(TermId::from_raw(u32::truncate(old(self).len()))) == name
@@ -1686,7 +1686,7 @@ impl TermArena {
         let new_id = TermId::from_raw(new_raw);
         self.terms.push(node);
         self.term_metas.push(meta);
-        self.binder_names.push(display_name);
+        self.binder_names.push_name(display_name);
         let cur_cap = self.term_buckets.len();
         if cur_cap > 0usize {
             let mask = cur_cap - 1usize;

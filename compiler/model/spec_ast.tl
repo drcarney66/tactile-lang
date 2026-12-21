@@ -7,21 +7,40 @@
 //! ZERO `sorry`, ZERO custom axioms, and ZERO hardcoded law/module names.
 
 use compiler::elab::core_build::CoreElabOutput;
+use compiler::elab::law_scope::{LawScope, ResolvedTrait, member_key, text_has_suffix_ident, type_key};
 use compiler::front::hir::HirArena;
-use compiler::front::lex::{IntLitData, IntSuffix, Span};
+use compiler::front::lex::{IntLitData, Span};
+use compiler::front::lower_hir::record_field_order;
+use compiler::front::spec_src::{
+    SrcBind, SrcIndex, SrcTy, block_mentions_fn, decl_ident_str, expr_is_lit, expr_mentions_fn,
+    find_ast_arm, find_ast_bool_arm, find_ast_tuple2_arm, fn_param_type, forwards_want, is_list_tail_expr,
+    is_nat_pred_expr, item_has_attr, lit_is, machine_int, names_value, spec_arms_refusal,
+    pat_ident_name, path_seg_str, span_to_string, str_eq, sub_operands,
+    src_within, type_path_last, type_path_segs, seq_or, unquote_str_lit, fn_item_of, has_ensures,
+    law_unchecked, contract_binding, span_within, unchecked_at,
+};
 use compiler::front::parse::{
     ArgAst, ArmBody, AssertBy, AstArena, AstFile, BinOp, BlockId, CallJ, ClauseKind, ClosureBody,
     DeclIdent, ExprId, ExprKind, ExprPathOrQual, FieldDeclAst, FieldInitAst, FieldPatAst, FnItem,
     GenericArgAst, GenericParamAst, ImplMemberKind, Item, ItemKind, JArgAst, LawBody, LawItem,
     LitAst, MatchArm, OpenAst, PatElem, PatId, PatKind, PathSegKind, QuantBinder, RetTypeAst,
-    StmtKind, StructBodyAst, TypeId, TypeKind, TypePathAst, UnOp,
+    StmtKind, StructBodyAst, TraitMemberKind, TypeId, TypeKind, TypePathAst, UnOp,
 };
 use compiler::model::core_safety::{
-    elaborate_core_exec_ensures_funs, elaborate_core_exec_fn_by_name, push_u64_dec_cs,
+    elaborate_core_exec_ensures_funs, elaborate_core_exec_fn_by_name, elaborate_core_trait_method, elaborate_linked_ensures_funs, elaborate_linked_exec_fn_by_name, push_u64_dec_cs,
     unpack_prod_ty_cs, unpack_prod_val_cs,
 };
+use compiler::model::spec_ob::{
+    AstLocal, CmpSide, ObCtx, arith_type, bound_prop, carrier, cast_signed, cast_to, coerce, coerce_nat, eq_sides, fill_slot, in_decl, int_arith, int_lit,
+    is_math_arith, is_wrap_method, machine_method, max_lit, nat_arith, neg_type, not_type, order_cmp, pow_fits, range_ob, rec_apply_other_args, rec_ho_ty, shift_at, side_to_int,
+    method_any_width, machine_arith, machine_neg, of_nat, pow2_lit, src_env, src_named, src_self, sub_is_nat, term_ty, to_bits, to_int, unfold_without_proofs, word_range,
+    wrap_obligations,
+};
+use compiler::model::spec_forms::{is_int_lit_expr, peel_value, contract_fvar, imported_law};
+use compiler::model::spec_family::FamilyState;
+use compiler::model::proof_diag::NO_OFFSET;
 use compiler::model::spec_elab::{
-    CtorFieldMeta, CtorMeta, DefMeta, FnEnsuresMeta, KernelFnMeta, LawMeta, ProofState, SpecElabCtx,
+    BlockMember, CtorFieldMeta, CtorMeta, DefMeta, FnEnsuresMeta, KernelFnMeta, LawMeta, ProofState, SpecElabCtx,
     SpecElabErr, SpecElabReport, VarBind,
 };
 use export::ndjson::DefHints;
@@ -43,173 +62,179 @@ use term::arena::{BinderInfo, FVarId, TermId, TermNode};
 use term::debruijn::{instantiate1, open_binder};
 use term::names::{Name, NameId};
 
-// ---- Source Span Helpers (Multi-File Lossless) ------------------------------------------------------
+/// Names of `#[kernel]` specs and of functions with bodies, including inline modules.
+fn collect_fn_names(srcs: &[String], ast: &AstArena, items: IdRange<Item>, kernel: &mut Vec<String>, other: &mut Vec<String>, fuel: u32) with Alloc
+    decreases fuel
+{
+    if fuel == 0u32 { return; }
+    for ii in 0u32..items.len() {
+        let it = (&ast.items.as_slice()[(items.at(ii)).as_usize()]);
+        match &it.kind {
+            ItemKind::Fn(f) => {
+                let name = decl_ident_str(srcs, f.name);
+                if f.body.is_some() {
+                    other.push(name);
+                } else if it.mods.ghost_span.is_some() && item_has_attr(srcs, ast, it, "kernel") {
+                    kernel.push(name);
+                }
+            }
+            ItemKind::Mod(m) => {
+                if let Option::Some(body) = &m.inline_body {
+                    collect_fn_names(srcs, ast, body.items, kernel, other, fuel - 1u32);
+                }
+            }
+            _ => {}
+        }
+    }
+}
 
-fn span_to_string(srcs: &[String], sp: Span) -> String with Alloc {
-    let fi = sp.file.index() as usize;
-    if fi >= srcs.len() {
-        return String::new();
+/// The identity-named methods found in the program, for `AstCrateState::index_own_identity`.
+struct IdentityScan {
+    /// (self type, method) of a method that may not return its receiver; the type "" for a
+    /// trait's declaration.
+    own: Vec<(String, String)>,
+    /// (trait, method) of a default body that may not return its receiver.
+    defaults: Vec<(String, String)>,
+    /// (trait, self type, methods written) of each trait `impl`.
+    impls: Vec<(String, String, Vec<String>)>,
+}
+
+fn identity_named(name: &str) -> bool {
+    str_eq(name, "view") || str_eq(name, "clone") || str_eq(name, "copy") || str_eq(name, "as_slice") || str_eq(name, "as_str")
+}
+
+/// The name a type is declared under, through references; "" for one that is not named.
+fn nominal_type_name(srcs: &[String], ast: &AstArena, ty: TypeId) -> String with Alloc {
+    let mut cur = ty;
+    for _ in 0usize..8usize {
+        match &ast.types.as_slice()[(cur).as_usize()].kind {
+            TypeKind::Ref { inner, .. } => cur = *inner,
+            TypeKind::Path { path, .. } => return type_path_last(srcs, path),
+            _ => return String::new(),
+        }
     }
-    let bytes = srcs[fi].as_bytes();
-    let lo = sp.lo as usize;
-    let hi = sp.hi as usize;
-    if lo > hi || hi > bytes.len() {
-        return String::new();
-    }
+    String::new()
+}
+
+/// The text at `sp`, without blanks.
+fn unspaced(srcs: &[String], sp: Span) -> String with Alloc {
+    let s = span_to_string(srcs, sp);
+    let b = s.as_bytes();
     let mut out = String::new();
-    for i in lo..hi {
-        out.push(bytes[i] as char);
+    for i in 0usize..b.len() {
+        if b[i] != b' ' && b[i] != b'\n' && b[i] != b'\t' && b[i] != b'\r' { out.push(b[i] as char); }
     }
     out
 }
 
-fn unquote_str_lit(srcs: &[String], sp: Span) -> String with Alloc {
-    let fi = sp.file.index() as usize;
-    if fi >= srcs.len() { return String::new(); }
-    let bs = srcs[fi].as_bytes();
-    let (lo, hi) = (sp.lo as usize, sp.hi as usize);
-    if lo + 2usize > hi || hi > bs.len() || bs[lo] != b'"' || bs[hi - 1usize] != b'"' {
-        return span_to_string(srcs, sp);
-    }
-    let (mut out, mut i, end) = (String::with_capacity(hi - lo), lo + 1usize, hi - 1usize);
-    while i < end decreases end - i {
-        if bs[i] == b'\\' && i + 1usize < end {
-            let nx = bs[i + 1usize];
-            out.push(if nx == b'n' { '\n' } else if nx == b't' { '\t' } else if nx == b'r' { '\r' } else if nx == b'\\' { '\\' } else if nx == b'"' { '"' } else { nx as char });
-            i += 2usize;
-        } else {
-            out.push(bs[i] as char);
-            i += 1usize;
-        }
-    }
-    out
-}
-
-fn decl_ident_str(srcs: &[String], di: DeclIdent) -> String with Alloc {
-    match di {
-        DeclIdent::Ident(sp) => span_to_string(srcs, sp),
-        DeclIdent::Splice(_) => String::from_str("_splice"),
-    }
-}
-
-fn path_seg_str(srcs: &[String], seg: PathSegKind) -> String with Alloc {
-    match seg {
-        PathSegKind::Ident(sp) => span_to_string(srcs, sp),
-        PathSegKind::SelfLower(_) => String::from_str("self"),
-        PathSegKind::SelfUpper(_) => String::from_str("Self"),
-        PathSegKind::Super(_) => String::from_str("super"),
-        PathSegKind::Crate(_) => String::from_str("crate"),
-        PathSegKind::Label(sp) => span_to_string(srcs, sp),
-    }
-}
-
-fn type_path_segs(srcs: &[String], p: &TypePathAst) -> Vec<String> with Alloc {
-    let mut out = Vec::<String>::with_capacity(p.segs.len());
-    for i in 0usize..p.segs.len() {
-        out.push(path_seg_str(srcs, p.segs[i].kind));
-    }
-    out
-}
-
-fn type_path_last(srcs: &[String], p: &TypePathAst) -> String with Alloc {
-    if p.segs.is_empty() {
-        return String::new();
-    }
-    path_seg_str(srcs, p.segs[p.segs.len() - 1usize].kind)
-}
-
-fn str_eq(a: &str, b: &str) -> bool {
-    let ab = a.as_bytes();
-    let bb = b.as_bytes();
-    if ab.len() != bb.len() {
-        return false;
-    }
-    for i in 0usize..ab.len() {
-        if ab[i] != bb[i] {
-            return false;
-        }
-    }
-    true
-}
-
-fn parse_int_lit_u64(srcs: &[String], data: IntLitData) -> u64 {
-    if let Option::Some(v) = data.value_u64 {
-        return v;
-    }
-    let fi = data.digits.file.index() as usize;
-    if fi >= srcs.len() {
-        return 0u64;
-    }
-    let bytes = srcs[fi].as_bytes();
-    let lo = data.digits.lo as usize;
-    let hi = data.digits.hi as usize;
-    if lo > hi || hi > bytes.len() {
-        return 0u64;
-    }
-    let mut acc: u64 = 0u64;
-    for i in lo..hi {
-        let b = bytes[i];
-        if b >= 48u8 && b <= 57u8 {
-            acc = acc.saturating_mul(10u64).saturating_add((b - 48u8) as u64);
-        }
-    }
-    acc
-}
-
-fn pat_ident_name(srcs: &[String], ast: &AstArena, pat_id: PatId) -> String with Alloc {
-    let mut cur = pat_id;
-    for _ in 0usize..16usize {
-        let p = (&ast.pats.as_slice()[(cur).as_usize()]);
-        match &p.kind {
-            PatKind::Ident { name, .. } => return span_to_string(srcs, *name),
-            PatKind::Ref { inner, .. } => cur = *inner,
-            _ => return String::from_str("_"),
-        }
-    }
-    String::from_str("_")
-}
-
-fn item_has_attr(srcs: &[String], ast: &AstArena, it: &Item, attr_name: &str) -> bool with Alloc {
-    let attrs = it.meta.attrs;
-    for i in 0u32..attrs.len() {
-        let a = &ast.attrs.as_slice()[(attrs.at(i)).as_usize()];
-        if !a.path.segs.is_empty() {
-            let last = path_seg_str(srcs, a.path.segs[a.path.segs.len() - 1usize]);
-            if str_eq(last.as_str(), attr_name) {
-                return true;
+/// Whether `f` returns its receiver: its body is `self` or `*self`, or it `ensures` that its
+/// result is `*self`.
+fn returns_receiver(srcs: &[String], ast: &AstArena, f: &FnItem) -> bool with Alloc {
+    if let Option::Some(bid) = f.body {
+        let blk = (&ast.blocks.as_slice()[(bid).as_usize()]);
+        if blk.stmts.len() == 0u32 {
+            if let Option::Some(t) = blk.tail {
+                let text = unspaced(srcs, ast.exprs.as_slice()[(t).as_usize()].span);
+                if str_eq(text.as_str(), "self") || str_eq(text.as_str(), "*self") { return true; }
             }
         }
     }
-    false
-}
-
-fn type_is_unsigned_machine_int(srcs: &[String], ast: &AstArena, tid: TypeId) -> bool with Alloc {
-    if let TypeKind::Path { path, .. } = &ast.types.as_slice()[(tid).as_usize()].kind {
-        let last = type_path_last(srcs, path);
-        return str_eq(last.as_str(), "u8")
-            || str_eq(last.as_str(), "u16")
-            || str_eq(last.as_str(), "u32")
-            || str_eq(last.as_str(), "u64")
-            || str_eq(last.as_str(), "u128")
-            || str_eq(last.as_str(), "usize");
+    let Option::Some(RetTypeAst::Named(names, _)) = &f.tail.ret else { return false; };
+    if names.len() != 1usize { return false; }
+    let r = span_to_string(srcs, names[0usize].name);
+    let mut want = r.clone();
+    want.push_str("==*self");
+    let mut flipped = String::from_str("*self==");
+    flipped.push_str(r.as_str());
+    for ci in 0u32..f.tail.clauses.len() {
+        let cl = &ast.clauses.as_slice()[(f.tail.clauses.at(ci)).as_usize()];
+        if cl.kind != ClauseKind::Ensures { continue; }
+        let text = unspaced(srcs, ast.exprs.as_slice()[(cl.expr).as_usize()].span);
+        if str_eq(text.as_str(), want.as_str()) || str_eq(text.as_str(), flipped.as_str()) { return true; }
     }
     false
 }
 
-fn int_lit_mod_width(data: IntLitData) -> Option<u64> {
-    match data.suffix {
-        IntSuffix::U8 => Option::Some(256u64),
-        IntSuffix::U16 => Option::Some(65536u64),
-        IntSuffix::U32 => Option::Some(4294967296u64),
-        _ => Option::None,
+fn scan_identity_items(srcs: &[String], ast: &AstArena, items: IdRange<Item>, scan: &mut IdentityScan, fuel: u32) with Alloc
+    decreases fuel
+{
+    if fuel == 0u32 { return; }
+    for ii in 0u32..items.len() {
+        let it = (&ast.items.as_slice()[(items.at(ii)).as_usize()]);
+        match &it.kind {
+            ItemKind::Mod(m) => {
+                if let Option::Some(body) = &m.inline_body {
+                    scan_identity_items(srcs, ast, body.items, scan, fuel - 1u32);
+                }
+            }
+            _ => scan_identity_item(srcs, ast, it, scan),
+        }
     }
 }
 
-fn int_lit_is_signed(data: IntLitData) -> bool {
-    match data.suffix {
-        IntSuffix::I8 | IntSuffix::I16 | IntSuffix::I32 | IntSuffix::I64 | IntSuffix::Isize => true,
-        _ => false,
+fn scan_identity_item(srcs: &[String], ast: &AstArena, it: &Item, scan: &mut IdentityScan) with Alloc {
+    match &it.kind {
+        ItemKind::Impl(imp) => {
+            let ty = nominal_type_name(srcs, ast, imp.self_ty);
+            // Of a type without a name, the type checker refuses such a method.
+            if ty.is_empty() { return; }
+            let mut names: Vec<String> = Vec::new();
+            for mi in 0usize..imp.members.len() {
+                let ImplMemberKind::Fn(f) = &imp.members[mi].kind else { continue; };
+                let name = decl_ident_str(srcs, f.name);
+                if identity_named(name.as_str()) && !returns_receiver(srcs, ast, f) {
+                    scan.own.push((ty.clone(), name.clone()));
+                }
+                names.push(name);
+            }
+            if let Option::Some(tt) = imp.trait_ty {
+                let tr = nominal_type_name(srcs, ast, tt);
+                scan.impls.push((tr, ty, names));
+            }
+        }
+        ItemKind::Trait(tr) => {
+            let trait_name = decl_ident_str(srcs, tr.name);
+            for mi in 0usize..tr.members.len() {
+                let TraitMemberKind::Fn(f) = &tr.members[mi].kind else { continue; };
+                let name = decl_ident_str(srcs, f.name);
+                if !identity_named(name.as_str()) || returns_receiver(srcs, ast, f) { continue; }
+                scan.own.push((String::new(), name.clone()));
+                if f.body.is_some() { scan.defaults.push((trait_name.clone(), name)); }
+            }
+        }
+        _ => {}
     }
+}
+
+/// The field types of a struct or variant body.
+fn body_field_types(body: &StructBodyAst, out: &mut Vec<TypeId>) with Alloc {
+    match body {
+        StructBodyAst::Record(fields) => {
+            for i in 0usize..fields.len() {
+                if let FieldDeclAst::Field { ty, .. } = &fields[i] { out.push(*ty); }
+            }
+        }
+        StructBodyAst::Tuple(fields) => {
+            for i in 0usize..fields.len() { out.push(fields[i].ty); }
+        }
+        StructBodyAst::Unit => {}
+    }
+}
+
+fn generic_type_names(srcs: &[String], generics: &[GenericParamAst], out: &mut Vec<String>) with Alloc {
+    for i in 0usize..generics.len() {
+        if let GenericParamAst::Type { name, .. } = &generics[i] { out.push(span_to_string(srcs, *name)); }
+    }
+}
+
+/// The names `lower_type` reads as built-in before it looks for a declared type.
+pub(crate) fn is_builtin_type_name(n: &str) -> bool {
+    str_eq(n, "Nat") || str_eq(n, "u8") || str_eq(n, "u16") || str_eq(n, "u32") || str_eq(n, "u64")
+        || str_eq(n, "u128") || str_eq(n, "usize") || str_eq(n, "Int") || str_eq(n, "i8") || str_eq(n, "i16")
+        || str_eq(n, "i32") || str_eq(n, "i64") || str_eq(n, "isize") || str_eq(n, "bool") || str_eq(n, "Prop")
+        || str_eq(n, "char") || str_eq(n, "String") || str_eq(n, "str") || str_eq(n, "Ordering")
+        || str_eq(n, "Seq") || str_eq(n, "Vec") || str_eq(n, "List") || str_eq(n, "Option")
+        || str_eq(n, "Map") || str_eq(n, "HashMap") || str_eq(n, "Set") || str_eq(n, "Box") || str_eq(n, "Ghost")
 }
 
 // ---- Indexed AST Item Tables ------------------------------------------------------------------------
@@ -272,6 +297,8 @@ struct AstLawEntry {
     self_type_name: Option<String>,
     item_id: u32,
     impl_member_idx: Option<usize>,
+    /// The trait item and member stating a trait `impl`'s law.
+    trait_law: Option<(u32, usize)>,
 }
 
 impl Drop for AstLawEntry {
@@ -284,51 +311,30 @@ impl Drop for AstLawEntry {
             self_type_name,
             item_id: _,
             impl_member_idx: _,
+            trait_law: _,
         } = self;
         let _ = (full_name, short_name, self_type_name);
     }
 }
 
-struct AstLocal {
-    name: String,
-    fvar: FVarId,
-    term: TermId,
-    ty: TermId,
-}
-
-impl Drop for AstLocal {
-    effect E = Alloc;
-    fn drop(self) with Alloc {
-        let AstLocal { name, fvar: _, term: _, ty: _ } = self;
-        let _ = name;
-    }
-}
-
-impl AstLocal {
-    fn clone_local(&self) -> AstLocal with Alloc {
-        AstLocal {
-            name: self.name.clone(),
-            fvar: self.fvar.copy(),
-            term: self.term.copy(),
-            ty: self.ty.copy(),
-        }
-    }
-}
-
 /// Higher-order recursion context active while lowering a recursive `open ghost fn` body.
-struct AstRecCtx {
+pub(crate) struct AstRecCtx {
     fn_full_name: String,
     fn_short_name: String,
     rec_param_idx: usize,
     rec_param_name: String,
-    /// `(field_var_name, ih_term)` where `ih_term : other_param_tys -> ret_ty`.
-    ih_by_var: Vec<(String, TermId)>,
+    /// `(field_value, ih_term)` where `ih_term : other_param_tys -> ret_ty`.
+    ih_by_var: Vec<(TermId, TermId)>,
     /// Optional `List` structural recursion info (`param_name`, `head_t`, `tail_t`, `elem_ty`, `ih_t`, `is_nil`).
     list_rec: Option<(String, TermId, TermId, TermId, TermId, bool)>,
     /// Optional `Nat` structural recursion info (`param_name`, `pred_t`, `ih_t`, `is_zero`).
     nat_rec: Option<(String, TermId, TermId, bool)>,
     /// Optional fuel-bounded `Nat.rec` IH term (`P0 -> ... -> Pn -> ret_ty`) for general `decreases <nat>` recursion.
     fuel_rec: Option<TermId>,
+    /// With `fuel_rec`: the measure of this invocation, the same over the parameters `fvs`, and
+    /// those. The fuel is one more than the measure, so it suffices only if every recursive call
+    /// has a smaller one.
+    measure: Option<(TermId, TermId, Vec<FVarId>)>,
 }
 
 impl Drop for AstRecCtx {
@@ -343,13 +349,14 @@ impl Drop for AstRecCtx {
             list_rec,
             nat_rec,
             fuel_rec: _,
+            measure,
         } = self;
-        let _ = (fn_full_name, fn_short_name, rec_param_name, ih_by_var, list_rec, nat_rec);
+        let _ = (fn_full_name, fn_short_name, rec_param_name, ih_by_var, list_rec, nat_rec, measure);
     }
 }
 
 /// Active law induction hypothesis binding for recursive law calls inside a `match` arm.
-struct LawIhBind {
+pub(crate) struct LawIhBind {
     field_name: String,
     field_term: TermId,
     ih_pf: TermId,
@@ -364,7 +371,7 @@ impl Drop for LawIhBind {
     }
 }
 
-struct AstProofEnv {
+pub(crate) struct AstProofEnv {
     st: ProofState,
     locals: Vec<AstLocal>,
     law_name: String,
@@ -448,7 +455,7 @@ impl Drop for AstKernelFnEntry {
     }
 }
 
-struct AstCrateState {
+pub(crate) struct AstCrateState {
     types: Vec<AstTypeEntry>,
     type_by_name: HashMap<String, usize>,
     type_aliases: HashMap<String, TypeId>,
@@ -457,10 +464,52 @@ struct AstCrateState {
     methods_by_short: HashMap<String, Vec<usize>>,
     kernel_fns: Vec<AstKernelFnEntry>,
     kernel_fn_by_name: HashMap<String, usize>,
+    /// `#[kernel]` spec names that also name another function or spec in this crate.
+    ambiguous_kernel: Vec<String>,
+    /// Which declaration each name refers to here.
+    scope: LawScope,
     laws: Vec<AstLawEntry>,
     law_by_name: HashMap<String, u32>,
     next_key: u32,
     generic_ty_stack: Vec<(String, TermId)>,
+    /// The other types of the mutual block being elaborated, by name.
+    block_heads: Vec<(String, TermId)>,
+    ix: SrcIndex,
+    ob: ObCtx,
+    /// The next function value is only applied to arguments already checked against its parameters.
+    fn_checked: bool,
+    /// Source type the next closure body must fill when nothing else declares its result.
+    fn_ret_want: SrcTy,
+    /// Source types of the arguments the next closure is applied to, for its unannotated
+    /// parameters.
+    fn_args: (SrcTy, SrcTy),
+    /// Locals bound to a function value (by local term), with the expression that built it and the
+    /// number of bindings it saw.
+    fn_locals: Vec<(TermId, ExprId, usize)>,
+    /// Unannotated locals bound to a built compound value (by local term), with its initializer and
+    /// the number of bindings it saw.
+    built_locals: Vec<(TermId, ExprId, usize)>,
+    /// The last lowered term, when it was built from parts checked against the expected type.
+    built_term: Option<TermId>,
+    /// The last lowered term, when it is within a machine type by construction.
+    ranged_term: Option<(TermId, u32, bool)>,
+    /// The trait `impl` whose law is being elaborated, and whether its statement is being lowered.
+    trait_impl: Option<u32>,
+    trait_stmt: bool,
+    /// The `requires` of the law being proven, over its parameters, for its recursive calls.
+    law_reqs: Vec<TermId>,
+    law_req_params: Vec<FVarId>,
+    /// The calls in the law's proof whose `requires` are owed or proven (`law_call_unchecked`).
+    law_calls: Vec<usize>,
+    /// Definitions of an `impl`'s own trait methods: impl item, method, definition, return type.
+    trait_defs: Vec<(u32, String, NameId, TermId)>,
+    /// The `view`, `clone`, `copy`, `as_slice` and `as_str` methods the program declares that may
+    /// not return their receiver: (self type, method), the type "" for a trait's declaration.
+    own_identity: Vec<(String, String)>,
+    /// The definition name of a method whose name another method of its type has.
+    cic_leaf: HashMap<u32, String>,
+    /// Indexed families of propositions.
+    fam: FamilyState,
 }
 
 impl Drop for AstCrateState {
@@ -475,10 +524,31 @@ impl Drop for AstCrateState {
             methods_by_short,
             kernel_fns,
             kernel_fn_by_name,
+            ambiguous_kernel,
+            scope,
             laws,
             law_by_name,
             next_key: _,
             generic_ty_stack,
+            block_heads,
+            ix,
+            ob,
+            fn_checked: _,
+            fn_ret_want: _,
+            fn_args: _,
+            fn_locals,
+            built_locals,
+            built_term: _,
+            ranged_term: _,
+            trait_impl: _,
+            trait_stmt: _,
+            law_reqs,
+            law_req_params,
+            law_calls,
+            trait_defs,
+            own_identity,
+            cic_leaf,
+            fam,
         } = self;
         let _ = (
             types,
@@ -489,15 +559,29 @@ impl Drop for AstCrateState {
             methods_by_short,
             kernel_fns,
             kernel_fn_by_name,
+            ambiguous_kernel,
+            scope,
             laws,
             law_by_name,
             generic_ty_stack,
+            block_heads,
+            ix,
+            ob,
+            fn_locals,
+            built_locals,
+            law_reqs,
+            law_req_params,
+            law_calls,
+            trait_defs,
+            own_identity,
+            cic_leaf,
+            fam,
         );
     }
 }
 
 impl AstCrateState {
-    fn new() -> AstCrateState {
+    fn new() -> AstCrateState with Alloc {
         AstCrateState {
             types: Vec::new(),
             type_by_name: HashMap::new(),
@@ -507,14 +591,54 @@ impl AstCrateState {
             methods_by_short: HashMap::new(),
             kernel_fns: Vec::new(),
             kernel_fn_by_name: HashMap::new(),
+            ambiguous_kernel: Vec::new(),
+            scope: LawScope::new(),
             laws: Vec::new(),
             law_by_name: HashMap::new(),
             next_key: 1u32,
             generic_ty_stack: Vec::new(),
+            block_heads: Vec::new(),
+            ix: SrcIndex::empty(),
+            ob: ObCtx::new(),
+            fn_checked: false,
+            fn_ret_want: SrcTy::Unknown,
+            fn_args: (SrcTy::Unknown, SrcTy::Unknown),
+            fn_locals: Vec::new(),
+            built_locals: Vec::new(),
+            built_term: Option::None,
+            ranged_term: Option::None,
+            trait_impl: Option::None,
+            trait_stmt: false,
+            law_reqs: Vec::new(),
+            law_req_params: Vec::new(),
+            law_calls: Vec::new(),
+            trait_defs: Vec::new(),
+            own_identity: Vec::new(),
+            cic_leaf: HashMap::new(),
+            fam: FamilyState::new(),
         }
     }
 
+    fn built(&mut self, t: TermId) -> Result<TermId, SpecElabErr> {
+        self.built_term = Option::Some(t);
+        Result::Ok(t)
+    }
+
     fn ensure_kernel_fn_lowered(
+        &mut self,
+        ctx: &mut SpecElabCtx,
+        srcs: &[String],
+        ast: &AstArena,
+        kidx: usize,
+    ) -> Result<(TermId, Vec<TermId>, TermId), SpecElabErr> with Alloc + div {
+        let outer_file = self.scope.cur_file;
+        self.scope.cur_file = (&ast.items.as_slice()[(Id::from_raw(self.kernel_fns[kidx].item_id)).as_usize()]).span.file.0;
+        let res = self.lower_kernel_fn_in_scope(ctx, srcs, ast, kidx);
+        self.scope.cur_file = outer_file;
+        res
+    }
+
+    fn lower_kernel_fn_in_scope(
         &mut self,
         ctx: &mut SpecElabCtx,
         srcs: &[String],
@@ -545,7 +669,7 @@ impl AstCrateState {
             pi -= 1usize;
             fn_ty = ctx.mk_arrow(ptys[pi], fn_ty);
         }
-        let (fv, ft) = ctx.fresh_fvar();
+        let (fv, ft, is_const) = contract_fvar(ctx, srcs, ast, &ast.items.as_slice()[(Id::from_raw(item_id)).as_usize()]);
         let mut ptys_clone = Vec::<TermId>::with_capacity(ptys.len());
         for i in 0usize..ptys.len() {
             ptys_clone.push(ptys[i]);
@@ -556,13 +680,14 @@ impl AstCrateState {
         self.kernel_fns[kidx].param_tys = ptys;
         self.kernel_fns[kidx].ret_ty = rty;
         self.kernel_fns[kidx].lowered = true;
-        ctx.kernel_fn_fvars.push(KernelFnMeta {
+        if !is_const { ctx.kernel_fn_fvars.push(KernelFnMeta {
             name: self.kernel_fns[kidx].name.clone(),
+            ext_raw: 0u64,
             fvar: fv,
             fvar_term: ft,
             fn_ty,
             ret_ty: rty,
-        });
+        }); }
         Result::Ok((ft, ptys_clone, rty))
     }
 
@@ -691,9 +816,15 @@ impl AstCrateState {
         ty: TermId,
         val: TermId,
         is_rec: bool,
-    ) with Alloc {
+    ) -> Result<(), SpecElabErr> with Alloc + div {
         let hints = if is_rec { DefHints::Regular(1u32) } else { DefHints::Abbrev };
-        ctx.record_def(def_cic_name, Vec::new(), ty, val, hints);
+        // The kernel checks `val` together with its definedness proofs; unfolding sees `val` itself.
+        let obs = self.ob.pending();
+        let checked = wrap_obligations(ctx, obs.as_slice(), val)?;
+        ctx.record_def(def_cic_name, Vec::new(), ty, checked, hints);
+        if checked != val {
+            unfold_without_proofs(ctx, def_cic_name, checked, val);
+        }
         let _ = ctx.def_ret_by_cic.insert(def_cic_name.index(), ret_ty);
         let _ = ctx.defs.insert(key_id, DefMeta {
             cic_name: def_cic_name,
@@ -709,11 +840,63 @@ impl AstCrateState {
         }
         self.fns[fidx].in_progress = false;
         self.fns[fidx].emitted = true;
+        Result::Ok(())
+    }
+
+    pub(crate) fn require_unique(&self, key: &str) -> Result<(), SpecElabErr> with Alloc {
+        match self.scope.ambiguity(key) {
+            Option::Some(m) => Result::Err(SpecElabErr::UnsupportedExpr(m)),
+            Option::None => Result::Ok(()),
+        }
+    }
+
+    /// Refuses a path whose last `tail` segments alone do not determine what it names: one
+    /// through a type (`S::Out`, `T::Out::A`), or one from outside this crate to a name this run
+    /// also declares as a type (`std::os::time::Duration`).
+    fn require_plain_path(&self, segs: &[String], tail: usize) -> Result<(), SpecElabErr> with Alloc {
+        if segs.len() <= tail { return Result::Ok(()); }
+        let at = segs.len() - tail;
+        let mut plain = true;
+        for i in 0usize..at {
+            let q = segs[i].as_str();
+            if str_eq(q, "Self") || self.scope.names_type(&segs[i]) || self.lookup_generic(q).is_some() { plain = false; }
+        }
+        if !is_builtin_type_name(segs[at].as_str()) && self.scope.names_type(&segs[at])
+            && !self.scope.last_segment_may_name(&segs[0usize..at + 1usize])
+        {
+            plain = false;
+        }
+        if plain { return Result::Ok(()); }
+        let mut msg = String::from_str("unsupported path in a specification: ");
+        for i in 0usize..segs.len() {
+            if i > 0usize { msg.push_str("::"); }
+            msg.push_str(segs[i].as_str());
+        }
+        Result::Err(SpecElabErr::UnsupportedExpr(msg))
     }
 
     /// Collects all top-level Struct, Enum, TypeAlias, Const, Fn, Law, and inherent Impl items
     /// across all files in source order.
-    fn index_files(&mut self, srcs: &[String], files: &[AstFile], ast: &AstArena) with Alloc {
+    fn index_files(&mut self, srcs: &[String], files: &[AstFile], lib: &[AstFile], ast: &AstArena) with Alloc {
+        let mut kernel_names = Vec::<String>::new();
+        let mut fn_names = Vec::<String>::new();
+        for fi in 0usize..files.len() {
+            collect_fn_names(srcs, ast, files[fi].items, &mut kernel_names, &mut fn_names, 16u32);
+        }
+        for ki in 0usize..kernel_names.len() {
+            let name = kernel_names[ki].as_str();
+            let mut clash = false;
+            for j in 0usize..kernel_names.len() {
+                if j != ki && str_eq(kernel_names[j].as_str(), name) { clash = true; }
+            }
+            for j in 0usize..fn_names.len() {
+                if str_eq(fn_names[j].as_str(), name) { clash = true; }
+            }
+            if clash { self.ambiguous_kernel.push(String::from_str(name)); }
+        }
+        self.scope.scan(srcs, files, ast);
+        self.scope.check_skipped_laws(srcs, &mut kernel_names);
+        let duties = self.scope.trait_law_duties(srcs, files, lib, ast);
         for fi in 0usize..files.len() {
             let items = files[fi].items;
             let n = items.len();
@@ -732,21 +915,24 @@ impl AstCrateState {
                     }
                     ItemKind::Enum(e) => {
                         let name = decl_ident_str(srcs, e.name);
-                        self.register_type_entry(name, item_id.index(), false);
+                        if !it.mods.family { self.register_type_entry(name, item_id.index(), false); }
                     }
                     ItemKind::TypeAlias(ta) => {
                         if let Option::Some(aliased) = ta.aliased {
+                            // A generic alias is refused where it is used (`SrcIndex`).
                             let name = decl_ident_str(srcs, ta.name);
-                            let _ = self.type_aliases.insert(name, aliased);
+                            if ta.generics.len() == 0usize { let _ = self.type_aliases.insert(name, aliased); }
                         }
                     }
                     ItemKind::Const(c) => {
                         let name = decl_ident_str(srcs, c.name);
+                        if is_ghost && self.fn_by_full.contains_key(&name) { self.scope.note_shadowed(ast, Option::None, it.span, name.as_str()); }
                         self.register_free_fn_entry(name, item_id.index(), true, is_ghost, true);
                     }
                     ItemKind::Fn(f) => {
                         let name = decl_ident_str(srcs, f.name);
-                        if f.body.is_some() {
+                        if f.body.is_some() || it.mods.family {
+                            if is_ghost && self.fn_by_full.contains_key(&name) { self.scope.note_shadowed(ast, Option::Some(f), it.span, name.as_str()); }
                             self.register_free_fn_entry(name, item_id.index(), false, is_ghost, is_open);
                         } else if f.body.is_none() && is_ghost && item_has_attr(srcs, ast, it, "kernel") && !self.kernel_fn_by_name.contains_key(&name) {
                             let kidx = self.kernel_fns.len();
@@ -774,10 +960,31 @@ impl AstCrateState {
                                 self_type_name: Option::None,
                                 item_id: item_id.index(),
                                 impl_member_idx: Option::None,
+                                trait_law: Option::None,
                             });
                         }
                     }
                     ItemKind::Impl(imp) => {
+                        // The laws a trait `impl` owes, at its place among the other laws.
+                        for di in 0usize..duties.len() {
+                            if duties[di].impl_item != item_id.index() { continue; }
+                            let ItemKind::Trait(tr) = &ast.items.as_slice()[(Id::from_raw(duties[di].trait_item)).as_usize()].kind else { continue; };
+                            let TraitMemberKind::Law(l) = &tr.members[duties[di].trait_member].kind else { continue; };
+                            let sname = decl_ident_str(srcs, l.name);
+                            let mut full = duties[di].self_ty.clone();
+                            full.push_str("::");
+                            full.push_str(sname.as_str());
+                            let key_id = self.alloc_key();
+                            self.laws.push(AstLawEntry {
+                                key_id,
+                                full_name: full,
+                                short_name: sname,
+                                self_type_name: Option::Some(duties[di].self_ty.clone()),
+                                item_id: item_id.index(),
+                                impl_member_idx: Option::Some(duties[di].member),
+                                trait_law: Option::Some((duties[di].trait_item, duties[di].trait_member)),
+                            });
+                        }
                         // Index inherent impls (`trait_ty.is_none()`).
                         if imp.trait_ty.is_none() {
                             let self_ty_name = match &ast.types.as_slice()[(imp.self_ty).as_usize()].kind {
@@ -799,6 +1006,7 @@ impl AstCrateState {
                                                 let mut full = self_ty_name.clone();
                                                 full.push_str("::");
                                                 full.push_str(sname.as_str());
+                                                if (is_ghost || m_ghost) && self.fn_by_full.contains_key(&full) { self.scope.note_shadowed(ast, Option::Some(f), mem.span, full.as_str()); }
                                                 if !self.fn_by_full.contains_key(&full) {
                                                     let idx = self.fns.len();
                                                     let key_id = self.alloc_key();
@@ -843,6 +1051,7 @@ impl AstCrateState {
                                                     self_type_name: Option::Some(self_ty_name.clone()),
                                                     item_id: item_id.index(),
                                                     impl_member_idx: Option::Some(mi),
+                                                    trait_law: Option::None,
                                                 });
                                             }
                                         }
@@ -858,7 +1067,65 @@ impl AstCrateState {
         }
     }
 
+    /// Records the identity-named methods of the program's `impl`s and traits that may not return
+    /// their receiver (`may_have_own`); `more` holds the files of the program a `--file` run leaves
+    /// out.
+    fn index_own_identity(&mut self, srcs: &[String], files: &[AstFile], more: &[AstFile], ast: &AstArena) with Alloc {
+        let mut scan = IdentityScan { own: Vec::new(), defaults: Vec::new(), impls: Vec::new() };
+        for fi in 0usize..files.len() { scan_identity_items(srcs, ast, files[fi].items, &mut scan, 16u32); }
+        for fi in 0usize..more.len() { scan_identity_items(srcs, ast, more[fi].items, &mut scan, 16u32); }
+        // An `impl` written in a function body.
+        for si in 0usize..ast.stmts.len() {
+            let Option::Some(st) = ast.stmts.get(Id::from_raw(u32::truncate(si))) else { continue; };
+            let StmtKind::LocalItem(iid) = &st.kind else { continue; };
+            let Option::Some(it) = ast.items.get(*iid) else { continue; };
+            scan_identity_item(srcs, ast, it, &mut scan);
+        }
+        for i in 0usize..scan.impls.len() {
+            let (tr, ty, names) = (&scan.impls[i].0, &scan.impls[i].1, &scan.impls[i].2);
+            for d in 0usize..scan.defaults.len() {
+                if !str_eq(scan.defaults[d].0.as_str(), tr.as_str()) { continue; }
+                let m = scan.defaults[d].1.as_str();
+                let mut written = false;
+                for k in 0usize..names.len() {
+                    if str_eq(names[k].as_str(), m) { written = true; }
+                }
+                if !written { scan.own.push((ty.clone(), String::from_str(m))); }
+            }
+        }
+        for i in 0usize..scan.own.len() {
+            self.own_identity.push((scan.own[i].0.clone(), scan.own[i].1.clone()));
+        }
+    }
+
+    /// Whether a receiver of model type `recv_ty` may have a method `mname` of the program's own
+    /// that is not the receiver itself.
+    fn may_have_own(&mut self, ctx: &mut SpecElabCtx, srcs: &[String], ast: &AstArena, mname: &str, recv_ty: TermId) -> bool with Alloc {
+        let (head, _) = ctx.unfold_app_head(recv_ty);
+        let (head_name, generic) = match ctx.arena.term_node(head) {
+            TermNode::Const { name, .. } => (Option::Some(name), false),
+            TermNode::FVar(_) => (Option::None, true),
+            _ => (Option::None, false),
+        };
+        for i in 0usize..self.own_identity.len() {
+            if !str_eq(self.own_identity[i].1.as_str(), mname) { continue; }
+            // A generic receiver may be of any type that has the method.
+            if generic { return true; }
+            let Option::Some(h) = head_name else { continue; };
+            let mut name = self.own_identity[i].0.clone();
+            for _ in 0usize..8usize {
+                let Option::Some(al) = self.type_aliases.get(&name) else { break; };
+                let next = nominal_type_name(srcs, ast, *al);
+                if next.is_empty() { break; }
+                name = next;
+            }
+            if !name.is_empty() && ctx.unit_child_name(name.as_str()) == h { return true; }
+        }
+        false
+    }
+
     // ---- Type Lowering ------------------------------------------------------------------------------
+
 
     fn lower_type(
         &mut self,
@@ -878,7 +1145,8 @@ impl AstCrateState {
         let next = limit - 1u32;
         let ty = (&ast.types.as_slice()[(ty_id).as_usize()]);
         match &ty.kind {
-            TypeKind::Ref { inner, .. } | TypeKind::RawPtr { inner, .. } => {
+            TypeKind::RawPtr { .. } => Result::Ok(ctx.raw_ptr_ty()),
+            TypeKind::Ref { inner, .. } => {
                 // `&[T]` -> `List T`; `&T` -> `T` in pure specification model.
                 let inner_ast = (&ast.types.as_slice()[(*inner).as_usize()]);
                 if let TypeKind::Slice(elem) = &inner_ast.kind {
@@ -920,6 +1188,8 @@ impl AstCrateState {
             }
             TypeKind::Path { path, .. } => {
                 let last = type_path_last(srcs, path);
+                let segs = self.scope.expr_path_segs(srcs, path);
+                self.require_plain_path(segs.as_slice(), 1usize)?;
                 if str_eq(last.as_str(), "Self") {
                     if let Option::Some(st) = self_ty_opt {
                         return Result::Ok(st);
@@ -930,10 +1200,13 @@ impl AstCrateState {
                 }
                 if let Option::Some((rname, rt)) = self_rec {
                     if str_eq(last.as_str(), rname) {
+                        if segs.len() > 1usize { self.require_unique(type_key(rname).as_str())?; }
                         return Result::Ok(rt);
                     }
                 }
-                if let Option::Some(gt) = self.lookup_generic(last.as_str()) {
+                // A path never names a type parameter.
+                let parameter = if segs.len() == 1usize { self.lookup_generic(last.as_str()) } else { Option::None };
+                if let Option::Some(gt) = parameter {
                     return Result::Ok(gt);
                 }
                 // Built-in primitive & container types.
@@ -1030,12 +1303,25 @@ impl AstCrateState {
                         return self.lower_type(ctx, srcs, ast, gargs[0usize], self_ty_opt, self_rec, next);
                     }
                 }
+                if self.ix.generic_aliases.contains_key(&last) {
+                    let mut msg = String::from_str("unsupported generic type alias: ");
+                    msg.push_str(last.as_str());
+                    return Result::Err(SpecElabErr::UnsupportedType(msg));
+                }
                 if let Option::Some(aliased) = self.type_aliases.get(&last) {
                     let aliased_id = *aliased;
+                    self.require_unique(type_key(last.as_str()).as_str())?;
                     return self.lower_type(ctx, srcs, ast, aliased_id, self_ty_opt, self_rec, next);
+                }
+                for i in 0usize..self.block_heads.len() {
+                    if str_eq(last.as_str(), self.block_heads[i].0.as_str()) {
+                        self.require_unique(type_key(last.as_str()).as_str())?;
+                        return Result::Ok(self.block_heads[i].1);
+                    }
                 }
                 if let Option::Some(tidx) = self.type_by_name.get(&last) {
                     let tidx_val = *tidx;
+                    self.require_unique(type_key(last.as_str()).as_str())?;
                     let ind_name = self.elaborate_type_idx(ctx, srcs, ast, tidx_val)?;
                     let mut cur = ctx.arena.const_term(ind_name, &[]);
                     for ai in 0usize..gargs.len() {
@@ -1070,7 +1356,10 @@ impl AstCrateState {
         let mut fnames = Vec::<String>::new();
         match body {
             StructBodyAst::Record(fields) => {
-                for fi in 0usize..fields.len() {
+                // Same order as HIR items, which Core0 field indices refer to.
+                let order = record_field_order(fields);
+                for oi in 0usize..order.len() {
+                    let fi = order[oi];
                     if let FieldDeclAst::Field { name, ty, .. } = &fields[fi] {
                         let fstr = decl_ident_str(srcs, *name);
                         let fnm = ctx.arena.intern_name(&Name::str1(fstr.as_str()));
@@ -1106,6 +1395,20 @@ impl AstCrateState {
         ast: &AstArena,
         tidx: usize,
     ) -> Result<NameId, SpecElabErr> with Alloc + div {
+        let outer_file = self.scope.cur_file;
+        self.scope.cur_file = (&ast.items.as_slice()[(Id::from_raw(self.types[tidx].item_id)).as_usize()]).span.file.0;
+        let res = self.elaborate_type_in_scope(ctx, srcs, ast, tidx);
+        self.scope.cur_file = outer_file;
+        res
+    }
+
+    fn elaborate_type_in_scope(
+        &mut self,
+        ctx: &mut SpecElabCtx,
+        srcs: &[String],
+        ast: &AstArena,
+        tidx: usize,
+    ) -> Result<NameId, SpecElabErr> with Alloc + div {
         let key_id = self.types[tidx].key_id;
         if self.types[tidx].emitted {
             if let Option::Some(im) = ctx.inducts.get(&key_id) {
@@ -1113,37 +1416,78 @@ impl AstCrateState {
             }
         }
         if self.types[tidx].in_progress {
-            return Result::Err(SpecElabErr::UnsupportedType(String::from_str("cyclic mutual inductive not supported")));
+            return Result::Err(SpecElabErr::UnsupportedType(String::from_str("cyclic type definition not supported")));
+        }
+        let tname = self.types[tidx].name.clone();
+        let ind_name = ctx.unit_child_name(tname.as_str());
+        let cycle = self.type_cycle(srcs, ast, tidx);
+        if cycle.len() > 1usize {
+            self.elaborate_type_cycle(ctx, srcs, ast, cycle.as_slice())?;
+            return Result::Ok(ind_name);
         }
         self.types[tidx].in_progress = true;
 
+        if !self.uniform_params(srcs, ast, tidx, cycle.as_slice()) {
+            self.types[tidx].in_progress = false;
+            return Result::Err(SpecElabErr::UnsupportedType(String::from_str("non-uniform parameter in a recursive type")));
+        }
+        let rec_name = ctx.arena.name_str(ind_name, "rec");
+        let g_mark = self.generic_ty_stack.len();
+        let mut param_binds = Vec::<(NameId, FVarId, TermId)>::new();
+        let mut ind_applied = ctx.arena.const_term(ind_name, &[]);
+        let mut any_rec = false;
+        let no_shared = Vec::<(NameId, FVarId, TermId)>::new();
+        let res = self.type_ctor_metas(ctx, srcs, ast, tidx, ind_name, &mut param_binds, &mut ind_applied, &mut any_rec, no_shared.as_slice());
+        let ctor_metas = match res {
+            Result::Ok(m) => m,
+            Result::Err(e) => {
+                self.truncate_generics(g_mark);
+                self.types[tidx].in_progress = false;
+                return Result::Err(e);
+            }
+        };
+        let is_struct = self.types[tidx].is_struct;
+
+        if ctx.has_nested_field(ind_name, ctor_metas.as_slice()) {
+            let mut members = Vec::<BlockMember>::with_capacity(1usize);
+            members.push(BlockMember { key_id, ind_name, applied: ind_applied, is_struct, ctors: ctor_metas });
+            if let Result::Err(e) = ctx.emit_nested_block(param_binds.as_slice(), members) {
+                self.truncate_generics(g_mark);
+                self.types[tidx].in_progress = false;
+                return Result::Err(e);
+            }
+        } else {
+            ctx.emit_inductive_from_metas(key_id, ind_name, rec_name, param_binds.as_slice(), ind_applied, is_struct, any_rec, ctor_metas);
+        }
+        let _ = ctx.induct_by_short.insert(tname.clone(), key_id);
+        self.truncate_generics(g_mark);
+        self.types[tidx].in_progress = false;
+        self.types[tidx].emitted = true;
+        Result::Ok(ind_name)
+    }
+
+    /// Lowers the constructors of type `tidx`, declared as `ind_name`, pushing its generics.
+    fn type_ctor_metas(
+        &mut self,
+        ctx: &mut SpecElabCtx,
+        srcs: &[String],
+        ast: &AstArena,
+        tidx: usize,
+        ind_name: NameId,
+        param_binds: &mut Vec<(NameId, FVarId, TermId)>,
+        ind_applied: &mut TermId,
+        any_rec: &mut bool,
+        shared: &[(NameId, FVarId, TermId)],
+    ) -> Result<Vec<CtorMeta>, SpecElabErr> with Alloc + div {
         let tname = self.types[tidx].name.clone();
         let item_id = self.types[tidx].item_id;
         let it = (&ast.items.as_slice()[(Id::from_raw(item_id)).as_usize()]);
-        let ind_name = ctx.unit_child_name(tname.as_str());
-        let rec_name = ctx.arena.name_str(ind_name, "rec");
-        let ind_head = ctx.arena.const_term(ind_name, &[]);
-
-        let g_mark = self.generic_ty_stack.len();
-        let mut param_binds = Vec::<(NameId, FVarId, TermId)>::new();
-        let mut ind_applied = ind_head;
         let mut ctor_metas = Vec::<CtorMeta>::new();
-        let mut is_struct = false;
-        let mut any_rec = false;
-
         match &it.kind {
             ItemKind::Struct(s) => {
-                is_struct = true;
-                ind_applied = self.push_ind_generics(ctx, srcs, s.generics.as_slice(), &mut param_binds, ind_applied);
+                self.bind_ind_generics(ctx, srcs, s.generics.as_slice(), shared, param_binds, ind_applied);
                 let mk_nm = ctx.arena.name_str(ind_name, "mk");
-                let (fmetas, fnames) = match self.lower_struct_body_fields(ctx, srcs, ast, &s.body, ind_applied, tname.as_str(), &mut any_rec) {
-                    Result::Ok(p) => p,
-                    Result::Err(e) => {
-                        self.truncate_generics(g_mark);
-                        self.types[tidx].in_progress = false;
-                        return Result::Err(e);
-                    }
-                };
+                let (fmetas, fnames) = self.lower_struct_body_fields(ctx, srcs, ast, &s.body, *ind_applied, tname.as_str(), any_rec)?;
                 ctor_metas.push(CtorMeta {
                     hir_variant: Option::None,
                     short_name: String::from_str("mk"),
@@ -1154,19 +1498,12 @@ impl AstCrateState {
                 });
             }
             ItemKind::Enum(e) => {
-                ind_applied = self.push_ind_generics(ctx, srcs, e.generics.as_slice(), &mut param_binds, ind_applied);
+                self.bind_ind_generics(ctx, srcs, e.generics.as_slice(), shared, param_binds, ind_applied);
                 for vi in 0usize..e.variants.len() {
                     let var = &e.variants[vi];
                     let vstr = decl_ident_str(srcs, var.name);
                     let cnm = ctx.arena.name_str(ind_name, vstr.as_str());
-                    let (fmetas, fnames) = match self.lower_struct_body_fields(ctx, srcs, ast, &var.body, ind_applied, tname.as_str(), &mut any_rec) {
-                        Result::Ok(p) => p,
-                        Result::Err(e) => {
-                            self.truncate_generics(g_mark);
-                            self.types[tidx].in_progress = false;
-                            return Result::Err(e);
-                        }
-                    };
+                    let (fmetas, fnames) = self.lower_struct_body_fields(ctx, srcs, ast, &var.body, *ind_applied, tname.as_str(), any_rec)?;
                     ctor_metas.push(CtorMeta {
                         hir_variant: Option::None,
                         short_name: vstr,
@@ -1177,19 +1514,257 @@ impl AstCrateState {
                     });
                 }
             }
-            _ => {
-                self.truncate_generics(g_mark);
-                self.types[tidx].in_progress = false;
-                return Result::Err(SpecElabErr::UnsupportedType(String::from_str("expected struct or enum")));
+            _ => return Result::Err(SpecElabErr::UnsupportedType(String::from_str("expected struct or enum"))),
+        }
+        Result::Ok(ctor_metas)
+    }
+
+    /// `tidx` and the types it is mutually recursive with, in declaration order.
+    fn type_cycle(&self, srcs: &[String], ast: &AstArena, tidx: usize) -> Vec<usize> with Alloc + div {
+        let reach = self.type_reach(srcs, ast, tidx);
+        let mut out = Vec::<usize>::new();
+        for t in 0usize..self.types.len() {
+            let mut reached = false;
+            for k in 0usize..reach.len() { if reach[k] == t { reached = true; } }
+            if !reached { continue; }
+            let back = self.type_reach(srcs, ast, t);
+            let mut returns = false;
+            for k in 0usize..back.len() { if back[k] == tidx { returns = true; } }
+            if returns { out.push(t); }
+        }
+        out
+    }
+
+    /// `from` and the types its fields name, transitively.
+    fn type_reach(&self, srcs: &[String], ast: &AstArena, from: usize) -> Vec<usize> with Alloc + div {
+        let mut seen = Vec::<usize>::new();
+        seen.push(from);
+        let mut k: usize = 0usize;
+        while k < seen.len() {
+            self.field_type_refs(srcs, ast, seen[k], &mut seen);
+            k += 1usize;
+        }
+        seen
+    }
+
+    /// Every type written in the fields of type `tidx`, arguments and alias expansions included.
+    fn field_type_nodes(&self, srcs: &[String], ast: &AstArena, tidx: usize) -> Vec<TypeId> with Alloc + div {
+        let it = (&ast.items.as_slice()[(Id::from_raw(self.types[tidx].item_id)).as_usize()]);
+        let mut tys = Vec::<TypeId>::new();
+        match &it.kind {
+            ItemKind::Struct(s) => body_field_types(&s.body, &mut tys),
+            ItemKind::Enum(e) => {
+                for vi in 0usize..e.variants.len() { body_field_types(&e.variants[vi].body, &mut tys); }
+            }
+            _ => {}
+        }
+        let mut i: usize = 0usize;
+        // The bound ends a cycle of type aliases.
+        while i < tys.len() && i < 4096usize {
+            let ty = (&ast.types.as_slice()[(tys[i]).as_usize()]);
+            i += 1usize;
+            match &ty.kind {
+                TypeKind::Ref { inner, .. } => tys.push(*inner),
+                TypeKind::Slice(elem) | TypeKind::Array(elem, _) => tys.push(*elem),
+                TypeKind::Tuple(elems) => {
+                    for j in 0usize..elems.len() { tys.push(elems[j]); }
+                }
+                TypeKind::GhostFn { params, ret } => {
+                    for j in 0usize..params.len() { tys.push(params[j]); }
+                    tys.push(*ret);
+                }
+                TypeKind::Path { path, .. } => {
+                    if !path.segs.is_empty() {
+                        if let Option::Some(arg_list) = &path.segs[path.segs.len() - 1usize].args {
+                            for ai in 0usize..arg_list.len() {
+                                if let GenericArgAst::TypeOrRow(ts, _) = &arg_list[ai] {
+                                    if ts.len() == 1usize { tys.push(ts[0usize]); }
+                                }
+                            }
+                        }
+                    }
+                    let last = type_path_last(srcs, path);
+                    if let Option::Some(aliased) = self.type_aliases.get(&last) { tys.push(*aliased); }
+                }
+                _ => {}
             }
         }
+        tys
+    }
 
-        ctx.emit_inductive_from_metas(key_id, ind_name, rec_name, param_binds.as_slice(), ind_applied, is_struct, any_rec, ctor_metas);
-        let _ = ctx.induct_by_short.insert(tname.clone(), key_id);
+    /// Appends to `out` the types that the fields of type `tidx` name.
+    fn field_type_refs(&self, srcs: &[String], ast: &AstArena, tidx: usize, out: &mut Vec<usize>) with Alloc + div {
+        let it = (&ast.items.as_slice()[(Id::from_raw(self.types[tidx].item_id)).as_usize()]);
+        let mut generics = Vec::<String>::new();
+        match &it.kind {
+            ItemKind::Struct(s) => generic_type_names(srcs, s.generics.as_slice(), &mut generics),
+            ItemKind::Enum(e) => generic_type_names(srcs, e.generics.as_slice(), &mut generics),
+            _ => {}
+        }
+        let tys = self.field_type_nodes(srcs, ast, tidx);
+        for i in 0usize..tys.len() {
+            if let TypeKind::Path { path, .. } = &ast.types.as_slice()[(tys[i]).as_usize()].kind {
+                let last = type_path_last(srcs, path);
+                let mut shadowed = is_builtin_type_name(last.as_str());
+                for g in 0usize..generics.len() { if str_eq(generics[g].as_str(), last.as_str()) { shadowed = true; } }
+                if shadowed { continue; }
+                if let Option::Some(t) = self.type_by_name.get(&last) {
+                    let mut have = false;
+                    for k in 0usize..out.len() { if out[k] == *t { have = true; } }
+                    if !have { out.push(*t); }
+                }
+            }
+        }
+    }
+
+    /// The names of the type parameters of type `tidx`.
+    fn type_param_names(&self, srcs: &[String], ast: &AstArena, tidx: usize) -> Vec<String> with Alloc {
+        let it = (&ast.items.as_slice()[(Id::from_raw(self.types[tidx].item_id)).as_usize()]);
+        let mut out = Vec::<String>::new();
+        match &it.kind {
+            ItemKind::Struct(s) => generic_type_names(srcs, s.generics.as_slice(), &mut out),
+            ItemKind::Enum(e) => generic_type_names(srcs, e.generics.as_slice(), &mut out),
+            _ => {}
+        }
+        out
+    }
+
+    /// Whether every `J<..>` in the fields of `I`, for `J` in `I`'s block, passes `I`'s type
+    /// parameters in order, as Lean requires.
+    fn uniform_params(&self, srcs: &[String], ast: &AstArena, tidx: usize, block: &[usize]) -> bool with Alloc + div {
+        let params = self.type_param_names(srcs, ast, tidx);
+        if params.is_empty() { return true; }
+        let tys = self.field_type_nodes(srcs, ast, tidx);
+        for i in 0usize..tys.len() {
+            if let TypeKind::Path { path, .. } = &ast.types.as_slice()[(tys[i]).as_usize()].kind {
+                let last = type_path_last(srcs, path);
+                let mut of_block = false;
+                for k in 0usize..block.len() { if str_eq(last.as_str(), self.types[block[k]].name.as_str()) { of_block = true; } }
+                if !of_block || path.segs.is_empty() { continue; }
+                if let Option::Some(arg_list) = &path.segs[path.segs.len() - 1usize].args {
+                    // Type parameters come first, so the arguments line up by position.
+                    for ai in 0usize..arg_list.len() {
+                        if ai >= params.len() { break; }
+                        let mut same = false;
+                        if let GenericArgAst::TypeOrRow(ts, _) = &arg_list[ai] {
+                            if ts.len() == 1usize {
+                                if let TypeKind::Path { path: arg, .. } = &ast.types.as_slice()[(ts[0usize]).as_usize()].kind {
+                                    same = str_eq(type_path_last(srcs, arg).as_str(), params[ai].as_str());
+                                }
+                            }
+                        }
+                        if !same { return false; }
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    /// Binds a declaration's type parameters: to `shared`, in order, inside a mutual block.
+    fn bind_ind_generics(
+        &mut self,
+        ctx: &mut SpecElabCtx,
+        srcs: &[String],
+        generics: &[GenericParamAst],
+        shared: &[(NameId, FVarId, TermId)],
+        param_binds: &mut Vec<(NameId, FVarId, TermId)>,
+        ind_applied: &mut TermId,
+    ) with Alloc {
+        if shared.is_empty() {
+            *ind_applied = self.push_ind_generics(ctx, srcs, generics, param_binds, *ind_applied);
+            return;
+        }
+        let mut names = Vec::<String>::new();
+        generic_type_names(srcs, generics, &mut names);
+        for i in 0usize..names.len() {
+            if i < shared.len() { self.generic_ty_stack.push((names[i].clone(), shared[i].2)); }
+        }
+    }
+
+    /// Elaborates the mutually recursive types `cycle` as one inductive block.
+    fn elaborate_type_cycle(
+        &mut self,
+        ctx: &mut SpecElabCtx,
+        srcs: &[String],
+        ast: &AstArena,
+        cycle: &[usize],
+    ) -> Result<(), SpecElabErr> with Alloc + div {
+        // Lean gives a mutual block one parameter list.
+        let arity = self.type_param_names(srcs, ast, cycle[0usize]).len();
+        for k in 0usize..cycle.len() {
+            let t = cycle[k];
+            if self.types[t].in_progress {
+                return Result::Err(SpecElabErr::UnsupportedType(String::from_str("cyclic type definition not supported")));
+            }
+            if self.type_param_names(srcs, ast, t).len() != arity {
+                return Result::Err(SpecElabErr::UnsupportedType(String::from_str("mutually recursive types with different parameters")));
+            }
+            if !self.uniform_params(srcs, ast, t, cycle) {
+                return Result::Err(SpecElabErr::UnsupportedType(String::from_str("non-uniform parameter in a recursive type")));
+            }
+        }
+        let mark = self.block_heads.len();
+        let g_mark = self.generic_ty_stack.len();
+        let mut shared = Vec::<(NameId, FVarId, TermId)>::new();
+        let first = (&ast.items.as_slice()[(Id::from_raw(self.types[cycle[0usize]].item_id)).as_usize()]);
+        let unit = ctx.base.unit_ty;
+        match &first.kind {
+            ItemKind::Struct(s) => { let _ = self.push_ind_generics(ctx, srcs, s.generics.as_slice(), &mut shared, unit); }
+            ItemKind::Enum(e) => { let _ = self.push_ind_generics(ctx, srcs, e.generics.as_slice(), &mut shared, unit); }
+            _ => {}
+        }
         self.truncate_generics(g_mark);
-        self.types[tidx].in_progress = false;
-        self.types[tidx].emitted = true;
-        Result::Ok(ind_name)
+        for k in 0usize..cycle.len() {
+            let t = cycle[k];
+            let tname = self.types[t].name.clone();
+            let ind_name = ctx.unit_child_name(tname.as_str());
+            let mut head = ctx.arena.const_term(ind_name, &[]);
+            for p in 0usize..shared.len() { head = ctx.arena.app(head, shared[p].2); }
+            self.block_heads.push((tname, head));
+            self.types[t].in_progress = true;
+        }
+        let res = self.type_cycle_members(ctx, srcs, ast, cycle, mark, shared.as_slice());
+        while self.block_heads.len() > mark decreases self.block_heads.len() {
+            let _ = self.block_heads.pop();
+        }
+        for k in 0usize..cycle.len() { self.types[cycle[k]].in_progress = false; }
+        let members = res?;
+        ctx.emit_nested_block(shared.as_slice(), members)?;
+        for k in 0usize..cycle.len() {
+            let t = cycle[k];
+            let _ = ctx.induct_by_short.insert(self.types[t].name.clone(), self.types[t].key_id);
+            self.types[t].emitted = true;
+        }
+        Result::Ok(())
+    }
+
+    fn type_cycle_members(
+        &mut self,
+        ctx: &mut SpecElabCtx,
+        srcs: &[String],
+        ast: &AstArena,
+        cycle: &[usize],
+        mark: usize,
+        shared: &[(NameId, FVarId, TermId)],
+    ) -> Result<Vec<BlockMember>, SpecElabErr> with Alloc + div {
+        let mut members = Vec::<BlockMember>::with_capacity(cycle.len());
+        for k in 0usize..cycle.len() {
+            let t = cycle[k];
+            let ind_name = ctx.unit_child_name(self.types[t].name.as_str());
+            let outer_file = self.scope.cur_file;
+            self.scope.cur_file = (&ast.items.as_slice()[(Id::from_raw(self.types[t].item_id)).as_usize()]).span.file.0;
+            let g_mark = self.generic_ty_stack.len();
+            let mut param_binds = Vec::<(NameId, FVarId, TermId)>::new();
+            let mut ind_applied = self.block_heads[mark + k].1;
+            let mut any_rec = false;
+            let res = self.type_ctor_metas(ctx, srcs, ast, t, ind_name, &mut param_binds, &mut ind_applied, &mut any_rec, shared);
+            self.truncate_generics(g_mark);
+            self.scope.cur_file = outer_file;
+            let ctors = res?;
+            members.push(BlockMember { key_id: self.types[t].key_id, ind_name, applied: ind_applied, is_struct: self.types[t].is_struct, ctors });
+        }
+        Result::Ok(members)
     }
 
     // ---- Pass 2: Function & Const Definition Elaboration --------------------------------------------
@@ -1201,13 +1776,47 @@ impl AstCrateState {
         ast: &AstArena,
         fidx: usize,
     ) -> Result<NameId, SpecElabErr> with Alloc + div {
+        let frame = self.ob.enter();
+        // A function met while lowering a trait law is read as anywhere else.
+        let (law_impl, law_stmt, stmt_file) = (self.trait_impl, self.trait_stmt, self.scope.stmt_file);
+        self.trait_impl = Option::None;
+        self.trait_stmt = false;
+        self.scope.stmt_file = Option::None;
+        let r = self.elaborate_fn_decl(ctx, srcs, ast, fidx);
+        self.trait_impl = law_impl;
+        self.trait_stmt = law_stmt;
+        self.scope.stmt_file = stmt_file;
+        self.ob.leave(frame);
+        in_decl(r, self.fns[fidx].full_name.as_str())
+    }
+
+    fn elaborate_fn_decl(
+        &mut self,
+        ctx: &mut SpecElabCtx,
+        srcs: &[String],
+        ast: &AstArena,
+        fidx: usize,
+    ) -> Result<NameId, SpecElabErr> with Alloc + div {
+        let self_ty = match &self.fns[fidx].self_type_name { Option::Some(s) => s.clone(), Option::None => String::new() };
+        let file = (&ast.items.as_slice()[(Id::from_raw(self.fns[fidx].item_id)).as_usize()]).span.file.0;
+        let (outer, outer_file) = self.set_scope(self_ty, file);
+        let res = self.elaborate_fn_in_scope(ctx, srcs, ast, fidx);
+        let _ = self.set_scope(outer, outer_file);
+        res
+    }
+
+    fn elaborate_fn_in_scope(
+        &mut self,
+        ctx: &mut SpecElabCtx,
+        srcs: &[String],
+        ast: &AstArena,
+        fidx: usize,
+    ) -> Result<NameId, SpecElabErr> with Alloc + div {
+        if self.is_family_fn(ast, fidx) { return self.family_ref(ctx, srcs, ast, fidx); }
         let key_id = self.fns[fidx].key_id;
         // Executable functions are NEVER elaborated from AstArena — strictly delegated to Core0 (`core_safety`).
         if !self.fns[fidx].is_ghost && !self.fns[fidx].is_const {
             if let Option::Some(n) = ctx.def_by_path.get(&self.fns[fidx].full_name) {
-                return Result::Ok(*n);
-            }
-            if let Option::Some(n) = ctx.def_by_path.get(&self.fns[fidx].short_name) {
                 return Result::Ok(*n);
             }
             let mut msg = String::from_str("executable fn not elaborated from Core0: ");
@@ -1241,7 +1850,8 @@ impl AstCrateState {
         let def_cic_name = match &self_ty_name_opt {
             Option::Some(stn) => {
                 let st_nm = ctx.unit_child_name(stn.as_str());
-                ctx.arena.name_str(st_nm, short_name.as_str())
+                let leaf = match self.cic_leaf.get(&u32::truncate(fidx)) { Option::Some(l) => l.clone(), Option::None => short_name.clone() };
+                ctx.arena.name_str(st_nm, leaf.as_str())
             }
             Option::None => ctx.unit_child_name(short_name.as_str()),
         };
@@ -1250,6 +1860,7 @@ impl AstCrateState {
             Option::Some(stn) => {
                 if let Option::Some(tidx) = self.type_by_name.get(stn) {
                     let tidx_v = *tidx;
+                    self.require_unique(type_key(stn.as_str()).as_str())?;
                     let ind_nm = self.elaborate_type_idx(ctx, srcs, ast, tidx_v)?;
                     Option::Some(ctx.arena.const_term(ind_nm, &[]))
                 } else {
@@ -1267,13 +1878,15 @@ impl AstCrateState {
                 let cty = self.lower_type(ctx, srcs, ast, c.ty, Option::None, Option::None, 32u32)?;
                 let mut locs = Vec::<AstLocal>::new();
                 let as_prop = cty == ctx.base.prop_ty;
+                self.ob.want = self.type_src(srcs, ast, c.ty, locs.as_slice());
                 let cval = self.lower_expr(ctx, srcs, ast, c.value, as_prop, Option::Some(cty), &mut locs, Option::None, 48u32)?;
-                self.finish_fn_def_record(ctx, fidx, key_id, def_cic_name, full_name, short_name, Vec::new(), cty, cty, cval, false);
+                self.finish_fn_def_record(ctx, fidx, key_id, def_cic_name, full_name, short_name, Vec::new(), cty, cty, cval, false)?;
                 return Result::Ok(def_cic_name);
             }
         }
 
         // Extract FnItem (free or impl member).
+        let mut dec_expr: Option<ExprId> = Option::None;
         let (fn_body_id, param_specs, ret_ty_cic, is_generic_fn, gen_binds) = {
             let fn_ref: &FnItem = match (&it.kind, mem_idx_opt) {
                 (ItemKind::Fn(f), Option::None) => f,
@@ -1296,6 +1909,10 @@ impl AstCrateState {
                     return Result::Err(SpecElabErr::UnsupportedExpr(String::from_str("bodiless fn")));
                 }
             };
+            for ci in 0u32..fn_ref.tail.clauses.len() {
+                let cl = &ast.clauses.as_slice()[(fn_ref.tail.clauses.at(ci)).as_usize()];
+                if cl.kind == ClauseKind::Decreases { dec_expr = Option::Some(cl.expr); }
+            }
             let g_mark = self.generic_ty_stack.len();
             let mut gbs = Vec::<(NameId, FVarId, TermId)>::new();
             for gi in 0usize..fn_ref.generics.len() {
@@ -1378,7 +1995,7 @@ impl AstCrateState {
             },
             Option::None => false,
         };
-        let is_self_rec = self.block_mentions_fn(srcs, ast, fn_body_id, full_name.as_str(), short_name.as_str(), is_method_fn, self_ty_is_rec, 48u32);
+        let is_self_rec = block_mentions_fn(srcs, ast, fn_body_id, full_name.as_str(), short_name.as_str(), is_method_fn, self_ty_is_rec, 48u32);
 
         let body_term_res = if is_self_rec {
             self.lower_recursive_fn_body(
@@ -1391,6 +2008,7 @@ impl AstCrateState {
                 param_specs.as_slice(),
                 ret_ty_cic,
                 as_prop,
+                dec_expr,
             )
         } else {
             let mut locs = Vec::<AstLocal>::with_capacity(param_specs.len());
@@ -1399,10 +2017,14 @@ impl AstCrateState {
                     name: param_specs[i].0.clone(),
                     fvar: param_specs[i].2,
                     term: param_specs[i].3,
-                    ty: param_specs[i].4,
+                    ty: param_specs[i].4, src: self.ix.param_src(srcs, ast, &full_name, i),
                 });
             }
-            self.lower_block_expr(ctx, srcs, ast, fn_body_id, as_prop, Option::Some(ret_ty_cic), &mut locs, Option::None, 48u32)
+            let hm = self.assume_pre(ctx, srcs, ast, &full_name, &mut locs);
+            self.ob.expect(self.ix.result_src(srcs, ast, &full_name), SrcTy::Unknown);
+            let r = self.lower_block_expr(ctx, srcs, ast, fn_body_id, as_prop, Option::Some(ret_ty_cic), &mut locs, Option::None, 48u32);
+            self.ob.pop_hyps(hm);
+            r
         };
 
         let mut def_val = match body_term_res {
@@ -1417,12 +2039,32 @@ impl AstCrateState {
         let mut pi2 = param_specs.len();
         while pi2 > 0usize decreases pi2 {
             pi2 -= 1usize;
-            def_val = ctx.mk_lam_fv(param_specs[pi2].1, BinderInfo::Default, param_specs[pi2].4, param_specs[pi2].2, def_val);
+            def_val = self.bind_lam(ctx, param_specs[pi2].1, param_specs[pi2].4, param_specs[pi2].2, def_val);
         }
         let mut gi2 = gen_binds.len();
         while gi2 > 0usize decreases gi2 {
             gi2 -= 1usize;
-            def_val = ctx.mk_lam_fv(gen_binds[gi2].0, BinderInfo::Default, ctx.base.type0_ty, gen_binds[gi2].1, def_val);
+            def_val = self.bind_lam(ctx, gen_binds[gi2].0, ctx.base.type0_ty, gen_binds[gi2].1, def_val);
+        }
+
+        // A generic fn has no theorem, but its clauses owe their calls' preconditions all the same.
+        if !gen_binds.is_empty() {
+            if let Option::Some(f) = fn_item_of(&ast.items.as_slice()[(Id::from_raw(item_id_raw)).as_usize()], mem_idx_opt) {
+                let mut locs = Vec::<AstLocal>::with_capacity(param_specs.len());
+                for i in 0usize..param_specs.len() {
+                    locs.push(AstLocal { name: param_specs[i].0.clone(), fvar: param_specs[i].2, term: param_specs[i].3, ty: param_specs[i].4, src: self.ix.param_src(srcs, ast, &full_name, i) });
+                }
+                let frame = self.ob.enter();
+                let mut ignored: Vec<TermId> = Vec::new();
+                self.assume_ranges(ctx, srcs, ast, locs.as_slice(), &mut ignored, false);
+                let r = self.lower_fn_pre(ctx, srcs, ast, &full_name, f, &mut locs);
+                self.ob.leave(frame);
+                if let Result::Err(e) = r {
+                    self.truncate_generics(self.generic_ty_stack.len().saturating_sub(gen_binds.len()));
+                    self.fns[fidx].in_progress = false;
+                    return Result::Err(e);
+                }
+            }
         }
 
         self.truncate_generics(self.generic_ty_stack.len().saturating_sub(gen_binds.len()));
@@ -1434,46 +2076,130 @@ impl AstCrateState {
         for i in 0usize..param_specs.len() {
             ptys.push(param_specs[i].4);
         }
-        self.finish_fn_def_record(ctx, fidx, key_id, def_cic_name, full_name, short_name, ptys, ret_ty_cic, def_ty, def_val, is_self_rec);
+        self.finish_fn_def_record(ctx, fidx, key_id, def_cic_name, full_name.clone(), short_name, ptys, ret_ty_cic, def_ty, def_val, is_self_rec)?;
         if gen_binds.is_empty() {
-            self.try_prove_fn_ensures(ctx, srcs, ast, item_id_raw, mem_idx_opt, def_cic_name, param_specs.as_slice(), ret_ty_cic, is_self_rec);
+            let frame = self.ob.enter();
+            let r = self.prove_fn_ensures(ctx, srcs, ast, &full_name, item_id_raw, mem_idx_opt, def_cic_name, param_specs.as_slice(), ret_ty_cic, is_self_rec);
+            self.ob.leave(frame);
+            r?;
+        } else if self.entry_has_ensures(ast, fidx) {
+            return Result::Err(ghost_ensures_err(&full_name, "`ensures` on a generic ghost fn is not verified"));
         }
         Result::Ok(def_cic_name)
     }
 
-    /// Automatically proves and registers `<fn>__ensures` whenever an `open ghost fn` carries
-    /// explicit `ensures` clauses (strictly zero-axiom, proved by `List.rec`/`Nat.rec`/`prove_goal`).
-    fn try_prove_fn_ensures(
+    /// Whether the `fn` behind entry `fidx` has a call, an index, arithmetic or a cast, which owe
+    /// obligations. One holding an `assert`, `calc` or `induction` is refused by the driver.
+    fn entry_owes(&self, ast: &AstArena, fidx: usize) -> bool {
+        let it = &ast.items.as_slice()[(Id::from_raw(self.fns[fidx].item_id)).as_usize()];
+        let sp = match (&it.kind, self.fns[fidx].impl_member_idx) {
+            (ItemKind::Impl(imp), Option::Some(mi)) => imp.members[mi].span,
+            _ => it.span,
+        };
+        let stmts = ast.stmts.as_slice();
+        for i in 0usize..stmts.len() {
+            let s = stmts[i].span;
+            if s.file == sp.file && s.lo >= sp.lo && s.hi <= sp.hi {
+                if let StmtKind::Assert { .. } = &stmts[i].kind { return false; }
+            }
+        }
+        let mut owes = false;
+        let exprs = ast.exprs.as_slice();
+        for i in 0usize..exprs.len() {
+            let e = exprs[i].span;
+            if e.file != sp.file || e.lo < sp.lo || e.hi > sp.hi { continue; }
+            match &exprs[i].kind {
+                ExprKind::Calc { .. } | ExprKind::Induction { .. } => return false,
+                ExprKind::Call { .. } | ExprKind::MethodCall { .. } | ExprKind::Index { .. }
+                | ExprKind::Cast { .. } => owes = true,
+                ExprKind::Unary { op, .. } => {
+                    if let UnOp::Neg = op { owes = true; }
+                }
+                ExprKind::Binary { op, .. } => {
+                    match op {
+                        BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem
+                        | BinOp::Shl | BinOp::Shr => owes = true,
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+        owes
+    }
+
+    /// Whether the `fn` behind entry `fidx` declares an `ensures`, which must then be proved.
+    fn entry_has_ensures(&self, ast: &AstArena, fidx: usize) -> bool {
+        match fn_item_of(&ast.items.as_slice()[(Id::from_raw(self.fns[fidx].item_id)).as_usize()], self.fns[fidx].impl_member_idx) {
+            Option::Some(f) => has_ensures(ast, f),
+            Option::None => false,
+        }
+    }
+
+    /// Lowers the `requires` clauses of `f` in order, the calls in each owing their preconditions
+    /// under the earlier ones, and then its `decreases`, whose calls owe theirs under all of them.
+    /// Assumes the clauses and returns the variable, term and proposition of each.
+    fn lower_fn_pre(
         &mut self,
         ctx: &mut SpecElabCtx,
         srcs: &[String],
         ast: &AstArena,
+        full: &String,
+        f: &FnItem,
+        locals: &mut Vec<AstLocal>,
+    ) -> Result<Vec<(FVarId, TermId, TermId)>, SpecElabErr> with Alloc + div {
+        let mut req_binds = Vec::<(FVarId, TermId, TermId)>::new();
+        for ci in 0u32..f.tail.clauses.len() {
+            let cl = &ast.clauses.as_slice()[(f.tail.clauses.at(ci)).as_usize()];
+            if cl.kind != ClauseKind::Requires { continue; }
+            let p = match self.lower_expr(ctx, srcs, ast, cl.expr, true, Option::Some(ctx.base.prop_ty), locals, Option::None, 36u32) {
+                Result::Ok(p) => p,
+                Result::Err(SpecElabErr::Obligation(m)) => return Result::Err(SpecElabErr::Obligation(m)),
+                Result::Err(_) => return Result::Err(ghost_ensures_err(full, "ghost fn contract clause cannot be expressed")),
+            };
+            let (fh, ht) = ctx.fresh_fvar();
+            req_binds.push((fh, ht, p));
+            self.ob.assume_bound(fh, ht, p);
+        }
+        for ci in 0u32..f.tail.clauses.len() {
+            let cl = &ast.clauses.as_slice()[(f.tail.clauses.at(ci)).as_usize()];
+            if cl.kind != ClauseKind::Decreases { continue; }
+            // The measure may be any number, so its arithmetic owes nothing.
+            let (lenient, proof_steps) = (self.ob.lenient, self.ob.proof_steps);
+            self.ob.lenient = true;
+            self.ob.proof_steps = true;
+            self.ob.calls_only = true;
+            let m = self.lower_expr(ctx, srcs, ast, cl.expr, false, Option::None, locals, Option::None, 36u32);
+            self.ob.lenient = lenient;
+            self.ob.proof_steps = proof_steps;
+            self.ob.calls_only = false;
+            match m {
+                Result::Ok(_) => {}
+                Result::Err(SpecElabErr::Obligation(m)) => return Result::Err(SpecElabErr::Obligation(m)),
+                Result::Err(_) => return Result::Err(ghost_ensures_err(full, "ghost fn `decreases` cannot be expressed")),
+            }
+        }
+        Result::Ok(req_binds)
+    }
+
+    /// Proves the clauses of a ghost `fn`: the preconditions of the calls in its `requires` and
+    /// `decreases`, and `<fn>.ensures` (strictly zero-axiom, by `List.rec`/`Nat.rec`/`prove_goal`).
+    /// A clause that cannot be expressed or proved is an error: nothing else checks it.
+    fn prove_fn_ensures(
+        &mut self,
+        ctx: &mut SpecElabCtx,
+        srcs: &[String],
+        ast: &AstArena,
+        full: &String,
         item_id_raw: u32,
         mem_idx_opt: Option<usize>,
         def_cic_name: NameId,
         param_specs: &[(String, NameId, FVarId, TermId, TermId)],
         ret_ty: TermId,
         is_self_rec: bool,
-    ) with Alloc + div {
-        let it = &ast.items.as_slice()[(Id::from_raw(item_id_raw)).as_usize()];
-        let fn_ref: &FnItem = match (&it.kind, mem_idx_opt) {
-            (ItemKind::Fn(f), Option::None) => f,
-            (ItemKind::Impl(imp), Option::Some(mi)) => match &imp.members[mi].kind {
-                ImplMemberKind::Fn(f) => f,
-                _ => return,
-            },
-            _ => return,
-        };
-        let mut has_ens = false;
-        for ci in 0u32..fn_ref.tail.clauses.len() {
-            if ast.clauses.as_slice()[(fn_ref.tail.clauses.at(ci)).as_usize()].kind == ClauseKind::Ensures {
-                has_ens = true;
-                break;
-            }
-        }
-        if !has_ens {
-            return;
-        }
+    ) -> Result<(), SpecElabErr> with Alloc + div {
+        let Option::Some(fn_ref) = fn_item_of(&ast.items.as_slice()[(Id::from_raw(item_id_raw)).as_usize()], mem_idx_opt) else { return Result::Ok(()); };
+        if fn_ref.tail.clauses.len() == 0u32 { return Result::Ok(()); }
         let ret_name_opt: Option<String> = match &fn_ref.tail.ret {
             Option::Some(RetTypeAst::Named(parts, _)) => {
                 if parts.len() == 1usize { Option::Some(span_to_string(srcs, parts[0usize].name)) } else { Option::None }
@@ -1489,37 +2215,49 @@ impl AstCrateState {
         for pi in 0usize..param_specs.len() {
             let (fv, ft) = ctx.fresh_fvar();
             pbinds.push((param_specs[pi].0.clone(), param_specs[pi].1, fv, ft, param_specs[pi].4));
-            locals.push(AstLocal { name: param_specs[pi].0.clone(), fvar: fv, term: ft, ty: param_specs[pi].4 });
+            locals.push(AstLocal { name: param_specs[pi].0.clone(), fvar: fv, term: ft, ty: param_specs[pi].4, src: self.ix.param_src(srcs, ast, full, pi) });
             st.vars.push(VarBind { fvar: fv, term: ft, ty: param_specs[pi].4 });
             fn_call = ctx.arena.app(fn_call, ft);
         }
         if let Option::Some(rname) = ret_name_opt {
             let (rfv, _) = ctx.fresh_fvar();
-            locals.push(AstLocal { name: rname, fvar: rfv, term: fn_call, ty: ret_ty });
+            locals.push(AstLocal { name: rname, fvar: rfv, term: fn_call, ty: ret_ty, src: self.ix.result_src(srcs, ast, full) });
         }
 
-        let mut req_binds = Vec::<(FVarId, TermId, TermId)>::new();
+        let mut ranges = Vec::<TermId>::new();
+        self.assume_ranges(ctx, srcs, ast, locals.as_slice(), &mut ranges, true);
+        let mut req_binds = self.lower_fn_pre(ctx, srcs, ast, full, fn_ref, &mut locals)?;
+        for i in 0usize..req_binds.len() {
+            ctx.assume_hyp(&mut st, req_binds[i].1, req_binds[i].2, 4u32);
+        }
         let mut ens_props = Vec::<TermId>::new();
         for ci in 0u32..fn_ref.tail.clauses.len() {
             let cl = &ast.clauses.as_slice()[(fn_ref.tail.clauses.at(ci)).as_usize()];
-            if cl.kind == ClauseKind::Requires {
-                match self.lower_expr(ctx, srcs, ast, cl.expr, true, Option::Some(ctx.base.prop_ty), &mut locals, Option::None, 36u32) {
-                    Result::Ok(rp) => {
-                        let (fh, ht) = ctx.fresh_fvar();
-                        req_binds.push((fh, ht, rp));
-                        ctx.assume_hyp(&mut st, ht, rp, 4u32);
-                    }
-                    Result::Err(_) => return,
-                }
-            } else if cl.kind == ClauseKind::Ensures {
-                match self.lower_expr(ctx, srcs, ast, cl.expr, true, Option::Some(ctx.base.prop_ty), &mut locals, Option::None, 36u32) {
-                    Result::Ok(ep) => ens_props.push(ep),
-                    Result::Err(_) => return,
-                }
-            }
+            if cl.kind != ClauseKind::Ensures { continue; }
+            let p = match self.lower_expr(ctx, srcs, ast, cl.expr, true, Option::Some(ctx.base.prop_ty), &mut locals, Option::None, 36u32) {
+                Result::Ok(p) => p,
+                Result::Err(SpecElabErr::Obligation(m)) => return Result::Err(SpecElabErr::Obligation(m)),
+                Result::Err(_) => return Result::Err(ghost_ensures_err(full, "ghost fn contract clause cannot be expressed")),
+            };
+            ens_props.push(p);
+            let _ = self.ob.assume(ctx, p);
         }
         if ens_props.is_empty() {
-            return;
+            // Nothing to conclude, but the kernels still check the preconditions' proofs.
+            if self.ob.pending().is_empty() { return Result::Ok(()); }
+            let mut full_ty = ctx.base.true_ty;
+            let mut pf = ctx.base.true_intro;
+            let mut pi = pbinds.len();
+            while pi > 0usize decreases pi {
+                pi -= 1usize;
+                full_ty = ctx.mk_forall_fv(pbinds[pi].1, BinderInfo::Default, pbinds[pi].4, pbinds[pi].2, full_ty);
+                pf = self.bind_lam(ctx, pbinds[pi].1, pbinds[pi].4, pbinds[pi].2, pf);
+            }
+            let obs = self.ob.pending();
+            pf = wrap_obligations(ctx, obs.as_slice(), pf)?;
+            let wf_nm = ctx.arena.name_str(def_cic_name, "precondition_wf");
+            ctx.record_thm(wf_nm, Vec::new(), full_ty, pf, true);
+            return Result::Ok(());
         }
         let mut goal = ens_props[ens_props.len() - 1usize];
         let mut ei = ens_props.len() - 1usize;
@@ -1587,13 +2325,36 @@ impl AstCrateState {
             }
         }
         if pf_opt.is_none() {
-            if let Result::Ok(p) = ctx.prove_goal(&mut st, goal, 8u32) {
-                pf_opt = Option::Some(p);
-            }
+            // A nested conjunction can exhaust the search depth: then prove each conjunct on its own.
+            let mut st_whole = st.clone_state();
+            pf_opt = match ctx.prove_goal(&mut st_whole, goal, 8u32) {
+                Result::Ok(p) => Option::Some(p),
+                Result::Err(_) => match self.prove_ind_step_conj(ctx, &mut st, goal, Option::None, 24u32) { Result::Ok(p) => Option::Some(p), Result::Err(_) => Option::None },
+            };
         }
-        let mut pf = match pf_opt {
-            Option::Some(p) => p,
-            Option::None => return,
+        if pf_opt.is_none() && !ranges.is_empty() {
+            // The `ensures` may rest on the parameters' ranges: state them as premises.
+            for i in 0usize..ranges.len() {
+                let (fh, ht) = ctx.fresh_fvar();
+                req_binds.push((fh, ht, ranges[i]));
+                ctx.assume_hyp(&mut st, ht, ranges[i], 4u32);
+            }
+            pf_opt = match self.prove_ind_step_conj(ctx, &mut st, goal, Option::None, 24u32) { Result::Ok(p) => Option::Some(p), Result::Err(_) => Option::None };
+        }
+        let Option::Some(mut pf) = pf_opt else {
+            name_locals(ctx, &locals);
+            let mut notes = String::from_str("  in ");
+            let place = ctx.diag.place(full.as_str(), NO_OFFSET);
+            notes.push_str(place.as_str());
+            notes.push_str("\n    goal: ");
+            let text = ctx.goal_text(goal);
+            notes.push_str(text.as_str());
+            notes.push_str("\n");
+            let more = ctx.diag.report(full.as_str());
+            notes.push_str(more.as_str());
+            let mut name = full.clone();
+            name.push_str(".ensures");
+            return Result::Err(SpecElabErr::ProofFailed { law_name: name, detail: String::from_str("unable to prove ghost fn `ensures`"), notes });
         };
         let mut full_ty = goal;
         let mut ri = req_binds.len();
@@ -1606,11 +2367,14 @@ impl AstCrateState {
         while pi > 0usize decreases pi {
             pi -= 1usize;
             full_ty = ctx.mk_forall_fv(pbinds[pi].1, BinderInfo::Default, pbinds[pi].4, pbinds[pi].2, full_ty);
-            pf = ctx.mk_lam_fv(pbinds[pi].1, BinderInfo::Default, pbinds[pi].4, pbinds[pi].2, pf);
+            pf = self.bind_lam(ctx, pbinds[pi].1, pbinds[pi].4, pbinds[pi].2, pf);
         }
+        let obs = self.ob.pending();
+        pf = wrap_obligations(ctx, obs.as_slice(), pf)?;
         let ens_nm = ctx.arena.name_str(def_cic_name, "ensures");
         ctx.record_thm(ens_nm, Vec::new(), full_ty, pf, true);
         ctx.register_fn_ensures(FnEnsuresMeta { fn_cic: def_cic_name, thm_name: ens_nm, thm_ty: full_ty, param_count: pbinds.len(), req_count: req_binds.len() });
+        Result::Ok(())
     }
 
     /// Proves conjunctions / bounded index quantifiers `forall i : Nat, i < Nat.succ bound -> P i`
@@ -1730,121 +2494,6 @@ impl AstCrateState {
         }
     }
 
-    fn block_mentions_fn(&self, srcs: &[String], ast: &AstArena, bid: BlockId, full: &str, short: &str, is_method: bool, self_ty_is_rec: bool, limit: u32) -> bool
-        decreases limit
-    {
-        if limit == 0u32 { return false; }
-        let next = limit - 1u32;
-        let b = (&ast.blocks.as_slice()[(bid).as_usize()]);
-        for i in 0u32..b.stmts.len() {
-            let st = (&ast.stmts.as_slice()[(b.stmts.at(i)).as_usize()]);
-            match &st.kind {
-                StmtKind::Let { init, .. } => {
-                    if self.expr_mentions_fn(srcs, ast, *init, full, short, is_method, self_ty_is_rec, next) { return true; }
-                }
-                StmtKind::Expr { expr, .. } | StmtKind::GhostBlock(expr) | StmtKind::GhostExpr { expr, .. } => {
-                    if self.expr_mentions_fn(srcs, ast, *expr, full, short, is_method, self_ty_is_rec, next) { return true; }
-                }
-                _ => {}
-            }
-        }
-        if let Option::Some(tail) = b.tail {
-            return self.expr_mentions_fn(srcs, ast, tail, full, short, is_method, self_ty_is_rec, next);
-        }
-        false
-    }
-
-    fn expr_mentions_fn(&self, srcs: &[String], ast: &AstArena, eid: ExprId, full: &str, short: &str, is_method: bool, self_ty_is_rec: bool, limit: u32) -> bool
-        decreases limit
-    {
-        if limit == 0u32 { return false; }
-        let next = limit - 1u32;
-        let e = (&ast.exprs.as_slice()[(eid).as_usize()]);
-        match &e.kind {
-            ExprKind::Call { callee, args } => {
-                if let ExprKind::Path(p) = &ast.exprs.as_slice()[(*callee).as_usize()].kind {
-                    let segs = type_path_segs(srcs, p);
-                    let last = if segs.is_empty() { "" } else { segs[segs.len() - 1usize].as_str() };
-                    if !is_method && segs.len() == 1usize && str_eq(last, short) {
-                        return true;
-                    }
-                    if segs.len() >= 2usize {
-                        let mut q = segs[segs.len() - 2usize].clone();
-                        q.push_str("::");
-                        q.push_str(last);
-                        if str_eq(q.as_str(), full) {
-                            return true;
-                        }
-                    }
-                }
-                if self.expr_mentions_fn(srcs, ast, *callee, full, short, is_method, self_ty_is_rec, next) { return true; }
-                for i in 0usize..args.len() {
-                    if self.expr_mentions_fn(srcs, ast, args[i].expr, full, short, is_method, self_ty_is_rec, next) { return true; }
-                }
-                false
-            }
-            ExprKind::MethodCall { receiver, method, args, .. } => {
-                let m = span_to_string(srcs, *method);
-                if is_method && str_eq(m.as_str(), short) {
-                    if self_ty_is_rec {
-                        return true;
-                    }
-                    if let ExprKind::Path(rp) = &ast.exprs.as_slice()[(*receiver).as_usize()].kind {
-                        if str_eq(type_path_last(srcs, rp).as_str(), "self") {
-                            return true;
-                        }
-                    }
-                }
-                if self.expr_mentions_fn(srcs, ast, *receiver, full, short, is_method, self_ty_is_rec, next) { return true; }
-                for i in 0usize..args.len() {
-                    if self.expr_mentions_fn(srcs, ast, args[i].expr, full, short, is_method, self_ty_is_rec, next) { return true; }
-                }
-                false
-            }
-            ExprKind::Binary { lhs, rhs, .. } => {
-                self.expr_mentions_fn(srcs, ast, *lhs, full, short, is_method, self_ty_is_rec, next)
-                    || self.expr_mentions_fn(srcs, ast, *rhs, full, short, is_method, self_ty_is_rec, next)
-            }
-            ExprKind::Unary { operand, .. } | ExprKind::Cast { expr: operand, .. } | ExprKind::Field { base: operand, .. } | ExprKind::TupleIndex { base: operand, .. } => {
-                self.expr_mentions_fn(srcs, ast, *operand, full, short, is_method, self_ty_is_rec, next)
-            }
-            ExprKind::Block(b) => self.block_mentions_fn(srcs, ast, *b, full, short, is_method, self_ty_is_rec, next),
-            ExprKind::If { cond, then_block, else_expr } => {
-                if self.expr_mentions_fn(srcs, ast, *cond, full, short, is_method, self_ty_is_rec, next) { return true; }
-                if self.block_mentions_fn(srcs, ast, *then_block, full, short, is_method, self_ty_is_rec, next) { return true; }
-                if let Option::Some(ee) = else_expr {
-                    return self.expr_mentions_fn(srcs, ast, *ee, full, short, is_method, self_ty_is_rec, next);
-                }
-                false
-            }
-            ExprKind::Match { scrutinee, arms } => {
-                if self.expr_mentions_fn(srcs, ast, *scrutinee, full, short, is_method, self_ty_is_rec, next) { return true; }
-                for i in 0u32..arms.len() {
-                    if let MatchArm::Arm { body: ArmBody::Expr(be), .. } = (&ast.arms.as_slice()[(arms.at(i)).as_usize()]) {
-                        if self.expr_mentions_fn(srcs, ast, *be, full, short, is_method, self_ty_is_rec, next) { return true; }
-                    }
-                }
-                false
-            }
-            ExprKind::Quant { body, .. } => self.block_mentions_fn(srcs, ast, *body, full, short, is_method, self_ty_is_rec, next),
-            ExprKind::StructLit { fields, .. } => {
-                for i in 0usize..fields.len() {
-                    if let FieldInitAst::Field { value: Option::Some(ve), .. } = &fields[i] {
-                        if self.expr_mentions_fn(srcs, ast, *ve, full, short, is_method, self_ty_is_rec, next) { return true; }
-                    }
-                }
-                false
-            }
-            ExprKind::Tuple(args) => {
-                for i in 0usize..args.len() {
-                    if self.expr_mentions_fn(srcs, ast, args[i].expr, full, short, is_method, self_ty_is_rec, next) { return true; }
-                }
-                false
-            }
-            _ => false,
-        }
-    }
-
     /// Lowers a structurally recursive `open ghost fn` via higher-order `Ind.rec`, `List.rec`, or `Nat.rec`.
     fn lower_recursive_fn_body(
         &mut self,
@@ -1857,6 +2506,7 @@ impl AstCrateState {
         param_specs: &[(String, NameId, FVarId, TermId, TermId)],
         ret_ty: TermId,
         as_prop: bool,
+        dec_expr: Option<ExprId>,
     ) -> Result<TermId, SpecElabErr> with Alloc + div {
         let blk = (&ast.blocks.as_slice()[(body_id).as_usize()]);
         let tail_id = match blk.tail {
@@ -1864,7 +2514,22 @@ impl AstCrateState {
             Option::None => return Result::Err(SpecElabErr::UnsupportedExpr(String::from_str("recursive fn missing tail expr"))),
         };
         let tail_expr = (&ast.exprs.as_slice()[(tail_id).as_usize()]);
+        if let ExprKind::Match { arms, .. } = &tail_expr.kind {
+            if let Option::Some(why) = spec_arms_refusal(srcs, ast, *arms) {
+                return Result::Err(SpecElabErr::UnsupportedExpr(why));
+            }
+        }
+        let full_s = String::from_str(full_name);
+        let mut psrcs = Vec::<SrcTy>::with_capacity(param_specs.len());
+        for i in 0usize..param_specs.len() {
+            psrcs.push(self.ix.param_src(srcs, ast, &full_s, i));
+        }
+        // Every branch value must fit the declared result, which recursive calls are trusted to have.
+        let rsrc = self.ix.result_src(srcs, ast, &full_s);
 
+        // Cases 1, 1b and 3 lower the tail alone, so nothing may come before it.
+        let bare = blk.stmts.len() == 0u32;
+        if bare {
         // Case 1: `match rec_param { ... }` -> higher-order `Ind.rec`!
         if let ExprKind::Match { scrutinee, arms } = &tail_expr.kind {
             if let ExprKind::Path(sp) = &ast.exprs.as_slice()[(*scrutinee).as_usize()].kind {
@@ -1909,18 +2574,21 @@ impl AstCrateState {
                             }
                             rec_app = ctx.arena.app(rec_app, motive);
 
+                            let decl = self.ind_decl(ikey);
                             for ci in 0usize..num_ctors {
                                 let mut c_short = String::new();
+                                let mut c_cic = NameId::ANONYMOUS;
                                 let mut c_fields = Vec::<CtorFieldMeta>::new();
                                 let mut c_fnames = Vec::<String>::new();
                                 if let Option::Some(im) = ctx.inducts.get(&ikey) {
                                     c_short = im.ctors[ci].short_name.clone();
+                                    c_cic = im.ctors[ci].cic_name;
                                     for fi in 0usize..im.ctors[ci].fields.len() {
                                         c_fields.push(im.ctors[ci].fields[fi].copy());
                                         c_fnames.push(im.ctors[ci].field_names[fi].clone());
                                     }
                                 }
-                                let (arm_expr, pat_names) = match find_ast_arm(srcs, ast, *arms, c_short.as_str()) {
+                                let (arm_expr, pat_names) = match find_ast_arm(srcs, ast, *arms, c_short.as_str(), c_fnames.as_slice()) {
                                     Option::Some(v) => v,
                                     Option::None => return Result::Err(SpecElabErr::UnsupportedExpr(String::from_str("non-exhaustive match in recursive fn"))),
                                 };
@@ -1928,22 +2596,18 @@ impl AstCrateState {
                                 let mut f_binds = Vec::<(NameId, FVarId, TermId, TermId, String)>::with_capacity(c_fields.len());
                                 for fi in 0usize..c_fields.len() {
                                     let (fv, ft) = ctx.fresh_fvar();
-                                    let vname = if fi < pat_names.len() && !str_eq(pat_names[fi].as_str(), "_") {
-                                        pat_names[fi].clone()
-                                    } else {
-                                        c_fnames[fi].clone()
-                                    };
+                                    let vname = if fi < pat_names.len() { pat_names[fi].clone() } else { String::from_str("_") };
                                     f_binds.push((c_fields[fi].name, fv, ft, c_fields[fi].ty, vname));
                                 }
                                 let mut ih_binds = Vec::<(FVarId, TermId)>::new();
-                                let mut ih_map = Vec::<(String, TermId)>::new();
+                                let mut ih_map = Vec::<(TermId, TermId)>::new();
                                 let mut ih_locals = Vec::<AstLocal>::new();
                                 for fi in 0usize..c_fields.len() {
                                     if c_fields[fi].is_rec {
                                         let (fv_ih, ih_t) = ctx.fresh_fvar();
                                         ih_binds.push((fv_ih, ho_ty));
-                                        ih_map.push((f_binds[fi].4.clone(), ih_t));
-                                        ih_locals.push(AstLocal { name: String::from_str("_ind_ih"), fvar: fv_ih, term: ih_t, ty: ho_ty });
+                                        ih_map.push((f_binds[fi].2, ih_t));
+                                        ih_locals.push(AstLocal { name: String::from_str("_ind_ih"), fvar: fv_ih, term: ih_t, ty: ho_ty, src: SrcTy::Unknown });
                                     }
                                 }
                                 let mut other_binds = Vec::<(NameId, FVarId, TermId, TermId, String)>::new();
@@ -1956,7 +2620,7 @@ impl AstCrateState {
                                         name: f_binds[fi].4.clone(),
                                         fvar: f_binds[fi].1,
                                         term: f_binds[fi].2,
-                                        ty: f_binds[fi].3,
+                                        ty: f_binds[fi].3, src: self.field_src(srcs, ast, decl, c_short.as_str(), fi),
                                     });
                                 }
                                 for oi2 in 0usize..param_specs.len() {
@@ -1967,7 +2631,7 @@ impl AstCrateState {
                                             name: param_specs[oi2].0.clone(),
                                             fvar: fv_o,
                                             term: o_t,
-                                            ty: param_specs[oi2].4,
+                                            ty: param_specs[oi2].4, src: psrcs[oi2],
                                         });
                                     }
                                 }
@@ -1980,22 +2644,39 @@ impl AstCrateState {
                                     list_rec: Option::None,
                                     nat_rec: Option::None,
                                     fuel_rec: Option::None,
+                                    measure: Option::None,
                                 };
+                                // `requires` holds on this arm, with the matched parameter replaced by the constructor.
+                                let mut cval = ctx.arena.const_term(c_cic, &[]);
+                                for pi in 0usize..num_params {
+                                    if pi < sargs.len() {
+                                        cval = ctx.arena.app(cval, sargs[pi]);
+                                    }
+                                }
+                                for fi in 0usize..f_binds.len() {
+                                    cval = ctx.arena.app(cval, f_binds[fi].2);
+                                }
+                                let (dfv, _) = ctx.fresh_fvar();
+                                locs.push(AstLocal { name: param_specs[rec_pidx].0.clone(), fvar: dfv, term: cval, ty: scrut_ty, src: psrcs[rec_pidx] });
+                                let hm = self.assume_pre(ctx, srcs, ast, &full_s, &mut locs);
+                                let _ = locs.pop();
+                                self.ob.expect(rsrc, SrcTy::Unknown);
                                 let mut minor = self.lower_expr(ctx, srcs, ast, arm_expr, as_prop, Option::Some(ret_ty), &mut locs, Option::Some(&rctx), 44u32)?;
+                                self.ob.pop_hyps(hm);
                                 let mut oi3 = other_binds.len();
                                 while oi3 > 0usize decreases oi3 {
                                     oi3 -= 1usize;
-                                    minor = ctx.mk_lam_fv(other_binds[oi3].0, BinderInfo::Default, other_binds[oi3].3, other_binds[oi3].1, minor);
+                                    minor = self.bind_lam(ctx, other_binds[oi3].0, other_binds[oi3].3, other_binds[oi3].1, minor);
                                 }
                                 let mut ii = ih_binds.len();
                                 while ii > 0usize decreases ii {
                                     ii -= 1usize;
-                                    minor = ctx.mk_lam_fv(ctx.base.nm_ih, BinderInfo::Default, ih_binds[ii].1, ih_binds[ii].0, minor);
+                                    minor = self.bind_lam(ctx, ctx.base.nm_ih, ih_binds[ii].1, ih_binds[ii].0, minor);
                                 }
                                 let mut fi2 = f_binds.len();
                                 while fi2 > 0usize decreases fi2 {
                                     fi2 -= 1usize;
-                                    minor = ctx.mk_lam_fv(f_binds[fi2].0, BinderInfo::Default, f_binds[fi2].3, f_binds[fi2].1, minor);
+                                    minor = self.bind_lam(ctx, f_binds[fi2].0, f_binds[fi2].3, f_binds[fi2].1, minor);
                                 }
                                 rec_app = ctx.arena.app(rec_app, minor);
                             }
@@ -2043,6 +2724,7 @@ impl AstCrateState {
                                     {
                                         let k0 = *k0_r;
                                         let k1 = *k1_r;
+                                        let (d0, d1) = (self.ind_decl(k0), self.ind_decl(k1));
                                         let mut r0_nm = NameId::ANONYMOUS;
                                         let mut np0: usize = 0usize;
                                         let mut nc0: usize = 0usize;
@@ -2110,26 +2792,23 @@ impl AstCrateState {
                                             for c1 in 0usize..nc1 {
                                                 let mut s1 = String::new();
                                                 let mut f1 = Vec::<CtorFieldMeta>::new();
+                                                let mut fn1 = Vec::<String>::new();
                                                 if let Option::Some(im) = ctx.inducts.get(&k1) {
                                                     s1 = im.ctors[c1].short_name.clone();
-                                                    for fi in 0usize..im.ctors[c1].fields.len() { f1.push(im.ctors[c1].fields[fi].copy()); }
+                                                    for fi in 0usize..im.ctors[c1].fields.len() { f1.push(im.ctors[c1].fields[fi].copy()); fn1.push(im.ctors[c1].field_names[fi].clone()); }
                                                 }
-                                                let (arm_e, p0_names, p1_names) = match find_ast_tuple2_arm(srcs, ast, *arms, s0.as_str(), s1.as_str()) {
+                                                let (arm_e, p0_names, p1_names) = match find_ast_tuple2_arm(srcs, ast, *arms, s0.as_str(), s1.as_str(), fn0.as_slice(), fn1.as_slice()) {
                                                     Option::Some(v) => v,
                                                     Option::None => return Result::Err(SpecElabErr::UnsupportedExpr(String::from_str("non-exhaustive tuple match in recursive fn"))),
                                                 };
                                                 let mut locs = Vec::<AstLocal>::new();
-                                                let mut ih_map = Vec::<(String, TermId)>::new();
+                                                let mut ih_map = Vec::<(TermId, TermId)>::new();
                                                 for fi in 0usize..fb0.len() {
-                                                    let vn = if fi < p0_names.len() && !str_eq(p0_names[fi].as_str(), "_") {
-                                                        p0_names[fi].clone()
-                                                    } else {
-                                                        fn0[fi].clone()
-                                                    };
-                                                    locs.push(AstLocal { name: vn.clone(), fvar: fb0[fi].1, term: fb0[fi].2, ty: fb0[fi].3 });
+                                                    let vn = if fi < p0_names.len() { p0_names[fi].clone() } else { String::from_str("_") };
+                                                    locs.push(AstLocal { name: vn.clone(), fvar: fb0[fi].1, term: fb0[fi].2, ty: fb0[fi].3, src: self.field_src(srcs, ast, d0, s0.as_str(), fi) });
                                                     for k in 0usize..ih_by_fidx.len() {
                                                         if ih_by_fidx[k].0 == fi {
-                                                            ih_map.push((vn.clone(), ih_by_fidx[k].1));
+                                                            ih_map.push((fb0[fi].2, ih_by_fidx[k].1));
                                                         }
                                                     }
                                                 }
@@ -2139,7 +2818,7 @@ impl AstCrateState {
                                                         name: param_specs[idx_o].0.clone(),
                                                         fvar: other_binds[oi2].2,
                                                         term: other_binds[oi2].3,
-                                                        ty: other_binds[oi2].4,
+                                                        ty: other_binds[oi2].4, src: psrcs[idx_o],
                                                     });
                                                 }
                                                 let mut fb1 = Vec::<(NameId, FVarId, TermId, TermId)>::with_capacity(f1.len());
@@ -2147,7 +2826,7 @@ impl AstCrateState {
                                                     let (fv, ft) = ctx.fresh_fvar();
                                                     fb1.push((f1[fi].name, fv, ft, f1[fi].ty));
                                                     if fi < p1_names.len() && !str_eq(p1_names[fi].as_str(), "_") {
-                                                        locs.push(AstLocal { name: p1_names[fi].clone(), fvar: fv, term: ft, ty: f1[fi].ty });
+                                                        locs.push(AstLocal { name: p1_names[fi].clone(), fvar: fv, term: ft, ty: f1[fi].ty, src: self.field_src(srcs, ast, d1, s1.as_str(), fi) });
                                                     }
                                                 }
                                                 let rctx = AstRecCtx {
@@ -2159,8 +2838,12 @@ impl AstCrateState {
                                                     list_rec: Option::None,
                                                     nat_rec: Option::None,
                                                     fuel_rec: Option::None,
+                                                    measure: Option::None,
                                                 };
+                                                let hm = self.assume_pre(ctx, srcs, ast, &full_s, &mut locs);
+                                                self.ob.expect(rsrc, SrcTy::Unknown);
                                                 let mut body = self.lower_expr(ctx, srcs, ast, arm_e, as_prop, Option::Some(ret_ty), &mut locs, Option::Some(&rctx), 44u32)?;
+                                                self.ob.pop_hyps(hm);
                                                 for fi in 0usize..f1.len() {
                                                     if f1[fi].is_rec {
                                                         let (fih, _) = ctx.fresh_fvar();
@@ -2170,7 +2853,7 @@ impl AstCrateState {
                                                 let mut fi2 = fb1.len();
                                                 while fi2 > 0usize decreases fi2 {
                                                     fi2 -= 1usize;
-                                                    body = ctx.mk_lam_fv(fb1[fi2].0, BinderInfo::Default, fb1[fi2].3, fb1[fi2].1, body);
+                                                    body = self.bind_lam(ctx, fb1[fi2].0, fb1[fi2].3, fb1[fi2].1, body);
                                                 }
                                                 inner = ctx.arena.app(inner, body);
                                             }
@@ -2178,17 +2861,17 @@ impl AstCrateState {
                                             let mut oi3 = other_binds.len();
                                             while oi3 > 0usize decreases oi3 {
                                                 oi3 -= 1usize;
-                                                m0 = ctx.mk_lam_fv(other_binds[oi3].1, BinderInfo::Default, other_binds[oi3].4, other_binds[oi3].2, m0);
+                                                m0 = self.bind_lam(ctx, other_binds[oi3].1, other_binds[oi3].4, other_binds[oi3].2, m0);
                                             }
                                             let mut ii = ih_binds.len();
                                             while ii > 0usize decreases ii {
                                                 ii -= 1usize;
-                                                m0 = ctx.mk_lam_fv(ctx.base.nm_ih, BinderInfo::Default, ih_binds[ii].1, ih_binds[ii].0, m0);
+                                                m0 = self.bind_lam(ctx, ctx.base.nm_ih, ih_binds[ii].1, ih_binds[ii].0, m0);
                                             }
                                             let mut fi2 = fb0.len();
                                             while fi2 > 0usize decreases fi2 {
                                                 fi2 -= 1usize;
-                                                m0 = ctx.mk_lam_fv(fb0[fi2].0, BinderInfo::Default, fb0[fi2].3, fb0[fi2].1, m0);
+                                                m0 = self.bind_lam(ctx, fb0[fi2].0, fb0[fi2].3, fb0[fi2].1, m0);
                                             }
                                             outer = ctx.arena.app(outer, m0);
                                         }
@@ -2206,6 +2889,8 @@ impl AstCrateState {
             }
         }
 
+        }
+
         // Case 2: General `List` structural recursion on any `List α` parameter `p`!
         let mut last_list_err: Option<SpecElabErr> = Option::None;
         for pi in 0usize..param_specs.len() {
@@ -2218,8 +2903,8 @@ impl AstCrateState {
                 let mot = ctx.mk_lam_fv(ctx.base.nm_t, BinderInfo::Default, list_ty, fm, ho_ty);
                 let nil_val = ctx.arena.app(ctx.base.list_nil_0, elem_ty);
                 let mut nil_locs = Vec::<AstLocal>::new();
-                nil_locs.push(AstLocal { name: param_specs[pi].0.clone(), fvar: fm, term: nil_val, ty: list_ty });
-                let nil_other = rec_push_other_params(ctx, param_specs, Option::Some(pi), &mut nil_locs);
+                nil_locs.push(AstLocal { name: param_specs[pi].0.clone(), fvar: fm, term: nil_val, ty: list_ty, src: psrcs[pi] });
+                let nil_other = rec_push_other_params(ctx, param_specs, psrcs.as_slice(), Option::Some(pi), &mut nil_locs);
                 let nil_rctx = AstRecCtx {
                     fn_full_name: String::from_str(full_name),
                     fn_short_name: String::from_str(short_name),
@@ -2229,23 +2914,33 @@ impl AstCrateState {
                     list_rec: Option::Some((param_specs[pi].0.clone(), nil_val, nil_val, elem_ty, nil_val, true)),
                     nat_rec: Option::None,
                     fuel_rec: Option::None,
+                    measure: Option::None,
                 };
+                let snap = self.ob.snapshot();
+                let hn = self.assume_pre(ctx, srcs, ast, &full_s, &mut nil_locs);
+                self.ob.expect(rsrc, SrcTy::Unknown);
                 match self.lower_block_expr(ctx, srcs, ast, body_id, as_prop, Option::Some(ret_ty), &mut nil_locs, Option::Some(&nil_rctx), 44u32) {
                     Result::Err(e) => {
+                        self.ob.restore(snap);
                         last_list_err = Option::Some(e);
                     }
                     Result::Ok(nil_br_raw) => {
-                        let nil_br = rec_wrap_other_lams(ctx, nil_other.as_slice(), nil_br_raw);
+                        self.ob.pop_hyps(hn);
+                        let nil_br = rec_wrap_other_lams(&mut self.ob, ctx, nil_other.as_slice(), nil_br_raw);
                         let (fh, h_t) = ctx.fresh_fvar();
                         let (ft, tl_t) = ctx.fresh_fvar();
                         let (fih, ih_t) = ctx.fresh_fvar();
                         let cons_val = ctx.mk_app3(ctx.base.list_cons_0, elem_ty, h_t, tl_t);
                         let mut cons_locs = Vec::<AstLocal>::new();
-                        cons_locs.push(AstLocal { name: String::from_str("_list_h"), fvar: fh, term: h_t, ty: elem_ty });
-                        cons_locs.push(AstLocal { name: String::from_str("_list_tl"), fvar: ft, term: tl_t, ty: list_ty });
-                        cons_locs.push(AstLocal { name: String::from_str("_list_ih"), fvar: fih, term: ih_t, ty: ho_ty });
-                        cons_locs.push(AstLocal { name: param_specs[pi].0.clone(), fvar: ft, term: cons_val, ty: list_ty });
-                        let cons_other = rec_push_other_params(ctx, param_specs, Option::Some(pi), &mut cons_locs);
+                        let hsrc = match psrcs[pi] {
+                            SrcTy::Seq(t, _) => self.type_src(srcs, ast, t, nil_locs.as_slice()),
+                            _ => SrcTy::Unknown,
+                        };
+                        cons_locs.push(AstLocal { name: String::from_str("_list_h"), fvar: fh, term: h_t, ty: elem_ty, src: hsrc });
+                        cons_locs.push(AstLocal { name: String::from_str("_list_tl"), fvar: ft, term: tl_t, ty: list_ty, src: psrcs[pi] });
+                        cons_locs.push(AstLocal { name: String::from_str("_list_ih"), fvar: fih, term: ih_t, ty: ho_ty, src: SrcTy::Unknown });
+                        cons_locs.push(AstLocal { name: param_specs[pi].0.clone(), fvar: ft, term: cons_val, ty: list_ty, src: psrcs[pi] });
+                        let cons_other = rec_push_other_params(ctx, param_specs, psrcs.as_slice(), Option::Some(pi), &mut cons_locs);
                         let cons_rctx = AstRecCtx {
                             fn_full_name: String::from_str(full_name),
                             fn_short_name: String::from_str(short_name),
@@ -2255,16 +2950,21 @@ impl AstCrateState {
                             list_rec: Option::Some((param_specs[pi].0.clone(), h_t, tl_t, elem_ty, ih_t, false)),
                             nat_rec: Option::None,
                             fuel_rec: Option::None,
+                            measure: Option::None,
                         };
+                        let hc = self.assume_pre(ctx, srcs, ast, &full_s, &mut cons_locs);
+                        self.ob.expect(rsrc, SrcTy::Unknown);
                         match self.lower_block_expr(ctx, srcs, ast, body_id, as_prop, Option::Some(ret_ty), &mut cons_locs, Option::Some(&cons_rctx), 44u32) {
                             Result::Err(e) => {
+                                self.ob.restore(snap);
                                 last_list_err = Option::Some(e);
                             }
                             Result::Ok(cons_br_raw) => {
-                                let mut cons_br = rec_wrap_other_lams(ctx, cons_other.as_slice(), cons_br_raw);
-                                cons_br = ctx.mk_lam_fv(ctx.base.nm_ih, BinderInfo::Default, ho_ty, fih, cons_br);
-                                cons_br = ctx.mk_lam_fv(ctx.base.nm_t, BinderInfo::Default, list_ty, ft, cons_br);
-                                cons_br = ctx.mk_lam_fv(ctx.base.nm_x, BinderInfo::Default, elem_ty, fh, cons_br);
+                                self.ob.pop_hyps(hc);
+                                let mut cons_br = rec_wrap_other_lams(&mut self.ob, ctx, cons_other.as_slice(), cons_br_raw);
+                                cons_br = self.bind_lam(ctx, ctx.base.nm_ih, ho_ty, fih, cons_br);
+                                cons_br = self.bind_lam(ctx, ctx.base.nm_t, list_ty, ft, cons_br);
+                                cons_br = self.bind_lam(ctx, ctx.base.nm_x, elem_ty, fh, cons_br);
                                 let res = ctx.mk_app5(ctx.base.list_rec_1_0, elem_ty, mot, nil_br, cons_br, param_specs[pi].3);
                                 return Result::Ok(rec_apply_other_args(ctx, param_specs, Option::Some(pi), res));
                             }
@@ -2278,10 +2978,10 @@ impl AstCrateState {
         if let ExprKind::If { cond, then_block, else_expr: Option::Some(else_eid) } = &tail_expr.kind {
             if let ExprKind::Binary { op: BinOp::Eq, lhs, rhs } = &ast.exprs.as_slice()[(*cond).as_usize()].kind {
                 let rhs_is_zero = match &ast.exprs.as_slice()[(*rhs).as_usize()].kind {
-                    ExprKind::Lit(LitAst::Int { neg: false, data }) => parse_int_lit_u64(srcs, *data) == 0u64,
+                    ExprKind::Lit(LitAst::Int { neg: false, data }) => lit_is(srcs, *data, 0u64),
                     _ => false,
                 };
-                if rhs_is_zero {
+                if rhs_is_zero && bare {
                     // Check `k == 0` where `k` is a `Nat` parameter.
                     if let ExprKind::Path(kp) = &ast.exprs.as_slice()[(*lhs).as_usize()].kind {
                         let kname = type_path_last(srcs, kp);
@@ -2292,18 +2992,21 @@ impl AstCrateState {
                                 let (fm, _) = ctx.fresh_fvar();
                                 let mot = ctx.mk_lam_fv(ctx.base.nm_x, BinderInfo::Default, nat, fm, ho_ty);
                                 let mut z_locs = Vec::<AstLocal>::new();
-                                z_locs.push(AstLocal { name: param_specs[pi].0.clone(), fvar: fm, term: ctx.arena.nat_lit(0u64), ty: nat });
-                                let z_other = rec_push_other_params(ctx, param_specs, Option::Some(pi), &mut z_locs);
+                                z_locs.push(AstLocal { name: param_specs[pi].0.clone(), fvar: fm, term: ctx.arena.nat_lit(0u64), ty: nat, src: psrcs[pi] });
+                                let z_other = rec_push_other_params(ctx, param_specs, psrcs.as_slice(), Option::Some(pi), &mut z_locs);
+                                let hz = self.assume_pre(ctx, srcs, ast, &full_s, &mut z_locs);
+                                self.ob.expect(rsrc, SrcTy::Unknown);
                                 let z_br_raw = self.lower_block_expr(ctx, srcs, ast, *then_block, as_prop, Option::Some(ret_ty), &mut z_locs, Option::None, 44u32)?;
-                                let z_br = rec_wrap_other_lams(ctx, z_other.as_slice(), z_br_raw);
+                                self.ob.pop_hyps(hz);
+                                let z_br = rec_wrap_other_lams(&mut self.ob, ctx, z_other.as_slice(), z_br_raw);
                                 let (fk, k_t) = ctx.fresh_fvar();
                                 let (fih, ih_t) = ctx.fresh_fvar();
                                 let sk_t = ctx.arena.app(ctx.base.nat_succ, k_t);
                                 let mut s_locs = Vec::<AstLocal>::new();
-                                s_locs.push(AstLocal { name: String::from_str("_nat_k"), fvar: fk, term: k_t, ty: nat });
-                                s_locs.push(AstLocal { name: String::from_str("_nat_ih"), fvar: fih, term: ih_t, ty: ho_ty });
-                                s_locs.push(AstLocal { name: param_specs[pi].0.clone(), fvar: fk, term: sk_t, ty: nat });
-                                let s_other = rec_push_other_params(ctx, param_specs, Option::Some(pi), &mut s_locs);
+                                s_locs.push(AstLocal { name: String::from_str("_nat_k"), fvar: fk, term: k_t, ty: nat, src: SrcTy::Nat });
+                                s_locs.push(AstLocal { name: String::from_str("_nat_ih"), fvar: fih, term: ih_t, ty: ho_ty, src: SrcTy::Unknown });
+                                s_locs.push(AstLocal { name: param_specs[pi].0.clone(), fvar: fk, term: sk_t, ty: nat, src: psrcs[pi] });
+                                let s_other = rec_push_other_params(ctx, param_specs, psrcs.as_slice(), Option::Some(pi), &mut s_locs);
                                 let rctx = AstRecCtx {
                                     fn_full_name: String::from_str(full_name),
                                     fn_short_name: String::from_str(short_name),
@@ -2313,11 +3016,15 @@ impl AstCrateState {
                                     list_rec: Option::None,
                                     nat_rec: Option::Some((param_specs[pi].0.clone(), k_t, ih_t, false)),
                                     fuel_rec: Option::None,
+                                    measure: Option::None,
                                 };
+                                let hs = self.assume_pre(ctx, srcs, ast, &full_s, &mut s_locs);
+                                self.ob.expect(rsrc, SrcTy::Unknown);
                                 let s_br_raw = self.lower_expr(ctx, srcs, ast, *else_eid, as_prop, Option::Some(ret_ty), &mut s_locs, Option::Some(&rctx), 44u32)?;
-                                let mut s_br = rec_wrap_other_lams(ctx, s_other.as_slice(), s_br_raw);
-                                s_br = ctx.mk_lam_fv(ctx.base.nm_ih, BinderInfo::Default, ho_ty, fih, s_br);
-                                s_br = ctx.mk_lam_fv(ctx.base.nm_x, BinderInfo::Default, nat, fk, s_br);
+                                self.ob.pop_hyps(hs);
+                                let mut s_br = rec_wrap_other_lams(&mut self.ob, ctx, s_other.as_slice(), s_br_raw);
+                                s_br = self.bind_lam(ctx, ctx.base.nm_ih, ho_ty, fih, s_br);
+                                s_br = self.bind_lam(ctx, ctx.base.nm_x, nat, fk, s_br);
                                 let res = ctx.mk_app4(ctx.base.nat_rec_1, mot, z_br, s_br, param_specs[pi].3);
                                 return Result::Ok(rec_apply_other_args(ctx, param_specs, Option::Some(pi), res));
                             }
@@ -2332,12 +3039,34 @@ impl AstCrateState {
         {
             let nat = ctx.base.nat_ty;
             let mut fuel_t_opt: Option<TermId> = Option::None;
-            // Prefer the last `Nat` parameter (e.g. `denote_level(nodes, id)`), else sum of all `List` parameter lengths!
+            // The measure is the `decreases` expression where there is one.
+            let mut meas_opt: Option<TermId> = Option::None;
+            if let Option::Some(d) = dec_expr {
+                let mut d_locs = Vec::<AstLocal>::with_capacity(param_specs.len());
+                for i in 0usize..param_specs.len() {
+                    d_locs.push(AstLocal { name: param_specs[i].0.clone(), fvar: param_specs[i].2, term: param_specs[i].3, ty: param_specs[i].4, src: psrcs[i] });
+                }
+                // Any natural number will do: the calls are what must be shown to lower it.
+                let (lenient, proof_steps) = (self.ob.lenient, self.ob.proof_steps);
+                self.ob.lenient = true;
+                self.ob.proof_steps = true;
+                let m = self.lower_expr(ctx, srcs, ast, d, false, Option::Some(nat), &mut d_locs, Option::None, 44u32);
+                self.ob.lenient = lenient;
+                self.ob.proof_steps = proof_steps;
+                let mt = m?;
+                if self.infer_ast_term_ty(ctx, mt, d_locs.as_slice()) != nat {
+                    return Result::Err(SpecElabErr::Obligation(String::from_str("a recursive ghost fn needs a `decreases` that is a natural number")));
+                }
+                meas_opt = Option::Some(mt);
+                fuel_t_opt = Option::Some(ctx.mk_app2(ctx.base.nat_add, ctx.arena.nat_lit(1u64), mt));
+            }
+            // Else the last `Nat` parameter (e.g. `denote_level(nodes, id)`), else sum of all `List` parameter lengths!
             // Use `Nat.add 1 p` (not `Nat.succ p`) so symbolic `p` stays compact in WHNF while concrete `p` evaluates in O(1)!
             let mut pi = param_specs.len();
-            while pi > 0usize decreases pi {
+            while meas_opt.is_none() && pi > 0usize decreases pi {
                 pi -= 1usize;
                 if param_specs[pi].4 == nat {
+                    meas_opt = Option::Some(param_specs[pi].3);
                     fuel_t_opt = Option::Some(ctx.mk_app2(ctx.base.nat_add, ctx.arena.nat_lit(1u64), param_specs[pi].3));
                     break;
                 }
@@ -2356,6 +3085,7 @@ impl AstCrateState {
                     }
                 }
                 if let Option::Some(s) = sum_opt {
+                    meas_opt = Option::Some(s);
                     fuel_t_opt = Option::Some(ctx.mk_app2(ctx.base.nat_add, ctx.arena.nat_lit(1u64), s));
                 }
             }
@@ -2374,9 +3104,21 @@ impl AstCrateState {
                     let (ffuel, fuel_fv_t) = ctx.fresh_fvar();
                     let (fih, ih_t) = ctx.fresh_fvar();
                     let mut s_locs = Vec::<AstLocal>::with_capacity(param_specs.len() + 2usize);
-                    s_locs.push(AstLocal { name: String::from_str("_fuel"), fvar: ffuel, term: fuel_fv_t, ty: nat });
-                    s_locs.push(AstLocal { name: String::from_str("_fuel_ih"), fvar: fih, term: ih_t, ty: ho_ty });
-                    let s_params = rec_push_other_params(ctx, param_specs, Option::None, &mut s_locs);
+                    s_locs.push(AstLocal { name: String::from_str("_fuel"), fvar: ffuel, term: fuel_fv_t, ty: nat, src: SrcTy::Unknown });
+                    s_locs.push(AstLocal { name: String::from_str("_fuel_ih"), fvar: fih, term: ih_t, ty: ho_ty, src: SrcTy::Unknown });
+                    let s_params = rec_push_other_params(ctx, param_specs, psrcs.as_slice(), Option::None, &mut s_locs);
+                    let measure = match meas_opt {
+                        Option::Some(m) => {
+                            let mut here = m;
+                            let mut fvs = Vec::<FVarId>::with_capacity(param_specs.len());
+                            for i in 0usize..param_specs.len() {
+                                here = ctx.subst_fvar(here, param_specs[i].2, s_locs[i + 2usize].term);
+                                fvs.push(param_specs[i].2);
+                            }
+                            Option::Some((here, m, fvs))
+                        }
+                        Option::None => Option::None,
+                    };
                     let rctx = AstRecCtx {
                         fn_full_name: String::from_str(full_name),
                         fn_short_name: String::from_str(short_name),
@@ -2386,13 +3128,22 @@ impl AstCrateState {
                         list_rec: Option::None,
                         nat_rec: Option::None,
                         fuel_rec: Option::Some(ih_t),
+                        measure,
                     };
-                    if let Result::Ok(s_br_raw) = self.lower_block_expr(ctx, srcs, ast, body_id, as_prop, Option::Some(ret_ty), &mut s_locs, Option::Some(&rctx), 44u32) {
-                        let mut s_br = rec_wrap_other_lams(ctx, s_params.as_slice(), s_br_raw);
-                        s_br = ctx.mk_lam_fv(ctx.base.nm_ih, BinderInfo::Default, ho_ty, fih, s_br);
-                        s_br = ctx.mk_lam_fv(ctx.base.nm_x, BinderInfo::Default, nat, ffuel, s_br);
-                        let res = ctx.mk_app4(ctx.base.nat_rec_1, mot, z_br, s_br, fuel_t);
-                        return Result::Ok(rec_apply_other_args(ctx, param_specs, Option::None, res));
+                    let snap = self.ob.snapshot();
+                    let hs = self.assume_pre(ctx, srcs, ast, &full_s, &mut s_locs);
+                    self.ob.expect(rsrc, SrcTy::Unknown);
+                    match self.lower_block_expr(ctx, srcs, ast, body_id, as_prop, Option::Some(ret_ty), &mut s_locs, Option::Some(&rctx), 44u32) {
+                        Result::Ok(s_br_raw) => {
+                            self.ob.pop_hyps(hs);
+                            let mut s_br = rec_wrap_other_lams(&mut self.ob, ctx, s_params.as_slice(), s_br_raw);
+                            s_br = self.bind_lam(ctx, ctx.base.nm_ih, ho_ty, fih, s_br);
+                            s_br = self.bind_lam(ctx, ctx.base.nm_x, nat, ffuel, s_br);
+                            let res = ctx.mk_app4(ctx.base.nat_rec_1, mot, z_br, s_br, fuel_t);
+                            return Result::Ok(rec_apply_other_args(ctx, param_specs, Option::None, res));
+                        }
+                        Result::Err(SpecElabErr::Obligation(m)) => return Result::Err(SpecElabErr::Obligation(m)),
+                        Result::Err(_) => self.ob.restore(snap),
                     }
                 }
             }
@@ -2411,189 +3162,149 @@ impl AstCrateState {
     fn infer_ast_term_ty(&mut self, ctx: &mut SpecElabCtx, t: TermId, locals: &[AstLocal]) -> TermId with Alloc + div {
         let mut vars = Vec::<VarBind>::with_capacity(locals.len());
         for i in 0usize..locals.len() {
-            if locals[i].term == t {
-                return locals[i].ty;
-            }
             vars.push(VarBind { fvar: locals[i].fvar, term: locals[i].term, ty: locals[i].ty });
         }
-        if let TermNode::Proj { struct_name, field_idx, expr } = ctx.arena.term_node(t) {
-            if ctx.helpers.prod_emitted && struct_name == ctx.helpers.prod_name {
-                let sty = self.infer_ast_term_ty(ctx, expr, locals);
-                let (_, sa) = ctx.unfold_app_head(sty);
-                if sa.len() == 2usize {
-                    return if field_idx == 0u32 { sa[0usize] } else { sa[1usize] };
-                }
-            }
-            if let Option::Some(ik) = ctx.induct_by_cic_name.get(&struct_name.index()) {
-                if let Option::Some(im) = ctx.inducts.get(ik) {
-                    if !im.ctors.is_empty() && (field_idx as usize) < im.ctors[0usize].fields.len() {
-                        return im.ctors[0usize].fields[field_idx as usize].ty;
-                    }
-                }
-            }
-        }
-        let (head, args) = ctx.unfold_app_head(t);
-        if let TermNode::Const { name, .. } = ctx.arena.term_node(head) {
-            if ctx.helpers.list_helpers_emitted {
-                if name == ctx.helpers.list_len_name {
-                    return ctx.base.nat_ty;
-                }
-                if name == ctx.helpers.list_get_name && args.len() >= 1usize {
-                    return args[0usize];
-                }
-                if (name == ctx.helpers.list_tail_name || name == ctx.helpers.list_snoc_name
-                    || name == ctx.helpers.list_drop_name || name == ctx.helpers.list_take_name)
-                    && args.len() >= 1usize
-                {
-                    return ctx.arena.app(ctx.base.list_0, args[0usize]);
-                }
-                if name == ctx.helpers.list_map_name && args.len() >= 2usize {
-                    return ctx.arena.app(ctx.base.list_0, args[1usize]);
-                }
-                if name == ctx.helpers.list_foldl_name && args.len() >= 2usize {
-                    return args[1usize];
-                }
-            }
-            if head == ctx.base.list_nil_0 && args.len() >= 1usize {
-                return ctx.arena.app(ctx.base.list_0, args[0usize]);
-            }
-            if head == ctx.base.list_cons_0 && args.len() >= 1usize {
-                return ctx.arena.app(ctx.base.list_0, args[0usize]);
-            }
-            if head == ctx.base.list_append_0 && args.len() >= 1usize {
-                return ctx.arena.app(ctx.base.list_0, args[0usize]);
-            }
-            if name == ctx.base.nm_ite && args.len() >= 1usize {
-                return args[0usize];
-            }
-            if ctx.helpers.opt_emitted {
-                if (name == ctx.helpers.opt_none_name || name == ctx.helpers.opt_some_name) && args.len() >= 1usize {
-                    return ctx.arena.app(ctx.helpers.opt_0, args[0usize]);
-                }
-            }
-            if ctx.helpers.prod_emitted && name == ctx.helpers.prod_mk_name && args.len() >= 2usize {
-                return ctx.mk_app2(ctx.helpers.prod_0_0, args[0usize], args[1usize]);
-            }
-            if name == ctx.base.nm_int_of_nat || name == ctx.base.nm_int_neg_succ
-                || name == ctx.base.nm_int_neg || name == ctx.base.nm_int_neg_of_nat
-                || name == ctx.base.nm_int_sub_nat_nat
-            {
-                return ctx.base.int_ty;
-            }
-            if name == ctx.base.nm_int_nat_abs {
-                return ctx.base.nat_ty;
-            }
-            if ctx.helpers.int_arith_emitted {
-                if name == ctx.helpers.int_add_name || name == ctx.helpers.int_sub_name || name == ctx.helpers.int_mul_name {
-                    return ctx.base.int_ty;
-                }
-                if name == ctx.helpers.int_le_name || name == ctx.helpers.int_lt_name {
-                    return ctx.base.prop_ty;
-                }
-            }
-        }
-        // Check function application `f x` where `f : K -> Option V` (Map::lookup) or `T -> Prop` (Set::contains).
-        if let TermNode::App { fun, .. } = ctx.arena.term_node(t) {
-            let fty = self.infer_ast_term_ty(ctx, fun, locals);
-            if let TermNode::ForallE { body, .. } = ctx.arena.term_node(fty) {
-                if ctx.arena.loose_bvar_bound(body) == 0u32 {
-                    return body;
-                }
-            }
-        }
-        ctx.infer_cic_ty(t, vars.as_slice())
+        term_ty(ctx, t, vars.as_slice())
     }
 
-    fn lower_block_expr(
+    /// Source type of `eid` under the source types of `locals`.
+    fn src_ty(&self, srcs: &[String], ast: &AstArena, eid: ExprId, locals: &[AstLocal]) -> SrcTy with Alloc + div {
+        let mut env = src_env(locals);
+        self.ix.expr_src(srcs, ast, eid, &mut env, src_self(locals), 32u32)
+    }
+
+    fn type_src(&self, srcs: &[String], ast: &AstArena, tid: TypeId, locals: &[AstLocal]) -> SrcTy with Alloc + div {
+        self.ix.src_of_type(srcs, ast, tid, src_self(locals), 32u32)
+    }
+
+    /// Source declaration behind the emitted inductive `ikey`.
+    fn ind_decl(&self, ikey: u32) -> Option<usize> with Alloc {
+        for t in 0usize..self.types.len() {
+            if self.types[t].key_id == ikey {
+                return self.ix.decl_of(self.types[t].name.as_str());
+            }
+        }
+        Option::None
+    }
+
+    fn field_src(&self, srcs: &[String], ast: &AstArena, decl: Option<usize>, ctor: &str, i: usize) -> SrcTy with Alloc + div {
+        match decl {
+            Option::Some(d) => self.ix.ctor_field_src(srcs, ast, d, ctor, i),
+            Option::None => SrcTy::Unknown,
+        }
+    }
+
+    /// A value flowing into a machine-typed slot must be representable in it.
+    fn range_check(
         &mut self,
         ctx: &mut SpecElabCtx,
         srcs: &[String],
         ast: &AstArena,
-        bid: BlockId,
+        eid: ExprId,
+        t: TermId,
+        locals: &[AstLocal],
+        bits: u32,
+        signed: bool,
+    ) -> Result<(), SpecElabErr> with Alloc + div {
+        let t_ty = self.infer_ast_term_ty(ctx, t, locals);
+        if t_ty != ctx.base.nat_ty && t_ty != ctx.base.int_ty {
+            return Result::Ok(());
+        }
+        let mut env = src_env(locals);
+        if self.ix.fits(srcs, ast, eid, bits, signed, &mut env, src_self(locals), 32u32) {
+            // By-construction bounds cover magnitudes: an `Int` quotient or remainder may still be
+            // negative, which an unsigned slot does not admit.
+            if !signed && t_ty == ctx.base.int_ty {
+                let _ = coerce_nat(&mut self.ob, ctx, t)?;
+            }
+            return Result::Ok(());
+        }
+        range_ob(&mut self.ob, ctx, t, t_ty == ctx.base.int_ty, bits, signed)
+    }
+
+    /// Lowers `eid` under the additional path condition `cond`.
+    fn lower_under(
+        &mut self,
+        ctx: &mut SpecElabCtx,
+        srcs: &[String],
+        ast: &AstArena,
+        eid: ExprId,
         as_prop: bool,
         expected_ty: Option<TermId>,
         locals: &mut Vec<AstLocal>,
         rec_ctx: Option<&AstRecCtx>,
         limit: u32,
+        cond: TermId,
     ) -> Result<TermId, SpecElabErr> with Alloc + div
         decreases limit
     {
-        if limit == 0u32 {
-            return Result::Err(SpecElabErr::UnsupportedExpr(String::from_str("block depth limit")));
-        }
-        let next = limit - 1u32;
-        let blk = (&ast.blocks.as_slice()[(bid).as_usize()]);
-        let mark = locals.len();
-        let mut let_binds = Vec::<(NameId, FVarId, TermId, TermId)>::new();
-        for si in 0u32..blk.stmts.len() {
-            let st = (&ast.stmts.as_slice()[(blk.stmts.at(si)).as_usize()]);
-            if let StmtKind::Let { pat, ty, init, .. } = &st.kind {
-                // Destructure tuple patterns `let (a, b, ...) = e;` (literal tuple or arbitrary tuple expr via `Prod.proj`).
-                if let PatKind::Tuple(pelems) = &ast.pats.as_slice()[(*pat).as_usize()].kind {
-                    if let ExprKind::Tuple(iargs) = &ast.exprs.as_slice()[(*init).as_usize()].kind {
-                        if pelems.len() == iargs.len() {
-                            for pi in 0usize..pelems.len() {
-                                if let PatElem::Pat { pat: sub_p, .. } = &pelems[pi] {
-                                    let val_t = self.lower_expr(ctx, srcs, ast, iargs[pi].expr, false, Option::None, locals, rec_ctx, next)?;
-                                    let val_ty = self.infer_ast_term_ty(ctx, val_t, locals.as_slice());
-                                    let pname = pat_ident_name(srcs, ast, *sub_p);
-                                    let pnm = ctx.arena.intern_name(&Name::str1(pname.as_str()));
-                                    let (fv, ft) = ctx.fresh_fvar();
-                                    let_binds.push((pnm, fv, val_ty, val_t));
-                                    locals.push(AstLocal { name: pname, fvar: fv, term: ft, ty: val_ty });
-                                }
-                            }
-                            continue;
-                        }
+        let mark = self.ob.assume(ctx, cond);
+        let r = self.lower_expr(ctx, srcs, ast, eid, as_prop, expected_ty, locals, rec_ctx, limit);
+        self.ob.pop_hyps(mark);
+        r
+    }
+
+    /// The `Nat.rec` predecessor for `k - 1` on the recursion variable `k`.
+    fn rec_pred(&self, ctx: &mut SpecElabCtx, srcs: &[String], ast: &AstArena, lhs: ExprId, rhs: ExprId, locals: &[AstLocal], rec_ctx: Option<&AstRecCtx>) -> Option<TermId> with Alloc {
+        if let Option::Some(rc) = rec_ctx {
+            if let Option::Some((kname, pred_t, _, _)) = &rc.nat_rec {
+                if let ExprKind::Path(lp) = &ast.exprs.as_slice()[(lhs).as_usize()].kind {
+                    let whole = ctx.arena.app(ctx.base.nat_succ, *pred_t);
+                    if str_eq(type_path_last(srcs, lp).as_str(), kname.as_str()) && expr_is_lit(srcs, ast, rhs, 1u64)
+                        && names_term(locals, kname.as_str(), whole) {
+                        return Option::Some(*pred_t);
                     }
-                    let rhs_t = self.lower_expr(ctx, srcs, ast, *init, false, Option::None, locals, rec_ctx, next)?;
-                    let rhs_ty = self.infer_ast_term_ty(ctx, rhs_t, locals.as_slice());
-                    for pi in 0usize..pelems.len() {
-                        if let PatElem::Pat { pat: sub_p, .. } = &pelems[pi] {
-                            let c_val = unpack_prod_val_cs(ctx, rhs_t, pi, pelems.len());
-                            let c_ty = unpack_prod_ty_cs(ctx, rhs_ty, pi, pelems.len());
-                            let pname = pat_ident_name(srcs, ast, *sub_p); let (fv, ft) = ctx.fresh_fvar();
-                            let pnm = ctx.arena.intern_name(&Name::str1(pname.as_str()));
-                            let_binds.push((pnm, fv, c_ty, c_val));
-                            locals.push(AstLocal { name: pname, fvar: fv, term: ft, ty: c_ty });
-                        }
-                    }
-                    continue;
-                }
-                let exp_t = match ty {
-                    Option::Some(tid) => Option::Some(self.lower_type(ctx, srcs, ast, *tid, Option::None, Option::None, 24u32)?),
-                    Option::None => Option::None,
-                };
-                let val_t = self.lower_expr(ctx, srcs, ast, *init, false, exp_t, locals, rec_ctx, next)?;
-                let val_ty = match exp_t {
-                    Option::Some(t) => t,
-                    Option::None => self.infer_ast_term_ty(ctx, val_t, locals.as_slice()),
-                };
-                let pname = pat_ident_name(srcs, ast, *pat);
-                let pnm = ctx.arena.intern_name(&Name::str1(pname.as_str()));
-                let (fv, ft) = ctx.fresh_fvar();
-                if let TermNode::FVar(_) = ctx.arena.term_node(val_t) {
-                    locals.push(AstLocal { name: pname, fvar: fv, term: val_t, ty: val_ty });
-                } else {
-                    let_binds.push((pnm, fv, val_ty, val_t));
-                    locals.push(AstLocal { name: pname, fvar: fv, term: ft, ty: val_ty });
                 }
             }
         }
-        let mut res = match blk.tail {
-            Option::Some(tid) => self.lower_expr(ctx, srcs, ast, tid, as_prop, expected_ty, locals, rec_ctx, next)?,
-            Option::None => if as_prop { ctx.base.true_ty } else { ctx.base.unit_val },
-        };
-        while locals.len() > mark decreases locals.len() {
-            let _ = locals.pop();
+        Option::None
+    }
+
+    /// A comparison operand: a `Nat` subtraction that may be negative stays a difference, so the
+    /// comparison is stated exactly over the integers.
+    fn lower_side(
+        &mut self,
+        ctx: &mut SpecElabCtx,
+        srcs: &[String],
+        ast: &AstArena,
+        eid: ExprId,
+        expected_ty: Option<TermId>,
+        hint: SrcTy,
+        locals: &mut Vec<AstLocal>,
+        rec_ctx: Option<&AstRecCtx>,
+        limit: u32,
+    ) -> Result<(CmpSide, TermId), SpecElabErr> with Alloc + div
+        decreases limit
+    {
+        if let Option::Some((a, b)) = sub_operands(ast, eid) {
+            // A machine subtraction is the machine operation, never a mathematical difference.
+            let la = self.src_ty(srcs, ast, a, locals.as_slice());
+            let lb = self.src_ty(srcs, ast, b, locals.as_slice());
+            if is_math_arith(la, lb, hint) && self.rec_pred(ctx, srcs, ast, a, b, locals.as_slice(), rec_ctx).is_none() {
+                let want_int = expected_ty == Option::Some(ctx.base.int_ty);
+                let exp = if want_int { expected_ty } else { Option::None };
+                self.ob.hint = hint;
+                let x = self.lower_expr(ctx, srcs, ast, a, false, exp, locals, rec_ctx, limit)?;
+                let xt = self.infer_ast_term_ty(ctx, x, locals.as_slice());
+                self.ob.hint = hint;
+                let y = self.lower_expr(ctx, srcs, ast, b, false, exp, locals, rec_ctx, limit)?;
+                let yt = self.infer_ast_term_ty(ctx, y, locals.as_slice());
+                if !want_int && xt != ctx.base.int_ty && yt != ctx.base.int_ty {
+                    if sub_is_nat(&mut self.ob, ctx, x, y) {
+                        return Result::Ok((CmpSide::Val(ctx.mk_app2(ctx.base.nat_sub, x, y)), ctx.base.nat_ty));
+                    }
+                    return Result::Ok((CmpSide::Diff(x, y), ctx.base.nat_ty));
+                }
+                let xi = to_int(ctx, x, xt == ctx.base.int_ty);
+                let yi = to_int(ctx, y, yt == ctx.base.int_ty);
+                ctx.ensure_int_arith_helpers();
+                return Result::Ok((CmpSide::Val(ctx.mk_app2(ctx.helpers.int_sub_def, xi, yi)), ctx.base.int_ty));
+            }
         }
-        // Substitute let-bindings directly (beta-reduced) so definitional reduction & rewriting stay clean.
-        let mut li = let_binds.len();
-        while li > 0usize decreases li {
-            li -= 1usize;
-            res = ctx.subst_fvar(res, let_binds[li].1, let_binds[li].3);
-        }
-        Result::Ok(res)
+        self.ob.hint = hint;
+        let t = self.lower_expr(ctx, srcs, ast, eid, false, expected_ty, locals, rec_ctx, limit)?;
+        let ty = self.infer_ast_term_ty(ctx, t, locals.as_slice());
+        Result::Ok((CmpSide::Val(t), ty))
     }
 
     fn lower_expr(
@@ -2610,6 +3321,63 @@ impl AstCrateState {
     ) -> Result<TermId, SpecElabErr> with Alloc + div
         decreases limit
     {
+        let (want, hint) = self.ob.take();
+        // Only the function value itself is told that its applications are checked.
+        let checked = self.fn_checked;
+        self.fn_checked = checked && names_value(ast, eid);
+        if !names_value(ast, eid) {
+            self.fn_args = (SrcTy::Unknown, SrcTy::Unknown);
+        }
+        self.built_term = Option::None;
+        self.ranged_term = Option::None;
+        let t = self.lower_expr_raw(ctx, srcs, ast, eid, as_prop, expected_ty, locals, rec_ctx, limit, want, hint)?;
+        if self.ob.collect {
+            if let ExprKind::Call { .. } | ExprKind::MethodCall { .. } = &ast.exprs.as_slice()[(eid).as_usize()].kind {
+                self.law_calls.push(eid.as_usize());
+            }
+        }
+        // Forwarding forms convert at their leaves, under the leaf's path condition.
+        if as_prop || forwards_want(ast, eid) {
+            return Result::Ok(t);
+        }
+        let ranged = match self.ranged_term {
+            Option::Some((r, bits, signed)) => if r == t { Option::Some(SrcTy::Word(bits, signed)) } else { Option::None },
+            Option::None => Option::None,
+        };
+        let t_ty = self.infer_ast_term_ty(ctx, t, locals.as_slice());
+        let t = coerce(&mut self.ob, ctx, t, t_ty, expected_ty)?;
+        let built_term = self.built_term;
+        if let SrcTy::Word(bits, signed) = want {
+            let within = match ranged { Option::Some(s) => src_within(s, bits, signed), Option::None => false };
+            if !within {
+                self.range_check(ctx, srcs, ast, eid, t, locals.as_slice(), bits, signed)?;
+            }
+        } else {
+            self.compound_check(ctx, srcs, ast, eid, t, locals.as_slice(), want, rec_ctx, limit)?;
+        }
+        if !checked && !self.ob.lenient {
+            self.check_fn_escape(srcs, ast, eid, locals.as_slice(), want)?;
+        }
+        self.built_term = built_term;
+        Result::Ok(t)
+    }
+
+    fn lower_expr_raw(
+        &mut self,
+        ctx: &mut SpecElabCtx,
+        srcs: &[String],
+        ast: &AstArena,
+        eid: ExprId,
+        as_prop: bool,
+        expected_ty: Option<TermId>,
+        locals: &mut Vec<AstLocal>,
+        rec_ctx: Option<&AstRecCtx>,
+        limit: u32,
+        want: SrcTy,
+        hint: SrcTy,
+    ) -> Result<TermId, SpecElabErr> with Alloc + div
+        decreases limit
+    {
         if limit == 0u32 {
             return Result::Err(SpecElabErr::UnsupportedExpr(String::from_str("expr depth limit")));
         }
@@ -2623,38 +3391,43 @@ impl AstCrateState {
                     Result::Ok(if *b { ctx.base.bool_true } else { ctx.base.bool_false })
                 }
             }
-            ExprKind::Lit(LitAst::Int { neg, data }) => {
-                let v = parse_int_lit_u64(srcs, *data);
-                let n = ctx.arena.nat_lit(v);
-                if !(*neg) && expected_ty == Option::Some(ctx.base.nat_ty) {
-                    Result::Ok(n)
-                } else if *neg || int_lit_is_signed(*data) || expected_ty == Option::Some(ctx.base.int_ty) {
-                    let pos = ctx.arena.app(ctx.base.int_of_nat, n);
-                    Result::Ok(if *neg { ctx.arena.app(ctx.base.int_neg, pos) } else { pos })
-                } else {
-                    Result::Ok(n)
-                }
-            }
+            ExprKind::Lit(LitAst::Int { neg, data }) => int_lit(ctx, srcs, *neg, *data, expected_ty),
             ExprKind::Lit(LitAst::Str(sp)) => {
                 let s = unquote_str_lit(srcs, *sp);
                 Result::Ok(ctx.arena.str_lit(s.as_str()))
             }
             ExprKind::Block(bid) => {
+                self.ob.expect(want, hint);
                 self.lower_block_expr(ctx, srcs, ast, *bid, as_prop, expected_ty, locals, rec_ctx, next)
             }
             ExprKind::Cast { expr, target } => {
-                let inner = self.lower_expr(ctx, srcs, ast, *expr, false, Option::None, locals, rec_ctx, next)?;
-                let last = if target.segs.is_empty() { String::new() } else { path_seg_str(srcs, target.segs[target.segs.len() - 1usize]) };
-                if str_eq(last.as_str(), "Int") || str_eq(last.as_str(), "i64") || str_eq(last.as_str(), "i32") {
-                    let ity = self.infer_ast_term_ty(ctx, inner, locals.as_slice());
-                    if ity == ctx.base.nat_ty {
-                        return Result::Ok(ctx.arena.app(ctx.base.int_of_nat, inner));
-                    }
-                }
-                Result::Ok(inner)
+                let mut segs = Vec::<String>::with_capacity(target.segs.len());
+                for i in 0usize..target.segs.len() { segs.push(path_seg_str(srcs, target.segs[i])); }
+                self.require_plain_path(segs.as_slice(), 1usize)?;
+                let to = self.ix.cast_target(srcs, ast, target);
+                self.lower_cast(ctx, srcs, ast, *expr, to, false, locals, rec_ctx, next)
             }
             ExprKind::Path(p) => {
-                self.lower_path_expr(ctx, srcs, ast, p, as_prop, expected_ty, locals)
+                let checked = self.fn_checked;
+                self.fn_checked = false;
+                if let Option::Some(fe) = self.path_fn_value(srcs, ast, eid, p, locals.as_slice()) {
+                    // A function value of an executable function would skip its boundary conversion.
+                    if let Option::Some(i) = self.fn_item_of_path(srcs, p) {
+                        if fe == eid {
+                            let (bits, ret_bits) = self.exec_boundary(srcs, ast, i)?;
+                            let mut signed = ret_bits != 0u32;
+                            for k in 0usize..bits.len() {
+                                signed = signed || bits[k] != 0u32;
+                            }
+                            if signed {
+                                return Result::Err(SpecElabErr::UnsupportedExpr(String::from_str("executable function with signed values used as a value")));
+                            }
+                        }
+                    }
+                    let scope = self.scope_of(srcs, ast, eid, locals.as_slice());
+                    self.check_fn_value(srcs, ast, fe, want, checked, locals.as_slice(), scope)?;
+                }
+                self.lower_path_expr(ctx, srcs, ast, p, as_prop, expected_ty, locals.as_slice())
             }
             ExprKind::Array(elems) => {
                 let mut elem_ty_opt: Option<TermId> = match expected_ty {
@@ -2664,8 +3437,10 @@ impl AstCrateState {
                     }
                     Option::None => Option::None,
                 };
+                let elem_src = self.ix.elem_src(srcs, ast, want, src_self(locals.as_slice()));
                 let mut vals = Vec::<TermId>::with_capacity(elems.len());
                 for ei in 0usize..elems.len() {
+                    self.ob.want = elem_src;
                     let v = self.lower_expr(ctx, srcs, ast, elems[ei], false, elem_ty_opt, locals, rec_ctx, next)?;
                     if elem_ty_opt.is_none() {
                         elem_ty_opt = Option::Some(self.infer_ast_term_ty(ctx, v, locals.as_slice()));
@@ -2686,12 +3461,20 @@ impl AstCrateState {
                     return Result::Ok(ctx.base.unit_val);
                 }
                 if args.len() == 1usize {
+                    self.ob.expect(want, hint);
                     return self.lower_expr(ctx, srcs, ast, args[0usize].expr, as_prop, expected_ty, locals, rec_ctx, next);
                 }
                 ctx.ensure_prod_inductive();
                 let mut vals = Vec::<TermId>::with_capacity(args.len());
                 let mut tys = Vec::<TermId>::with_capacity(args.len());
                 for i in 0usize..args.len() {
+                    // Without an expected type the element is checked against its own: projections
+                    // rely on it.
+                    let mut ew = self.ix.tup_elem(srcs, ast, want, i);
+                    if ew == SrcTy::Unknown {
+                        ew = self.relied_src(srcs, ast, args[i].expr, locals.as_slice());
+                    }
+                    self.ob.want = ew;
                     let v = self.lower_expr(ctx, srcs, ast, args[i].expr, false, Option::None, locals, rec_ctx, next)?;
                     let ty = self.infer_ast_term_ty(ctx, v, locals.as_slice());
                     vals.push(v);
@@ -2708,6 +3491,7 @@ impl AstCrateState {
                 Result::Ok(acc_v)
             }
             ExprKind::TupleIndex { base, index, .. } => {
+                self.ob.want = self.relied_src(srcs, ast, *base, locals.as_slice());
                 let bt = self.lower_expr(ctx, srcs, ast, *base, false, Option::None, locals, rec_ctx, next)?;
                 let bty = self.infer_ast_term_ty(ctx, bt, locals.as_slice());
                 let (bh, _) = ctx.unfold_app_head(bty);
@@ -2742,6 +3526,7 @@ impl AstCrateState {
                 Result::Ok(cur)
             }
             ExprKind::Field { base, member, .. } => {
+                self.ob.want = self.relied_src(srcs, ast, *base, locals.as_slice());
                 let bt = self.lower_expr(ctx, srcs, ast, *base, false, Option::None, locals, rec_ctx, next)?;
                 let bty = self.infer_ast_term_ty(ctx, bt, locals.as_slice());
                 let fname = span_to_string(srcs, *member);
@@ -2783,10 +3568,19 @@ impl AstCrateState {
                         }
                     },
                 };
+                let ty_name = self.types[tidx].name.clone();
+                self.require_unique(type_key(ty_name.as_str()).as_str())?;
                 let ind_nm = self.elaborate_type_idx(ctx, srcs, ast, tidx)?;
                 let ikey = self.types[tidx].key_id;
+                let decl = self.ind_decl(ikey);
                 let base_t_opt = match base {
-                    Option::Some(be) => Option::Some(self.lower_expr(ctx, srcs, ast, *be, false, Option::None, locals, rec_ctx, next)?),
+                    Option::Some(be) => {
+                        self.ob.want = match decl {
+                            Option::Some(d) => SrcTy::Named(d),
+                            Option::None => SrcTy::Unknown,
+                        };
+                        Option::Some(self.lower_expr(ctx, srcs, ast, *be, false, Option::None, locals, rec_ctx, next)?)
+                    }
                     Option::None => Option::None,
                 };
                 let mut ctor_nm = NameId::ANONYMOUS;
@@ -2821,7 +3615,10 @@ impl AstCrateState {
                             let sn = span_to_string(srcs, *name);
                             if str_eq(sn.as_str(), fnames[fi].as_str()) {
                                 let v = match value {
-                                    Option::Some(ve) => self.lower_expr(ctx, srcs, ast, *ve, false, Option::Some(ftys[fi]), locals, rec_ctx, next)?,
+                                    Option::Some(ve) => {
+                                        self.ob.want = self.field_src(srcs, ast, decl, tname.as_str(), fi);
+                                        self.lower_expr(ctx, srcs, ast, *ve, false, Option::Some(ftys[fi]), locals, rec_ctx, next)?
+                                    }
                                     Option::None => {
                                         let mut found: Option<TermId> = Option::None;
                                         let mut li = locals.len();
@@ -2833,7 +3630,22 @@ impl AstCrateState {
                                             }
                                         }
                                         match found {
-                                            Option::Some(t) => t,
+                                            Option::Some(t) => {
+                                                let t_ty = self.infer_ast_term_ty(ctx, t, locals.as_slice());
+                                                let slot = self.field_src(srcs, ast, decl, tname.as_str(), fi);
+                                                let src = src_named(locals.as_slice(), sn.as_str());
+                                                // A compound binding was checked where it was built.
+                                                let word = if let SrcTy::Word(_, _) = slot { true } else { false };
+                                                if let Option::Some(fe) = self.fn_local(t) {
+                                                    self.check_fn_value(srcs, ast, fe, slot, false, locals.as_slice(), self.fn_scope(t, locals.len()))?;
+                                                }
+                                                if !word && !self.ob.lenient && !self.ix.src_compat(srcs, ast, src, slot, 32u32) {
+                                                    if !self.recheck_built(ctx, srcs, ast, t, locals.as_slice(), slot, rec_ctx, next)? {
+                                                        return Result::Err(SpecElabErr::Obligation(String::from_str("value may not fit its machine integer type")));
+                                                    }
+                                                }
+                                                fill_slot(&mut self.ob, ctx, t, t_ty, ftys[fi], slot, src)?
+                                            }
                                             Option::None => return Result::Err(SpecElabErr::UnsupportedExpr(String::from_str("missing shorthand field local"))),
                                         }
                                     }
@@ -2857,6 +3669,7 @@ impl AstCrateState {
             ExprKind::Unary { op, operand } => {
                 match *op {
                     UnOp::Ref | UnOp::Deref => {
+                        self.ob.expect(want, hint);
                         self.lower_expr(ctx, srcs, ast, *operand, as_prop, expected_ty, locals, rec_ctx, next)
                     }
                     UnOp::RefMut => {
@@ -2865,35 +3678,63 @@ impl AstCrateState {
                     UnOp::Not => {
                         if as_prop {
                             let p = self.lower_expr(ctx, srcs, ast, *operand, true, Option::Some(ctx.base.prop_ty), locals, rec_ctx, next)?;
-                            Result::Ok(ctx.arena.app(ctx.base.not_c, p))
-                        } else {
-                            let b = self.lower_expr(ctx, srcs, ast, *operand, false, Option::Some(ctx.base.bool_ty), locals, rec_ctx, next)?;
-                            Result::Ok(ctx.arena.app(ctx.base.bool_not, b))
+                            return Result::Ok(ctx.arena.app(ctx.base.not_c, p));
+                        }
+                        // `!x` is the bitwise complement: `MAX - x` unsigned, `-x - 1` signed.
+                        let os = self.src_ty(srcs, ast, *operand, locals.as_slice());
+                        match not_type(os, want, hint)? {
+                            Option::Some((bits, signed)) => {
+                                // The complement relies on the operand being in range.
+                                self.ob.want = SrcTy::Word(bits, signed);
+                                if signed {
+                                    let x = self.lower_expr(ctx, srcs, ast, *operand, false, Option::Some(ctx.base.int_ty), locals, rec_ctx, next)?;
+                                    ctx.ensure_int_arith_helpers();
+                                    let neg = ctx.arena.app(ctx.base.int_neg, x);
+                                    let one = ctx.arena.nat_lit(1u64);
+                                    let one_i = of_nat(ctx, one);
+                                    return Result::Ok(ctx.mk_app2(ctx.helpers.int_sub_def, neg, one_i));
+                                }
+                                let x = self.lower_expr(ctx, srcs, ast, *operand, false, Option::Some(ctx.base.nat_ty), locals, rec_ctx, next)?;
+                                let m = max_lit(ctx, bits);
+                                Result::Ok(ctx.mk_app2(ctx.base.nat_sub, m, x))
+                            }
+                            Option::None => {
+                                let b = self.lower_expr(ctx, srcs, ast, *operand, false, Option::Some(ctx.base.bool_ty), locals, rec_ctx, next)?;
+                                Result::Ok(ctx.arena.app(ctx.base.bool_not, b))
+                            }
                         }
                     }
                     UnOp::Neg => {
+                        if let ExprKind::Lit(LitAst::Int { neg, data }) = &ast.exprs.as_slice()[(*operand).as_usize()].kind {
+                            return int_lit(ctx, srcs, !*neg, *data, expected_ty);
+                        }
+                        let os = self.src_ty(srcs, ast, *operand, locals.as_slice());
+                        if let Option::Some((w, signed)) = neg_type(os, want, hint)? {
+                            let ws = SrcTy::Word(w, signed);
+                            self.ob.expect(ws, ws);
+                            let cty = carrier(ctx, ws);
+                            let v = self.lower_expr(ctx, srcs, ast, *operand, false, cty, locals, rec_ctx, next)?;
+                            return machine_neg(&mut self.ob, ctx, v, w, signed);
+                        }
                         let v = self.lower_expr(ctx, srcs, ast, *operand, false, Option::Some(ctx.base.int_ty), locals, rec_ctx, next)?;
                         Result::Ok(ctx.arena.app(ctx.base.int_neg, v))
                     }
                 }
             }
             ExprKind::Binary { op, lhs, rhs } => {
-                self.lower_binary_expr(ctx, srcs, ast, *op, *lhs, *rhs, as_prop, expected_ty, locals, rec_ctx, next)
+                self.lower_binary_expr(ctx, srcs, ast, *op, *lhs, *rhs, as_prop, expected_ty, locals, rec_ctx, next, want, hint)
             }
             ExprKind::If { cond, then_block, else_expr } => {
                 // Short-circuit `p.len() == 0` inside `List.rec` nil/cons branches so dead recursive branches are not lowered!
                 if let Option::Some(rc) = rec_ctx {
                     if let Option::Some((lname, _, _, _, _, is_nil)) = &rc.list_rec {
                         if let ExprKind::Binary { op: BinOp::Eq, lhs, rhs } = &ast.exprs.as_slice()[(*cond).as_usize()].kind {
-                            let rhs_z = match &ast.exprs.as_slice()[(*rhs).as_usize()].kind {
-                                ExprKind::Lit(LitAst::Int { neg: false, data }) => parse_int_lit_u64(srcs, *data) == 0u64,
-                                _ => false,
-                            };
-                            if rhs_z {
+                            if expr_is_lit(srcs, ast, *rhs, 0u64) {
                                 if let ExprKind::MethodCall { receiver, method, args, .. } = &ast.exprs.as_slice()[(*lhs).as_usize()].kind {
                                     if str_eq(span_to_string(srcs, *method).as_str(), "len") && args.is_empty() {
                                         if let ExprKind::Path(rp) = &ast.exprs.as_slice()[(*receiver).as_usize()].kind {
                                             if str_eq(type_path_last(srcs, rp).as_str(), lname.as_str()) {
+                                                self.ob.expect(want, hint);
                                                 if *is_nil {
                                                     return self.lower_block_expr(ctx, srcs, ast, *then_block, as_prop, expected_ty, locals, rec_ctx, next);
                                                 } else if let Option::Some(ee) = else_expr {
@@ -2908,21 +3749,37 @@ impl AstCrateState {
                     }
                 }
                 let c_prop = self.lower_expr(ctx, srcs, ast, *cond, true, Option::Some(ctx.base.prop_ty), locals, rec_ctx, next)?;
-                let t_val = self.lower_block_expr(ctx, srcs, ast, *then_block, as_prop, expected_ty, locals, rec_ctx, next)?;
-                let e_val = match else_expr {
-                    Option::Some(ee) => self.lower_expr(ctx, srcs, ast, *ee, as_prop, expected_ty, locals, rec_ctx, next)?,
+                let not_c = ctx.arena.app(ctx.base.not_c, c_prop);
+                let mark = self.ob.assume(ctx, c_prop);
+                self.ob.expect(want, hint);
+                let t_res = self.lower_block_expr(ctx, srcs, ast, *then_block, as_prop, expected_ty, locals, rec_ctx, next);
+                self.ob.pop_hyps(mark);
+                let mut t_val = t_res?;
+                let mut e_val = match else_expr {
+                    Option::Some(ee) => {
+                        self.ob.expect(want, hint);
+                        self.lower_under(ctx, srcs, ast, *ee, as_prop, expected_ty, locals, rec_ctx, next, not_c)?
+                    }
                     Option::None => if as_prop { ctx.base.true_ty } else { ctx.base.unit_val },
                 };
                 if as_prop {
-                    let not_c = ctx.arena.app(ctx.base.not_c, c_prop);
                     let br_t = ctx.mk_arrow(c_prop, t_val);
                     let br_e = ctx.mk_arrow(not_c, e_val);
                     return Result::Ok(ctx.mk_app2(ctx.base.and_c, br_t, br_e));
                 }
-                let res_ty = match expected_ty {
+                let mut res_ty = match expected_ty {
                     Option::Some(t) => t,
                     Option::None => self.infer_ast_term_ty(ctx, t_val, locals.as_slice()),
                 };
+                if expected_ty.is_none() {
+                    let ety = self.infer_ast_term_ty(ctx, e_val, locals.as_slice());
+                    if res_ty == ctx.base.nat_ty && ety == ctx.base.int_ty {
+                        t_val = to_int(ctx, t_val, false);
+                        res_ty = ety;
+                    } else if res_ty == ctx.base.int_ty && ety == ctx.base.nat_ty {
+                        e_val = to_int(ctx, e_val, false);
+                    }
+                }
                 let dec = match ctx.build_decidable(c_prop, 12u32) {
                     Option::Some(d) => d,
                     Option::None => return Result::Err(SpecElabErr::UnsupportedExpr(String::from_str("non-decidable condition in value `if`"))),
@@ -2933,15 +3790,17 @@ impl AstCrateState {
                 self.lower_quant_expr(ctx, srcs, ast, *is_forall, binders.as_slice(), *body, locals, rec_ctx, next)
             }
             ExprKind::Call { callee, args } => {
-                self.lower_call_expr(ctx, srcs, ast, *callee, args.as_slice(), as_prop, expected_ty, locals, rec_ctx, next)
+                self.lower_call_expr(ctx, srcs, ast, *callee, args.as_slice(), as_prop, expected_ty, locals, rec_ctx, next, want)
             }
             ExprKind::MethodCall { receiver, method, args, .. } => {
-                self.lower_method_call_expr(ctx, srcs, ast, *receiver, *method, args.as_slice(), as_prop, expected_ty, locals, rec_ctx, next)
+                self.lower_method_call_expr(ctx, srcs, ast, *receiver, *method, args.as_slice(), as_prop, expected_ty, locals, rec_ctx, next, want, hint)
             }
             ExprKind::Match { scrutinee, arms } => {
+                self.ob.expect(want, hint);
                 self.lower_match_expr(ctx, srcs, ast, *scrutinee, *arms, as_prop, expected_ty, locals, rec_ctx, next)
             }
             ExprKind::Index { base, index } => {
+                self.ob.want = self.relied_src(srcs, ast, *base, locals.as_slice());
                 let bt = self.lower_expr(ctx, srcs, ast, *base, false, Option::None, locals, rec_ctx, next)?;
                 let (bh, ba) = ctx.unfold_app_head(self.infer_ast_term_ty(ctx, bt, locals.as_slice()));
                 if bh == ctx.base.list_0 && ba.len() == 1usize {
@@ -2954,6 +3813,12 @@ impl AstCrateState {
                 Result::Err(SpecElabErr::UnsupportedExpr(String::from_str("index base")))
             }
             ExprKind::Closure { params, body, .. } => {
+                let checked = self.fn_checked;
+                self.fn_checked = false;
+                let ret_want = self.fn_ret_want;
+                self.fn_ret_want = SrcTy::Unknown;
+                let args = self.fn_args;
+                self.fn_args = (SrcTy::Unknown, SrcTy::Unknown);
                 let mut p_binds = Vec::<(NameId, FVarId, TermId)>::with_capacity(params.len());
                 let mark = locals.len();
                 let mut cur_exp = expected_ty;
@@ -2981,10 +3846,45 @@ impl AstCrateState {
                             Option::None => ctx.base.nat_ty,
                         },
                     };
+                    let psrc = match params[pi].ty {
+                        Option::Some(tid) => {
+                            // A machine type is only relied on when every application is checked
+                            // against it, here or through the expected function type.
+                            let s = self.type_src(srcs, ast, tid, locals.as_slice());
+                            let applied = self.ix.fn_param_src(srcs, ast, want, pi, SrcTy::Unknown);
+                            if checked || !self.ix.src_holds_machine(srcs, ast, s) || self.ix.src_compat(srcs, ast, applied, s, 32u32) {
+                                s
+                            } else {
+                                SrcTy::Unknown
+                            }
+                        }
+                        // Without an annotation: what the applications pass, checked where they
+                        // are made.
+                        Option::None => {
+                            let passed = if pi == 0usize { args.0 } else if pi == 1usize { args.1 } else { SrcTy::Unknown };
+                            if passed != SrcTy::Unknown { passed } else { self.ix.fn_param_src(srcs, ast, want, pi, SrcTy::Unknown) }
+                        }
+                    };
                     let (fv, ft) = ctx.fresh_fvar();
                     p_binds.push((pnm, fv, pty));
-                    locals.push(AstLocal { name: pname, fvar: fv, term: ft, ty: pty });
+                    locals.push(AstLocal { name: pname, fvar: fv, term: ft, ty: pty, src: psrc });
                 }
+                let declared = self.ix.closure_result_src(srcs, ast, body, want, src_self(locals.as_slice()));
+                // A declared result type must fit the one the closure's use expects.
+                let expected = self.ix.fn_ret_src(srcs, ast, want, src_self(locals.as_slice()));
+                if expected != SrcTy::Unknown && !self.ob.lenient && !self.ix.src_compat(srcs, ast, declared, expected, 32u32) {
+                    return Result::Err(SpecElabErr::Obligation(String::from_str("value may not fit its machine integer type")));
+                }
+                // A body no result type is known for is checked against what it claims to be.
+                self.ob.want = if declared != SrcTy::Unknown {
+                    declared
+                } else if ret_want != SrcTy::Unknown {
+                    ret_want
+                } else if let ClosureBody::Expr(be) = body {
+                    self.relied_src(srcs, ast, *be, locals.as_slice())
+                } else {
+                    SrcTy::Unknown
+                };
                 let mut b_t = match body {
                     ClosureBody::Expr(be) => self.lower_expr(ctx, srcs, ast, *be, false, cur_exp, locals, rec_ctx, next)?,
                     ClosureBody::TypedBlock { body: bid, .. } => {
@@ -2998,12 +3898,18 @@ impl AstCrateState {
                 let mut pi = p_binds.len();
                 while pi > 0usize decreases pi {
                     pi -= 1usize;
-                    b_t = ctx.mk_lam_fv(p_binds[pi].0, BinderInfo::Default, p_binds[pi].2, p_binds[pi].1, b_t);
+                    b_t = self.bind_lam(ctx, p_binds[pi].0, p_binds[pi].2, p_binds[pi].1, b_t);
                 }
                 Result::Ok(b_t)
             }
             _ => Result::Err(SpecElabErr::UnsupportedExpr(String::from_str("unsupported AST expression form"))),
         }
+    }
+
+    /// `fun (x : ty) => body`, also closing the pending obligations over `x`.
+    fn bind_lam(&mut self, ctx: &mut SpecElabCtx, nm: NameId, ty: TermId, fv: FVarId, body: TermId) -> TermId with Alloc {
+        self.ob.bind(ctx, nm, ty, fv);
+        ctx.mk_lam_fv(nm, BinderInfo::Default, ty, fv, body)
     }
 
     fn lower_path_expr(
@@ -3016,10 +3922,11 @@ impl AstCrateState {
         expected_ty: Option<TermId>,
         locals: &[AstLocal],
     ) -> Result<TermId, SpecElabErr> with Alloc + div {
-        let segs = type_path_segs(srcs, p);
+        let segs = self.scope.expr_path_segs(srcs, p);
         if segs.is_empty() {
             return Result::Err(SpecElabErr::UnsupportedExpr(String::from_str("empty path")));
         }
+        self.require_plain_path(segs.as_slice(), 2usize)?;
         if segs.len() == 1usize {
             let name = segs[0usize].as_str();
             let mut i = locals.len();
@@ -3035,6 +3942,7 @@ impl AstCrateState {
             }
             if let Option::Some(fidx) = self.fn_by_full.get(&segs[0usize]) {
                 let fidx_v = *fidx;
+                self.require_unique(name)?;
                 let nm = self.elaborate_fn_idx(ctx, srcs, ast, fidx_v)?;
                 let t = ctx.arena.const_term(nm, &[]);
                 if as_prop {
@@ -3048,6 +3956,7 @@ impl AstCrateState {
             }
             if let Option::Some(tidx) = self.type_by_name.get(&segs[0usize]) {
                 let tidx_v = *tidx;
+                self.require_unique(type_key(name).as_str())?;
                 if self.types[tidx_v].is_struct {
                     let _ = self.elaborate_type_idx(ctx, srcs, ast, tidx_v)?;
                     let ikey = self.types[tidx_v].key_id;
@@ -3079,26 +3988,36 @@ impl AstCrateState {
             if str_eq(last, "Equal") { return Result::Ok(ctx.arena.const_term(ctx.arena.name_str(ord_cic, "Equal"), &[])); }
             if str_eq(last, "Greater") { return Result::Ok(ctx.arena.const_term(ctx.arena.name_str(ord_cic, "Greater"), &[])); }
         }
-        if str_eq(prev, "u8") && str_eq(last, "MAX") {
-            return Result::Ok(ctx.arena.nat_lit(255u64));
-        }
-        if str_eq(prev, "u16") && str_eq(last, "MAX") {
-            return Result::Ok(ctx.arena.nat_lit(65535u64));
-        }
-        if str_eq(prev, "u32") && str_eq(last, "MAX") {
-            return Result::Ok(ctx.arena.nat_lit(4294967295u64));
-        }
-        if (str_eq(prev, "u64") || str_eq(prev, "usize")) && str_eq(last, "MAX") {
-            return Result::Ok(ctx.arena.nat_lit(18446744073709551615u64));
+        // Built-in `MIN`, `MAX`, `BITS`: signed values are `Int`, unsigned ones `Nat`.
+        if let Option::Some((bits, signed)) = machine_int(prev) {
+            if bits <= 64u32 {
+                if str_eq(last, "BITS") {
+                    return Result::Ok(ctx.arena.nat_lit(bits as u64));
+                }
+                if str_eq(last, "MAX") {
+                    let m = max_lit(ctx, if signed { bits - 1u32 } else { bits });
+                    return Result::Ok(if signed { of_nat(ctx, m) } else { m });
+                }
+                if str_eq(last, "MIN") {
+                    if !signed {
+                        return Result::Ok(ctx.arena.nat_lit(0u64));
+                    }
+                    let half = pow2_lit(ctx, bits - 1u32);
+                    let half_i = of_nat(ctx, half);
+                    return Result::Ok(ctx.arena.app(ctx.base.int_neg, half_i));
+                }
+            }
         }
         let prev_s = String::from_str(prev);
         if let Option::Some(tidx) = self.type_by_name.get(&prev_s) {
             let tidx_v = *tidx;
+            self.require_unique(type_key(prev).as_str())?;
             let _ = self.elaborate_type_idx(ctx, srcs, ast, tidx_v)?;
             let ikey = self.types[tidx_v].key_id;
+            // A struct's constructor is written as a literal, never `S::mk`.
             if let Option::Some(im) = ctx.inducts.get(&ikey) {
                 for ci in 0usize..im.ctors.len() {
-                    if str_eq(im.ctors[ci].short_name.as_str(), last) {
+                    if !self.types[tidx_v].is_struct && str_eq(im.ctors[ci].short_name.as_str(), last) {
                         return Result::Ok(ctx.arena.const_term(im.ctors[ci].cic_name, &[]));
                     }
                 }
@@ -3110,13 +4029,17 @@ impl AstCrateState {
         full.push_str(last);
         if let Option::Some(fidx) = self.fn_by_full.get(&full) {
             let fidx_v = *fidx;
+            self.require_unique(full.as_str())?;
             let nm = self.elaborate_fn_idx(ctx, srcs, ast, fidx_v)?;
             return Result::Ok(ctx.arena.const_term(nm, &[]));
         }
-        if let Option::Some(fidx) = self.fn_by_full.get(&String::from_str(last)) {
-            let fidx_v = *fidx;
-            let nm = self.elaborate_fn_idx(ctx, srcs, ast, fidx_v)?;
-            return Result::Ok(ctx.arena.const_term(nm, &[]));
+        if self.scope.last_segment_may_name(segs.as_slice()) {
+            if let Option::Some(fidx) = self.fn_by_full.get(&String::from_str(last)) {
+                let fidx_v = *fidx;
+                self.require_unique(last)?;
+                let nm = self.elaborate_fn_idx(ctx, srcs, ast, fidx_v)?;
+                return Result::Ok(ctx.arena.const_term(nm, &[]));
+            }
         }
         let mut msg = String::from_str("unresolved path: ");
         msg.push_str(full.as_str());
@@ -3136,6 +4059,8 @@ impl AstCrateState {
         locals: &mut Vec<AstLocal>,
         rec_ctx: Option<&AstRecCtx>,
         limit: u32,
+        want: SrcTy,
+        hint: SrcTy,
     ) -> Result<TermId, SpecElabErr> with Alloc + div
         decreases limit
     {
@@ -3143,162 +4068,162 @@ impl AstCrateState {
             return Result::Err(SpecElabErr::UnsupportedExpr(String::from_str("binary depth limit")));
         }
         let next = limit - 1u32;
+        let int_ty = ctx.base.int_ty;
+        let ls = self.src_ty(srcs, ast, lhs_id, locals.as_slice());
+        let rs = self.src_ty(srcs, ast, rhs_id, locals.as_slice());
+        // The machine type the context asks for (types a literal left operand of a shift).
+        let outer = match hint { SrcTy::Word(_, _) => hint, _ => want };
         match op {
-            BinOp::Implies => {
-                let a = self.lower_expr(ctx, srcs, ast, lhs_id, true, Option::Some(ctx.base.prop_ty), locals, rec_ctx, next)?;
-                let b = self.lower_expr(ctx, srcs, ast, rhs_id, true, Option::Some(ctx.base.prop_ty), locals, rec_ctx, next)?;
-                Result::Ok(ctx.mk_arrow(a, b))
-            }
-            BinOp::Iff => {
-                let a = self.lower_expr(ctx, srcs, ast, lhs_id, true, Option::Some(ctx.base.prop_ty), locals, rec_ctx, next)?;
-                let b = self.lower_expr(ctx, srcs, ast, rhs_id, true, Option::Some(ctx.base.prop_ty), locals, rec_ctx, next)?;
-                Result::Ok(ctx.mk_app2(ctx.base.iff_c, a, b))
-            }
-            BinOp::And => {
-                if as_prop {
-                    let a = self.lower_expr(ctx, srcs, ast, lhs_id, true, Option::Some(ctx.base.prop_ty), locals, rec_ctx, next)?;
-                    let b = self.lower_expr(ctx, srcs, ast, rhs_id, true, Option::Some(ctx.base.prop_ty), locals, rec_ctx, next)?;
-                    Result::Ok(ctx.mk_app2(ctx.base.and_c, a, b))
+            BinOp::Implies | BinOp::Iff | BinOp::And | BinOp::Or => {
+                // `==>`, `&&` and `||` reach their right operand only when the left one decides nothing.
+                let prop = as_prop || op == BinOp::Implies || op == BinOp::Iff;
+                let bty = if prop { ctx.base.prop_ty } else { ctx.base.bool_ty };
+                let a = self.lower_expr(ctx, srcs, ast, lhs_id, prop, Option::Some(bty), locals, rec_ctx, next)?;
+                let b = if op == BinOp::Iff {
+                    self.lower_expr(ctx, srcs, ast, rhs_id, prop, Option::Some(bty), locals, rec_ctx, next)?
                 } else {
-                    let a = self.lower_expr(ctx, srcs, ast, lhs_id, false, Option::Some(ctx.base.bool_ty), locals, rec_ctx, next)?;
-                    let b = self.lower_expr(ctx, srcs, ast, rhs_id, false, Option::Some(ctx.base.bool_ty), locals, rec_ctx, next)?;
-                    Result::Ok(ctx.mk_app2(ctx.base.bool_and, a, b))
-                }
-            }
-            BinOp::Or => {
-                if as_prop {
-                    let a = self.lower_expr(ctx, srcs, ast, lhs_id, true, Option::Some(ctx.base.prop_ty), locals, rec_ctx, next)?;
-                    let b = self.lower_expr(ctx, srcs, ast, rhs_id, true, Option::Some(ctx.base.prop_ty), locals, rec_ctx, next)?;
-                    Result::Ok(ctx.mk_app2(ctx.base.or_c, a, b))
-                } else {
-                    let a = self.lower_expr(ctx, srcs, ast, lhs_id, false, Option::Some(ctx.base.bool_ty), locals, rec_ctx, next)?;
-                    let b = self.lower_expr(ctx, srcs, ast, rhs_id, false, Option::Some(ctx.base.bool_ty), locals, rec_ctx, next)?;
-                    Result::Ok(ctx.mk_app2(ctx.base.bool_or, a, b))
-                }
+                    let cond = if !prop {
+                        let v = if op == BinOp::Or { ctx.base.bool_false } else { ctx.base.bool_true };
+                        ctx.mk_eq(ctx.base.bool_ty, a, v)
+                    } else if op == BinOp::Or {
+                        ctx.arena.app(ctx.base.not_c, a)
+                    } else {
+                        a
+                    };
+                    self.lower_under(ctx, srcs, ast, rhs_id, prop, Option::Some(bty), locals, rec_ctx, next, cond)?
+                };
+                Result::Ok(match op {
+                    BinOp::Implies => ctx.mk_arrow(a, b),
+                    BinOp::Iff => ctx.mk_app2(ctx.base.iff_c, a, b),
+                    BinOp::And => ctx.mk_app2(if prop { ctx.base.and_c } else { ctx.base.bool_and }, a, b),
+                    _ => ctx.mk_app2(if prop { ctx.base.or_c } else { ctx.base.bool_or }, a, b),
+                })
             }
             BinOp::Eq | BinOp::Ne => {
-                let lt = self.lower_expr(ctx, srcs, ast, lhs_id, false, Option::None, locals, rec_ctx, next)?;
-                let lty = self.infer_ast_term_ty(ctx, lt, locals.as_slice());
-                let rt = self.lower_expr(ctx, srcs, ast, rhs_id, false, Option::Some(lty), locals, rec_ctx, next)?;
-                let eq_p = ctx.mk_eq(lty, lt, rt);
-                if op == BinOp::Eq {
-                    if as_prop {
-                        Result::Ok(eq_p)
-                    } else if lty == ctx.base.nat_ty {
-                        Result::Ok(ctx.mk_app2(ctx.base.nat_beq, lt, rt))
-                    } else if let Option::Some(dec) = ctx.build_decidable(eq_p, 8u32) {
-                        Result::Ok(ctx.mk_app2(ctx.base.decidable_decide, eq_p, dec))
-                    } else {
-                        Result::Ok(eq_p)
-                    }
+                let (l, lty0) = self.lower_side(ctx, srcs, ast, lhs_id, Option::None, rs, locals, rec_ctx, next)?;
+                let rexp = if lty0 == ctx.base.nat_ty { Option::None } else { Option::Some(lty0) };
+                let (r, rty) = self.lower_side(ctx, srcs, ast, rhs_id, rexp, ls, locals, rec_ctx, next)?;
+                let mut lty = lty0;
+                let (x, y) = if lty0 == int_ty || rty == int_ty {
+                    lty = int_ty;
+                    (side_to_int(ctx, l, lty0 == int_ty), side_to_int(ctx, r, rty == int_ty))
                 } else {
-                    let ne_p = ctx.arena.app(ctx.base.not_c, eq_p);
-                    if as_prop {
-                        Result::Ok(ne_p)
-                    } else if lty == ctx.base.nat_ty {
-                        Result::Ok(ctx.arena.app(ctx.base.bool_not, ctx.mk_app2(ctx.base.nat_beq, lt, rt)))
-                    } else if let Option::Some(dec) = ctx.build_decidable(ne_p, 8u32) {
-                        Result::Ok(ctx.mk_app2(ctx.base.decidable_decide, ne_p, dec))
-                    } else {
-                        Result::Ok(ne_p)
-                    }
+                    eq_sides(ctx, l, r)
+                };
+                let eq_p = ctx.mk_eq(lty, x, y);
+                let p = if op == BinOp::Eq { eq_p } else { ctx.arena.app(ctx.base.not_c, eq_p) };
+                if as_prop {
+                    return Result::Ok(p);
+                }
+                if lty == ctx.base.nat_ty {
+                    let b = ctx.mk_app2(ctx.base.nat_beq, x, y);
+                    return Result::Ok(if op == BinOp::Eq { b } else { ctx.arena.app(ctx.base.bool_not, b) });
+                }
+                match ctx.build_decidable(p, 8u32) {
+                    Option::Some(dec) => Result::Ok(ctx.mk_app2(ctx.base.decidable_decide, p, dec)),
+                    Option::None => Result::Ok(p),
                 }
             }
             BinOp::Le | BinOp::Lt | BinOp::Ge | BinOp::Gt => {
-                let lt0 = self.lower_expr(ctx, srcs, ast, lhs_id, false, Option::None, locals, rec_ctx, next)?;
-                let lty0 = self.infer_ast_term_ty(ctx, lt0, locals.as_slice());
-                let rt0 = self.lower_expr(ctx, srcs, ast, rhs_id, false, if lty0 == ctx.base.int_ty { Option::Some(ctx.base.int_ty) } else { Option::None }, locals, rec_ctx, next)?;
-                let rty0 = self.infer_ast_term_ty(ctx, rt0, locals.as_slice());
-                if lty0 == ctx.base.int_ty || rty0 == ctx.base.int_ty {
-                    ctx.ensure_int_arith_helpers();
-                    let lt = if lty0 == ctx.base.int_ty { lt0 } else { self.lower_expr(ctx, srcs, ast, lhs_id, false, Option::Some(ctx.base.int_ty), locals, rec_ctx, next)? };
-                    let rt = if rty0 == ctx.base.int_ty { rt0 } else { self.lower_expr(ctx, srcs, ast, rhs_id, false, Option::Some(ctx.base.int_ty), locals, rec_ctx, next)? };
-                    return match op {
-                        BinOp::Le => Result::Ok(ctx.mk_app2(ctx.helpers.int_le_def, lt, rt)),
-                        BinOp::Lt => Result::Ok(ctx.mk_app2(ctx.helpers.int_lt_def, lt, rt)),
-                        BinOp::Ge => Result::Ok(ctx.mk_app2(ctx.helpers.int_le_def, rt, lt)),
-                        BinOp::Gt => Result::Ok(ctx.mk_app2(ctx.helpers.int_lt_def, rt, lt)),
-                        _ => Result::Err(SpecElabErr::UnsupportedExpr(String::from_str("unsupported binary operator"))),
-                    };
+                let (mut l, lty) = self.lower_side(ctx, srcs, ast, lhs_id, Option::None, rs, locals, rec_ctx, next)?;
+                let rexp = if lty == int_ty { Option::Some(int_ty) } else { Option::None };
+                let (mut r, rty) = self.lower_side(ctx, srcs, ast, rhs_id, rexp, ls, locals, rec_ctx, next)?;
+                if lty != int_ty && rty != int_ty {
+                    return order_cmp(ctx, op, l, r, as_prop);
                 }
-                let lt = lt0;
-                let rt = rt0;
-                if as_prop {
-                    match op {
-                        BinOp::Le => Result::Ok(ctx.mk_app2(ctx.base.nat_le, lt, rt)),
-                        BinOp::Lt => Result::Ok(ctx.mk_app2(ctx.base.nat_lt, lt, rt)),
-                        BinOp::Ge => Result::Ok(ctx.mk_app2(ctx.base.nat_le, rt, lt)),
-                        BinOp::Gt => Result::Ok(ctx.mk_app2(ctx.base.nat_lt, rt, lt)),
-                        _ => Result::Err(SpecElabErr::UnsupportedExpr(String::from_str("unsupported binary operator"))),
-                    }
-                } else {
-                    match op {
-                        BinOp::Le => Result::Ok(ctx.mk_app2(ctx.base.nat_ble, lt, rt)),
-                        BinOp::Ge => Result::Ok(ctx.mk_app2(ctx.base.nat_ble, rt, lt)),
-                        BinOp::Lt => Result::Ok(ctx.mk_app2(ctx.base.nat_ble, ctx.arena.app(ctx.base.nat_succ, lt), rt)),
-                        BinOp::Gt => Result::Ok(ctx.mk_app2(ctx.base.nat_ble, ctx.arena.app(ctx.base.nat_succ, rt), lt)),
-                        _ => Result::Err(SpecElabErr::UnsupportedExpr(String::from_str("unsupported binary operator"))),
-                    }
+                if lty != int_ty {
+                    l = self.lower_side(ctx, srcs, ast, lhs_id, Option::Some(int_ty), rs, locals, rec_ctx, next)?.0;
                 }
+                if rty != int_ty {
+                    r = self.lower_side(ctx, srcs, ast, rhs_id, Option::Some(int_ty), ls, locals, rec_ctx, next)?.0;
+                }
+                let x = side_to_int(ctx, l, true);
+                let y = side_to_int(ctx, r, true);
+                ctx.ensure_int_arith_helpers();
+                let (a, b) = if op == BinOp::Ge || op == BinOp::Gt { (y, x) } else { (x, y) };
+                let f = if op == BinOp::Le || op == BinOp::Ge { ctx.helpers.int_le_def } else { ctx.helpers.int_lt_def };
+                Result::Ok(ctx.mk_app2(f, a, b))
             }
             BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem => {
-                // Fast check for `k - 1` inside `Nat.rec`!
+                // `k - 1` on the recursion variable inside `Nat.rec` is its predecessor.
                 if op == BinOp::Sub {
-                    if let Option::Some(rc) = rec_ctx {
-                        if let Option::Some((kname, pred_t, _, _)) = &rc.nat_rec {
-                            if let ExprKind::Path(lp) = &ast.exprs.as_slice()[(lhs_id).as_usize()].kind {
-                                let ln = type_path_last(srcs, lp);
-                                if str_eq(ln.as_str(), kname.as_str()) {
-                                    if let ExprKind::Lit(LitAst::Int { neg: false, data }) = &ast.exprs.as_slice()[(rhs_id).as_usize()].kind {
-                                        if parse_int_lit_u64(srcs, *data) == 1u64 {
-                                            return Result::Ok(*pred_t);
-                                        }
-                                    }
-                                }
-                            }
-                        }
+                    if let Option::Some(pred) = self.rec_pred(ctx, srcs, ast, lhs_id, rhs_id, locals.as_slice(), rec_ctx) {
+                        return Result::Ok(pred);
                     }
                 }
-                let lt0 = self.lower_expr(ctx, srcs, ast, lhs_id, false, expected_ty, locals, rec_ctx, next)?;
-                let lty0 = self.infer_ast_term_ty(ctx, lt0, locals.as_slice());
-                let rt0 = self.lower_expr(ctx, srcs, ast, rhs_id, false, if lty0 == ctx.base.int_ty { Option::Some(ctx.base.int_ty) } else { expected_ty }, locals, rec_ctx, next)?;
-                let rty0 = self.infer_ast_term_ty(ctx, rt0, locals.as_slice());
-                if (op == BinOp::Add || op == BinOp::Sub || op == BinOp::Mul) && (lty0 == ctx.base.int_ty || rty0 == ctx.base.int_ty) {
-                    ctx.ensure_int_arith_helpers();
-                    let lt = if lty0 == ctx.base.int_ty { lt0 } else { self.lower_expr(ctx, srcs, ast, lhs_id, false, Option::Some(ctx.base.int_ty), locals, rec_ctx, next)? };
-                    let rt = if rty0 == ctx.base.int_ty { rt0 } else { self.lower_expr(ctx, srcs, ast, rhs_id, false, Option::Some(ctx.base.int_ty), locals, rec_ctx, next)? };
-                    return match op {
-                        BinOp::Add => Result::Ok(ctx.mk_app2(ctx.helpers.int_add_def, lt, rt)),
-                        BinOp::Sub => Result::Ok(ctx.mk_app2(ctx.helpers.int_sub_def, lt, rt)),
-                        BinOp::Mul => Result::Ok(ctx.mk_app2(ctx.helpers.int_mul_def, lt, rt)),
-                        _ => Result::Err(SpecElabErr::UnsupportedExpr(String::from_str("unsupported binary operator"))),
-                    };
+                // Machine operands: the machine operation, in the operands' own carrier whatever
+                // the context expects (the result is converted afterwards).
+                if let Option::Some((w, signed)) = arith_type(ls, rs, outer)? {
+                    let ws = SrcTy::Word(w, signed);
+                    let cty = carrier(ctx, ws);
+                    self.ob.expect(ws, ws);
+                    let a = self.lower_expr(ctx, srcs, ast, lhs_id, false, cty, locals, rec_ctx, next)?;
+                    self.ob.expect(ws, ws);
+                    let b = self.lower_expr(ctx, srcs, ast, rhs_id, false, cty, locals, rec_ctx, next)?;
+                    return machine_arith(&mut self.ob, ctx, op, w, signed, a, b);
                 }
-                let lt = lt0;
-                let rt = rt0;
-                match op {
-                    BinOp::Add => Result::Ok(ctx.mk_app2(ctx.base.nat_add, lt, rt)),
-                    BinOp::Sub => Result::Ok(ctx.mk_app2(ctx.base.nat_sub, lt, rt)),
-                    BinOp::Mul => Result::Ok(ctx.mk_app2(ctx.base.nat_mul, lt, rt)),
-                    BinOp::Div => Result::Ok(ctx.mk_app2(ctx.base.nat_div, lt, rt)),
-                    BinOp::Rem => Result::Ok(ctx.mk_app2(ctx.base.nat_mod, lt, rt)),
-                    _ => Result::Err(SpecElabErr::UnsupportedExpr(String::from_str("unsupported binary operator"))),
+                // Only an `Int` expectation reaches the operands: a `Nat` one applies to the result.
+                let int_exp = if expected_ty == Option::Some(int_ty) { expected_ty } else { Option::None };
+                self.ob.hint = outer;
+                let mut a = self.lower_expr(ctx, srcs, ast, lhs_id, false, int_exp, locals, rec_ctx, next)?;
+                let aty = self.infer_ast_term_ty(ctx, a, locals.as_slice());
+                self.ob.hint = outer;
+                let bexp = if aty == int_ty { Option::Some(int_ty) } else { int_exp };
+                let mut b = self.lower_expr(ctx, srcs, ast, rhs_id, false, bexp, locals, rec_ctx, next)?;
+                let bty = self.infer_ast_term_ty(ctx, b, locals.as_slice());
+                if aty != int_ty && bty != int_ty && int_exp.is_none() {
+                    return nat_arith(&mut self.ob, ctx, op, a, b);
                 }
+                if aty != int_ty {
+                    self.ob.hint = outer;
+                    a = self.lower_expr(ctx, srcs, ast, lhs_id, false, Option::Some(int_ty), locals, rec_ctx, next)?;
+                }
+                if bty != int_ty {
+                    self.ob.hint = outer;
+                    b = self.lower_expr(ctx, srcs, ast, rhs_id, false, Option::Some(int_ty), locals, rec_ctx, next)?;
+                }
+                int_arith(&mut self.ob, ctx, op, a, b)
             }
-            BinOp::Shr | BinOp::Shl | BinOp::BitAnd => {
-                let lt = self.lower_expr(ctx, srcs, ast, lhs_id, false, Option::Some(ctx.base.nat_ty), locals, rec_ctx, next)?;
-                let rt = self.lower_expr(ctx, srcs, ast, rhs_id, false, Option::Some(ctx.base.nat_ty), locals, rec_ctx, next)?;
-                let rlit = ctx.try_nat_lit(ctx.reduce_whnf(rt, 8u32));
-                if op == BinOp::BitAnd {
-                    if let Option::Some(m) = rlit { if m < 18446744073709551615u64 && ((m + 1u64) & m) == 0u64 { return Result::Ok(ctx.mk_app2(ctx.base.nat_mod, lt, ctx.arena.nat_lit(m + 1u64))); } }
-                    return Result::Err(SpecElabErr::UnsupportedExpr(String::from_str("BitAnd mask")));
+            BinOp::Shl | BinOp::Shr => {
+                // A literal left operand takes the machine type the context asks for.
+                let ws = match (ls, outer) {
+                    (SrcTy::Lit, SrcTy::Word(_, _)) => outer,
+                    _ => ls,
+                };
+                if let SrcTy::Word(_, _) = ws {
+                    self.ob.want = ws;
                 }
-                let p2 = match rlit { Option::Some(k) if k <= 63u64 => ctx.arena.nat_lit(1u64 << u32::truncate(k)), _ => ctx.mk_app2(ctx.base.nat_pow, ctx.arena.nat_lit(2u64), rt) };
-                Result::Ok(ctx.mk_app2(if op == BinOp::Shr { ctx.base.nat_div } else { ctx.base.nat_mul }, lt, p2))
+                let x = self.lower_expr(ctx, srcs, ast, lhs_id, false, Option::None, locals, rec_ctx, next)?;
+                let x_int = self.infer_ast_term_ty(ctx, x, locals.as_slice()) == int_ty;
+                let k = self.lower_expr(ctx, srcs, ast, rhs_id, false, Option::Some(ctx.base.nat_ty), locals, rec_ctx, next)?;
+                shift_at(&mut self.ob, ctx, op == BinOp::Shl, x, x_int, k, ws)
+            }
+            BinOp::BitAnd => {
+                // A literal operand takes the machine type of the other one, else of the context.
+                let ws = match (ls, rs) {
+                    (SrcTy::Word(_, _), _) => ls,
+                    (_, SrcTy::Word(_, _)) => rs,
+                    _ => outer,
+                };
+                self.ob.hint = ws;
+                let x = self.lower_expr(ctx, srcs, ast, lhs_id, false, Option::Some(ctx.base.nat_ty), locals, rec_ctx, next)?;
+                self.ob.hint = ws;
+                let m = self.lower_expr(ctx, srcs, ast, rhs_id, false, Option::Some(ctx.base.nat_ty), locals, rec_ctx, next)?;
+                if let Option::Some(v) = ctx.try_nat_lit(ctx.reduce_whnf(m, 8u32)) {
+                    if v < 18446744073709551615u64 && ((v + 1u64) & v) == 0u64 {
+                        return Result::Ok(ctx.mk_app2(ctx.base.nat_mod, x, ctx.arena.nat_lit(v + 1u64)));
+                    }
+                }
+                Result::Err(SpecElabErr::UnsupportedExpr(String::from_str("BitAnd mask")))
             }
             BinOp::Append => {
+                // The result is typed like the left operand, so both operands are checked
+                // against the expected type, else against that.
+                let seq = if self.ix.src_holds_machine(srcs, ast, want) { want } else { self.relied_src(srcs, ast, lhs_id, locals.as_slice()) };
+                self.ob.want = seq;
                 let lt = self.lower_expr(ctx, srcs, ast, lhs_id, false, expected_ty, locals, rec_ctx, next)?;
                 let lty = self.infer_ast_term_ty(ctx, lt, locals.as_slice());
+                self.ob.want = seq;
                 let rt = self.lower_expr(ctx, srcs, ast, rhs_id, false, Option::Some(lty), locals, rec_ctx, next)?;
                 let (_, la) = ctx.unfold_app_head(lty);
                 let elem_ty = if la.len() == 1usize { la[0usize] } else { ctx.base.nat_ty };
@@ -3308,93 +4233,59 @@ impl AstCrateState {
         }
     }
 
-    fn lower_quant_expr(
+    /// Lowers argument `ai` of the function `full`, converting and range-checking it for the parameter.
+    fn lower_arg(
         &mut self,
         ctx: &mut SpecElabCtx,
         srcs: &[String],
         ast: &AstArena,
-        is_forall: bool,
-        binders: &[QuantBinder],
-        body_bid: BlockId,
+        full: &String,
+        ai: usize,
+        eid: ExprId,
+        expected_ty: Option<TermId>,
         locals: &mut Vec<AstLocal>,
         rec_ctx: Option<&AstRecCtx>,
         limit: u32,
     ) -> Result<TermId, SpecElabErr> with Alloc + div
         decreases limit
     {
-        if limit == 0u32 {
-            return Result::Err(SpecElabErr::UnsupportedExpr(String::from_str("quant depth limit")));
+        let ps = self.ix.param_src(srcs, ast, full, ai);
+        if ps != SrcTy::Unknown {
+            self.ob.want = ps;
         }
-        let next = limit - 1u32;
-        let mark = locals.len();
-        let mut qbinds = Vec::<(NameId, FVarId, TermId, Option<TermId>)>::with_capacity(binders.len());
-        for bi in 0usize..binders.len() {
-            match &binders[bi] {
-                QuantBinder::Typed { pat, ty, .. } => {
-                    let pname = pat_ident_name(srcs, ast, *pat);
-                    let pnm = ctx.arena.intern_name(&Name::str1(pname.as_str()));
-                    let pty = self.lower_type(ctx, srcs, ast, *ty, Option::None, Option::None, 24u32)?;
-                    let (fv, ft) = ctx.fresh_fvar();
-                    qbinds.push((pnm, fv, pty, Option::None));
-                    locals.push(AstLocal { name: pname, fvar: fv, term: ft, ty: pty });
-                }
-                QuantBinder::Bounded { pat, domain, .. } => {
-                    let pname = pat_ident_name(srcs, ast, *pat);
-                    let pnm = ctx.arena.intern_name(&Name::str1(pname.as_str()));
-                    let (fv, ft) = ctx.fresh_fvar();
-                    let guard_opt = match &ast.exprs.as_slice()[(*domain).as_usize()].kind {
-                        ExprKind::Range { lo, hi, inclusive } => {
-                            let mut g_parts = Vec::<TermId>::new();
-                            if let Option::Some(le) = lo {
-                                let lo_t = self.lower_expr(ctx, srcs, ast, *le, false, Option::Some(ctx.base.nat_ty), locals, rec_ctx, next)?;
-                                if lo_t != ctx.arena.nat_lit(0u64) {
-                                    g_parts.push(ctx.mk_app2(ctx.base.nat_le, lo_t, ft));
-                                }
-                            }
-                            if let Option::Some(he) = hi {
-                                let hi_t = self.lower_expr(ctx, srcs, ast, *he, false, Option::Some(ctx.base.nat_ty), locals, rec_ctx, next)?;
-                                if *inclusive {
-                                    g_parts.push(ctx.mk_app2(ctx.base.nat_le, ft, hi_t));
-                                } else {
-                                    g_parts.push(ctx.mk_app2(ctx.base.nat_lt, ft, hi_t));
-                                }
-                            }
-                            if g_parts.is_empty() {
-                                Option::None
-                            } else if g_parts.len() == 1usize {
-                                Option::Some(g_parts[0usize])
-                            } else {
-                                Option::Some(ctx.mk_app2(ctx.base.and_c, g_parts[0usize], g_parts[1usize]))
-                            }
-                        }
-                        _ => Option::None,
-                    };
-                    qbinds.push((pnm, fv, ctx.base.nat_ty, guard_opt));
-                    locals.push(AstLocal { name: pname, fvar: fv, term: ft, ty: ctx.base.nat_ty });
-                }
+        let exp = match expected_ty {
+            Option::Some(e) => Option::Some(e),
+            Option::None => carrier(ctx, ps),
+        };
+        self.lower_expr(ctx, srcs, ast, eid, false, exp, locals, rec_ctx, limit)
+    }
+
+    /// `eid` converted to `target`: `as` requires the value to fit, `M::truncate` (`wraps`) keeps
+    /// the low bits (two's complement).
+    fn lower_cast(
+        &mut self,
+        ctx: &mut SpecElabCtx,
+        srcs: &[String],
+        ast: &AstArena,
+        eid: ExprId,
+        target: SrcTy,
+        wraps: bool,
+        locals: &mut Vec<AstLocal>,
+        rec_ctx: Option<&AstRecCtx>,
+        limit: u32,
+    ) -> Result<TermId, SpecElabErr> with Alloc + div
+        decreases limit
+    {
+        let lossless = match target {
+            SrcTy::Word(bits, signed) => {
+                let mut env = src_env(locals.as_slice());
+                self.ix.fits(srcs, ast, eid, bits, signed, &mut env, src_self(locals.as_slice()), 32u32)
             }
-        }
-        let mut acc = self.lower_block_expr(ctx, srcs, ast, body_bid, true, Option::Some(ctx.base.prop_ty), locals, rec_ctx, next)?;
-        while locals.len() > mark decreases locals.len() {
-            let _ = locals.pop();
-        }
-        let mut bi = qbinds.len();
-        while bi > 0usize decreases bi {
-            bi -= 1usize;
-            if is_forall {
-                if let Option::Some(g) = qbinds[bi].3 {
-                    acc = ctx.mk_arrow(g, acc);
-                }
-                acc = ctx.mk_forall_fv(qbinds[bi].0, BinderInfo::Default, qbinds[bi].2, qbinds[bi].1, acc);
-            } else {
-                if let Option::Some(g) = qbinds[bi].3 {
-                    acc = ctx.mk_app2(ctx.base.and_c, g, acc);
-                }
-                let pred = ctx.mk_lam_fv(qbinds[bi].0, BinderInfo::Default, qbinds[bi].2, qbinds[bi].1, acc);
-                acc = ctx.mk_app2(ctx.base.exists_1, qbinds[bi].2, pred);
-            }
-        }
-        Result::Ok(acc)
+            _ => false,
+        };
+        let t = self.lower_expr(ctx, srcs, ast, eid, false, Option::None, locals, rec_ctx, limit)?;
+        let t_ty = self.infer_ast_term_ty(ctx, t, locals.as_slice());
+        cast_to(&mut self.ob, ctx, t, t_ty, target, lossless, wraps)
     }
 
     fn lower_call_expr(
@@ -3409,6 +4300,7 @@ impl AstCrateState {
         locals: &mut Vec<AstLocal>,
         rec_ctx: Option<&AstRecCtx>,
         limit: u32,
+        want: SrcTy,
     ) -> Result<TermId, SpecElabErr> with Alloc + div
         decreases limit
     {
@@ -3417,27 +4309,53 @@ impl AstCrateState {
         }
         let next = limit - 1u32;
 
-        if let ExprKind::Path(p) = &ast.exprs.as_slice()[(callee_id).as_usize()].kind {
-            let segs = type_path_segs(srcs, p);
+        // A local shadows any function, type or recursive call of the same name: it is applied as
+        // the value it holds (path 5).
+        let named = match &ast.exprs.as_slice()[(callee_id).as_usize()].kind {
+            ExprKind::Path(p) if self.local_named(srcs, ast, callee_id, locals.as_slice()).is_none() => Option::Some(p),
+            _ => Option::None,
+        };
+        if let Option::Some(p) = named {
+            let segs = self.scope.expr_path_segs(srcs, p);
+            self.require_plain_path(segs.as_slice(), 2usize)?;
             let last = if segs.is_empty() { "" } else { segs[segs.len() - 1usize].as_str() };
             let prev = if segs.len() >= 2usize { segs[segs.len() - 2usize].as_str() } else { "" };
 
             // 1. Check recursive self-call inside `rec_ctx`!
             if let Option::Some(rc) = rec_ctx {
-                let matches_rec = str_eq(last, rc.fn_short_name.as_str())
-                    || (segs.len() >= 2usize && {
-                        let mut full = String::from_str(prev);
-                        full.push_str("::");
-                        full.push_str(last);
-                        str_eq(full.as_str(), rc.fn_full_name.as_str())
-                    });
+                let full_match = segs.len() >= 2usize && {
+                    let mut full = String::from_str(prev);
+                    full.push_str("::");
+                    full.push_str(last);
+                    str_eq(full.as_str(), rc.fn_full_name.as_str())
+                };
+                // A method is only `Type::m`; a free function is its name, however module-qualified.
+                let matches_rec = !segs.is_empty() && (full_match
+                    || (str_eq(rc.fn_full_name.as_str(), rc.fn_short_name.as_str())
+                        && str_eq(last, rc.fn_short_name.as_str())
+                        && self.scope.last_segment_may_name(segs.as_slice())));
                 if matches_rec {
                     if let Option::Some(ih_t) = rc.fuel_rec {
                         let mut cur = ih_t;
+                        let mut actuals = Vec::<TermId>::with_capacity(args.len());
                         for ai in 0usize..args.len() {
-                            let av = self.lower_expr(ctx, srcs, ast, args[ai].expr, false, Option::None, locals, rec_ctx, next)?;
+                            let av = self.lower_arg(ctx, srcs, ast, &rc.fn_full_name, ai, args[ai].expr, Option::None, locals, rec_ctx, next)?;
+                            actuals.push(av);
                             cur = ctx.arena.app(cur, av);
                         }
+                        self.require_pre(ctx, srcs, ast, &rc.fn_full_name, actuals.as_slice(), locals.as_slice(), next)?;
+                        let Option::Some((here, m, fvs)) = &rc.measure else {
+                            return Result::Err(SpecElabErr::Obligation(String::from_str("a recursive ghost call without a measure")));
+                        };
+                        if fvs.len() != actuals.len() {
+                            return Result::Err(SpecElabErr::Obligation(String::from_str("a recursive ghost call whose measure cannot be stated")));
+                        }
+                        let mut there = *m;
+                        for i in 0usize..fvs.len() {
+                            there = ctx.subst_fvar(there, fvs[i], actuals[i]);
+                        }
+                        let goal = ctx.mk_app2(ctx.base.nat_lt, there, *here);
+                        self.ob.require(ctx, goal, "a recursive ghost call may not lower the `decreases` measure")?;
                         return Result::Ok(cur);
                     }
                 }
@@ -3458,58 +4376,66 @@ impl AstCrateState {
                         }
                     }
                     let mut ih_head: Option<TermId> = Option::None;
-                    if let Option::Some(an) = &rec_arg_name {
+                    if let Option::Some(at) = rec_arg_term {
                         for ii in 0usize..rc.ih_by_var.len() {
-                            if str_eq(rc.ih_by_var[ii].0.as_str(), an.as_str()) {
+                            if rc.ih_by_var[ii].0 == at {
                                 ih_head = Option::Some(rc.ih_by_var[ii].1);
                                 break;
                             }
                         }
                     }
                     if ih_head.is_none() {
-                        if let Option::Some((lname, _, tl_t, _, ih_t, is_nil)) = &rc.list_rec {
-                            if !*is_nil && (self.is_list_tail_expr(srcs, ast, rec_arg_e, lname.as_str()) || rec_arg_term == Option::Some(*tl_t)) {
+                        if let Option::Some((lname, h_t, tl_t, elem_ty, ih_t, is_nil)) = &rc.list_rec {
+                            let whole = ctx.mk_app3(ctx.base.list_cons_0, *elem_ty, *h_t, *tl_t);
+                            if !*is_nil && ((is_list_tail_expr(srcs, ast, rec_arg_e, lname.as_str()) && names_term(locals.as_slice(), lname.as_str(), whole)) || rec_arg_term == Option::Some(*tl_t)) {
                                 ih_head = Option::Some(*ih_t);
                             }
                         }
                     }
                     if ih_head.is_none() {
                         if let Option::Some((kname, pred_t, ih_t, is_zero)) = &rc.nat_rec {
-                            if !*is_zero && (self.is_nat_pred_expr(srcs, ast, rec_arg_e, kname.as_str()) || rec_arg_term == Option::Some(*pred_t)) {
+                            let whole = ctx.arena.app(ctx.base.nat_succ, *pred_t);
+                            if !*is_zero && ((is_nat_pred_expr(srcs, ast, rec_arg_e, kname.as_str()) && names_term(locals.as_slice(), kname.as_str(), whole)) || rec_arg_term == Option::Some(*pred_t)) {
                                 ih_head = Option::Some(*ih_t);
                             }
                         }
                     }
                     if let Option::Some(mut cur) = ih_head {
+                        let (_, reqs) = self.spec_pre(srcs, ast, &rc.fn_full_name);
+                        let mut actuals = Vec::<TermId>::with_capacity(args.len());
                         for ai in 0usize..args.len() {
-                            if ai != rc.rec_param_idx {
-                                let av = self.lower_expr(ctx, srcs, ast, args[ai].expr, false, Option::None, locals, rec_ctx, next)?;
-                                cur = ctx.arena.app(cur, av);
+                            if ai != rc.rec_param_idx || !reqs.is_empty() {
+                                let av = self.lower_arg(ctx, srcs, ast, &rc.fn_full_name, ai, args[ai].expr, Option::None, locals, rec_ctx, next)?;
+                                actuals.push(av);
+                                if ai != rc.rec_param_idx {
+                                    cur = ctx.arena.app(cur, av);
+                                }
                             }
                         }
+                        self.require_pre(ctx, srcs, ast, &rc.fn_full_name, actuals.as_slice(), locals.as_slice(), next)?;
                         return Result::Ok(cur);
                     }
                 }
             }
 
             // 2. Built-in container constructors: `Seq::empty`, `Seq::singleton`, `Seq::cons`, `Option::Some`, `Map::empty`, `Set::empty`, `Nat::pow`.
-            if str_eq(last, "truncate") && args.len() == 1usize && (str_eq(prev, "u32") || str_eq(prev, "u16") || str_eq(prev, "u8") || str_eq(prev, "u64") || str_eq(prev, "usize")) {
-                let e_t = self.lower_expr(ctx, srcs, ast, args[0usize].expr, false, Option::Some(ctx.base.nat_ty), locals, rec_ctx, next)?;
-                let m = if str_eq(prev, "u32") { 4294967296u64 } else if str_eq(prev, "u16") { 65536u64 } else if str_eq(prev, "u8") { 256u64 } else { 0u64 };
-                return Result::Ok(if m > 0u64 { ctx.mk_app2(ctx.base.nat_mod, e_t, ctx.arena.nat_lit(m)) } else { e_t });
-            }
-            if str_eq(last, "narrow") && args.len() == 1usize {
-                let is_u = str_eq(prev, "u8") || str_eq(prev, "u16") || str_eq(prev, "u32") || str_eq(prev, "u64") || str_eq(prev, "usize");
-                let is_i = str_eq(prev, "i8") || str_eq(prev, "i16") || str_eq(prev, "i32") || str_eq(prev, "i64") || str_eq(prev, "isize");
-                if is_u || is_i {
-                    let target_ty = if is_i { ctx.base.int_ty } else { ctx.base.nat_ty };
-                    return self.lower_expr(ctx, srcs, ast, args[0usize].expr, false, Option::Some(target_ty), locals, rec_ctx, next);
+            if (str_eq(last, "truncate") || str_eq(last, "narrow")) && args.len() == 1usize {
+                if let Option::Some((bits, signed)) = machine_int(prev) {
+                    let target = SrcTy::Word(bits, signed);
+                    if str_eq(last, "truncate") {
+                        return self.lower_cast(ctx, srcs, ast, args[0usize].expr, target, true, locals, rec_ctx, next);
+                    }
+                    // `M::narrow(e)` requires `e` to be representable in `M`.
+                    self.ob.want = target;
+                    let cty = carrier(ctx, target);
+                    return self.lower_expr(ctx, srcs, ast, args[0usize].expr, false, cty, locals, rec_ctx, next);
                 }
             }
             if prev.is_empty() {
                 let ts = String::from_str(last);
                 if let Option::Some(tidx) = self.type_by_name.get(&ts) {
                     let tidx_v = *tidx;
+                    self.require_unique(type_key(last).as_str())?;
                     if self.types[tidx_v].is_struct {
                         let _ = self.elaborate_type_idx(ctx, srcs, ast, tidx_v)?;
                         let ikey = self.types[tidx_v].key_id;
@@ -3527,11 +4453,13 @@ impl AstCrateState {
                         }
                         if matched {
                             let mut cur = ctx.arena.const_term(ctor_nm, &[]);
+                            let decl = self.ix.decl_of(last);
                             for ai in 0usize..args.len() {
+                                self.ob.want = self.field_src(srcs, ast, decl, last, ai);
                                 let av = self.lower_expr(ctx, srcs, ast, args[ai].expr, false, Option::Some(ftys[ai]), locals, rec_ctx, next)?;
                                 cur = ctx.arena.app(cur, av);
                             }
-                            return Result::Ok(cur);
+                            return self.built(cur);
                         }
                     }
                 }
@@ -3544,30 +4472,40 @@ impl AstCrateState {
                             if !alist.is_empty() { if let GenericArgAst::TypeOrRow(ts, _) = &alist[0usize] { if ts.len() == 1usize { elem_ty_opt = Option::Some(self.lower_type(ctx, srcs, ast, ts[0usize], Option::None, Option::None, 24u32)?); } } }
                         }
                     }
-                    return Result::Ok(ctx.arena.app(ctx.base.list_nil_0, match elem_ty_opt { Option::Some(t) => t, Option::None => ctx.base.nat_ty }));
+                    let nil_e = ctx.arena.app(ctx.base.list_nil_0, match elem_ty_opt { Option::Some(t) => t, Option::None => ctx.base.nat_ty });
+                    return self.built(nil_e);
                 }
                 if str_eq(last, "singleton") && args.len() == 1usize {
+                    self.ob.want = self.ix.elem_src(srcs, ast, want, src_self(locals.as_slice()));
                     let x = self.lower_expr(ctx, srcs, ast, args[0usize].expr, false, Option::None, locals, rec_ctx, next)?;
                     let ety = self.infer_ast_term_ty(ctx, x, locals.as_slice());
                     let nil_e = ctx.arena.app(ctx.base.list_nil_0, ety);
-                    return Result::Ok(ctx.mk_app3(ctx.base.list_cons_0, ety, x, nil_e));
+                    let one = ctx.mk_app3(ctx.base.list_cons_0, ety, x, nil_e);
+                    return self.built(one);
                 }
                 if str_eq(last, "cons") && args.len() == 2usize {
+                    self.ob.want = self.ix.elem_src(srcs, ast, want, src_self(locals.as_slice()));
                     let h = self.lower_expr(ctx, srcs, ast, args[0usize].expr, false, Option::None, locals, rec_ctx, next)?;
                     let ety = self.infer_ast_term_ty(ctx, h, locals.as_slice());
                     let list_e = ctx.arena.app(ctx.base.list_0, ety);
+                    self.ob.want = want;
                     let tl = self.lower_expr(ctx, srcs, ast, args[1usize].expr, false, Option::Some(list_e), locals, rec_ctx, next)?;
-                    return Result::Ok(ctx.mk_app3(ctx.base.list_cons_0, ety, h, tl));
+                    let all = ctx.mk_app3(ctx.base.list_cons_0, ety, h, tl);
+                    return self.built(all);
                 }
                 if str_eq(last, "from") && args.len() == 1usize {
-                    return self.lower_expr(ctx, srcs, ast, args[0usize].expr, false, expected_ty, locals, rec_ctx, next);
+                    self.ob.want = want;
+                    let all = self.lower_expr(ctx, srcs, ast, args[0usize].expr, false, expected_ty, locals, rec_ctx, next)?;
+                    return self.built(all);
                 }
             }
             if str_eq(prev, "Option") && str_eq(last, "Some") && args.len() == 1usize {
                 ctx.ensure_option_inductive();
+                self.ob.want = self.ix.opt_elem(srcs, ast, want);
                 let x = self.lower_expr(ctx, srcs, ast, args[0usize].expr, false, Option::None, locals, rec_ctx, next)?;
                 let ety = self.infer_ast_term_ty(ctx, x, locals.as_slice());
-                return Result::Ok(ctx.mk_app2(ctx.helpers.opt_some_0, ety, x));
+                let some_v = ctx.mk_app2(ctx.helpers.opt_some_0, ety, x);
+                return self.built(some_v);
             }
             if str_eq(prev, "Map") && str_eq(last, "empty") && args.is_empty() {
                 ctx.ensure_option_inductive();
@@ -3584,7 +4522,8 @@ impl AstCrateState {
                 };
                 let (fk, _) = ctx.fresh_fvar();
                 let none_v = ctx.arena.app(ctx.helpers.opt_none_0, v_ty);
-                return Result::Ok(ctx.mk_lam_fv(ctx.base.nm_x, BinderInfo::Default, k_ty, fk, none_v));
+                let empty_map = ctx.mk_lam_fv(ctx.base.nm_x, BinderInfo::Default, k_ty, fk, none_v);
+                return self.built(empty_map);
             }
             if str_eq(prev, "Set") && str_eq(last, "empty") && args.is_empty() {
                 let e_ty = match expected_ty {
@@ -3595,10 +4534,12 @@ impl AstCrateState {
                     Option::None => ctx.base.nat_ty,
                 };
                 let (fx, _) = ctx.fresh_fvar();
-                return Result::Ok(ctx.mk_lam_fv(ctx.base.nm_x, BinderInfo::Default, e_ty, fx, ctx.base.false_ty));
+                let empty_set = ctx.mk_lam_fv(ctx.base.nm_x, BinderInfo::Default, e_ty, fx, ctx.base.false_ty);
+                return self.built(empty_set);
             }
             if str_eq(prev, "String") && str_eq(last, "from_str") && args.len() == 1usize {
-                return self.lower_expr(ctx, srcs, ast, args[0usize].expr, false, Option::Some(ctx.base.string_ty), locals, rec_ctx, next);
+                let text = self.lower_expr(ctx, srcs, ast, args[0usize].expr, false, Option::Some(ctx.base.string_ty), locals, rec_ctx, next)?;
+                return self.built(text);
             }
 
             // 3. Enum variant constructor call `EnumType::Variant(a1, ...)`.
@@ -3606,12 +4547,13 @@ impl AstCrateState {
                 let prev_s = String::from_str(prev);
                 if let Option::Some(tidx) = self.type_by_name.get(&prev_s) {
                     let tidx_v = *tidx;
+                    self.require_unique(type_key(prev).as_str())?;
                     let _ = self.elaborate_type_idx(ctx, srcs, ast, tidx_v)?;
                     let ikey = self.types[tidx_v].key_id;
                     let mut cinfo: Option<(NameId, Vec<TermId>)> = Option::None;
                     if let Option::Some(im) = ctx.inducts.get(&ikey) {
                         for ci in 0usize..im.ctors.len() {
-                            if str_eq(im.ctors[ci].short_name.as_str(), last) {
+                            if !self.types[tidx_v].is_struct && str_eq(im.ctors[ci].short_name.as_str(), last) {
                                 let mut ftys = Vec::<TermId>::with_capacity(im.ctors[ci].fields.len());
                                 for fi in 0usize..im.ctors[ci].fields.len() {
                                     ftys.push(im.ctors[ci].fields[fi].ty);
@@ -3623,13 +4565,24 @@ impl AstCrateState {
                     }
                     if let Option::Some((cnm, ftys)) = cinfo {
                         let mut cur = ctx.arena.const_term(cnm, &[]);
+                        let decl = self.ix.decl_of(prev);
                         for ai in 0usize..args.len() {
                             let exp_a = if ai < ftys.len() { Option::Some(ftys[ai]) } else { Option::None };
+                            self.ob.want = self.field_src(srcs, ast, decl, last, ai);
                             let av = self.lower_expr(ctx, srcs, ast, args[ai].expr, false, exp_a, locals, rec_ctx, next)?;
                             cur = ctx.arena.app(cur, av);
                         }
-                        return Result::Ok(cur);
+                        return self.built(cur);
                     }
+                }
+            }
+
+            // A name shared with a `#[kernel]` spec cannot be resolved here: refuse, never guess.
+            for ai in 0usize..self.ambiguous_kernel.len() {
+                if str_eq(self.ambiguous_kernel[ai].as_str(), last) {
+                    let mut m = String::from_str("ambiguous name shared by a #[kernel] spec: ");
+                    m.push_str(last);
+                    return Result::Err(SpecElabErr::UnsupportedExpr(m));
                 }
             }
 
@@ -3642,14 +4595,16 @@ impl AstCrateState {
             } else {
                 String::from_str(last)
             };
-            let fidx_opt = match self.fn_by_full.get(&lookup_key) {
-                Option::Some(i) => Option::Some(*i),
+            let by_last = !segs.is_empty() && self.scope.last_segment_may_name(segs.as_slice());
+            let (fidx_opt, found_key) = match self.fn_by_full.get(&lookup_key) {
+                Option::Some(i) => (Option::Some(*i), lookup_key.clone()),
                 Option::None => match self.fn_by_full.get(&String::from_str(last)) {
-                    Option::Some(i) => Option::Some(*i),
-                    Option::None => Option::None,
+                    Option::Some(i) if by_last => (Option::Some(*i), String::from_str(last)),
+                    _ => (Option::None, String::new()),
                 },
             };
             if let Option::Some(fidx) = fidx_opt {
+                self.require_unique(found_key.as_str())?;
                 let f_cic = self.elaborate_fn_idx(ctx, srcs, ast, fidx)?;
                 let f_key = self.fns[fidx].key_id;
                 let mut ptys = Vec::<TermId>::new();
@@ -3679,10 +4634,34 @@ impl AstCrateState {
                     }
                 }
                 let mut cur = ctx.arena.const_term(f_cic, &[]);
+                let full = self.fns[fidx].full_name.clone();
+                // An executable model takes and returns bit patterns.
+                let (bits, ret_bits) = self.exec_boundary(srcs, ast, fidx)?;
+                // Generic type parameters lead `ptys`.
+                let skip = ptys.len().saturating_sub(args.len());
+                let mut actuals = Vec::<TermId>::with_capacity(args.len());
                 for ai in 0usize..args.len() {
-                    let exp_a = if ai < ptys.len() { Option::Some(ptys[ai]) } else { Option::None };
-                    let av = self.lower_expr(ctx, srcs, ast, args[ai].expr, false, exp_a, locals, rec_ctx, next)?;
+                    let exp_a = if skip + ai < ptys.len() { Option::Some(ptys[skip + ai]) } else { Option::None };
+                    // The element of `Seq::filled(n, x)` has the element type of the sequence it builds.
+                    let mut slot = SrcTy::Unknown;
+                    if ai == 1usize && str_eq(prev, "Seq") && str_eq(last, "filled") {
+                        slot = self.ix.elem_src(srcs, ast, want, src_self(locals.as_slice()));
+                    }
+                    let av = if ai < bits.len() && bits[ai] != 0u32 {
+                        self.lower_bits_arg(ctx, srcs, ast, args[ai].expr, bits[ai], locals, rec_ctx, next)?
+                    } else if slot == SrcTy::Unknown {
+                        self.lower_arg(ctx, srcs, ast, &full, ai, args[ai].expr, exp_a, locals, rec_ctx, next)?
+                    } else {
+                        self.ob.want = slot;
+                        let exp = match carrier(ctx, slot) { Option::Some(c) => Option::Some(c), Option::None => exp_a };
+                        self.lower_expr(ctx, srcs, ast, args[ai].expr, false, exp, locals, rec_ctx, next)?
+                    };
+                    actuals.push(av);
                     cur = ctx.arena.app(cur, av);
+                }
+                self.require_pre(ctx, srcs, ast, &full, actuals.as_slice(), locals.as_slice(), next)?;
+                if ret_bits != 0u32 {
+                    cur = cast_signed(ctx, cur, ret_bits)?;
                 }
                 if as_prop && rty == ctx.base.bool_ty {
                     return Result::Ok(ctx.mk_eq(ctx.base.bool_ty, cur, ctx.base.bool_true));
@@ -3691,18 +4670,23 @@ impl AstCrateState {
             }
 
             // 4b. Bodiless `#[kernel("...")]` external Lean spec ghost function (universally quantified, ZERO custom axioms).
-            let kidx_opt = match self.kernel_fn_by_name.get(&String::from_str(last)) {
-                Option::Some(i) => Option::Some(*i),
-                Option::None => Option::None,
+            let full = String::from_str(last);
+            let kidx_opt = match self.kernel_fn_by_name.get(&full) {
+                Option::Some(i) if by_last => Option::Some(*i),
+                _ => Option::None,
             };
             if let Option::Some(kidx) = kidx_opt {
+                self.require_unique(last)?;
                 let (ft, ptys, rty) = self.ensure_kernel_fn_lowered(ctx, srcs, ast, kidx)?;
                 let mut cur = ft;
+                let mut actuals = Vec::<TermId>::with_capacity(args.len());
                 for ai in 0usize..args.len() {
                     let exp_a = if ai < ptys.len() { Option::Some(ptys[ai]) } else { Option::None };
-                    let av = self.lower_expr(ctx, srcs, ast, args[ai].expr, false, exp_a, locals, rec_ctx, next)?;
+                    let av = self.lower_arg(ctx, srcs, ast, &full, ai, args[ai].expr, exp_a, locals, rec_ctx, next)?;
+                    actuals.push(av);
                     cur = ctx.arena.app(cur, av);
                 }
+                self.require_pre(ctx, srcs, ast, &full, actuals.as_slice(), locals.as_slice(), next)?;
                 if as_prop && rty == ctx.base.bool_ty {
                     return Result::Ok(ctx.mk_eq(ctx.base.bool_ty, cur, ctx.base.bool_true));
                 }
@@ -3710,11 +4694,25 @@ impl AstCrateState {
             }
         }
 
-        // 5. Higher-order function value call `f(a1, ...)`.
+        // 5. Higher-order function value call `f(a1, ...)`. Arguments are checked against the
+        // parameters of the closure or function that is applied, else of its function type.
+        let params = match self.callee_param_tys(srcs, ast, callee_id, locals.as_slice()) {
+            Option::Some(p) => p,
+            Option::None => Vec::<Option<TypeId>>::new(),
+        };
+        self.fn_checked = !params.is_empty();
         let callee_t = self.lower_expr(ctx, srcs, ast, callee_id, false, Option::None, locals, rec_ctx, next)?;
+        self.fn_checked = false;
         let mut cur = callee_t;
         for ai in 0usize..args.len() {
-            let av = self.lower_expr(ctx, srcs, ast, args[ai].expr, false, Option::None, locals, rec_ctx, next)?;
+            let mut ps = SrcTy::Unknown;
+            if ai < params.len() {
+                ps = self.opt_type_src(srcs, ast, params[ai]);
+            }
+            if ps != SrcTy::Unknown {
+                self.ob.want = ps;
+            }
+            let av = self.lower_expr(ctx, srcs, ast, args[ai].expr, false, carrier(ctx, ps), locals, rec_ctx, next)?;
             cur = ctx.arena.app(cur, av);
         }
         let rty = self.infer_ast_term_ty(ctx, cur, locals.as_slice());
@@ -3722,55 +4720,6 @@ impl AstCrateState {
             return Result::Ok(ctx.mk_eq(ctx.base.bool_ty, cur, ctx.base.bool_true));
         }
         Result::Ok(cur)
-    }
-
-    fn is_list_tail_expr(&self, srcs: &[String], ast: &AstArena, eid: ExprId, list_var: &str) -> bool {
-        if let ExprKind::MethodCall { receiver, method, args, .. } = &ast.exprs.as_slice()[(eid).as_usize()].kind {
-            let m = span_to_string(srcs, *method);
-            if str_eq(m.as_str(), "subrange") && args.len() == 2usize {
-                if let ExprKind::Path(rp) = &ast.exprs.as_slice()[(*receiver).as_usize()].kind {
-                    if str_eq(type_path_last(srcs, rp).as_str(), list_var) {
-                        if let ExprKind::Lit(LitAst::Int { neg: false, data }) = &ast.exprs.as_slice()[(args[0usize].expr).as_usize()].kind {
-                            if parse_int_lit_u64(srcs, *data) == 1u64 {
-                                return true;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        false
-    }
-
-    fn is_nat_pred_expr(&self, srcs: &[String], ast: &AstArena, eid: ExprId, nat_var: &str) -> bool {
-        match &ast.exprs.as_slice()[(eid).as_usize()].kind {
-            ExprKind::Binary { op: BinOp::Sub, lhs, rhs } => {
-                if let ExprKind::Path(lp) = &ast.exprs.as_slice()[(*lhs).as_usize()].kind {
-                    if str_eq(type_path_last(srcs, lp).as_str(), nat_var) {
-                        if let ExprKind::Lit(LitAst::Int { neg: false, data }) = &ast.exprs.as_slice()[(*rhs).as_usize()].kind {
-                            if parse_int_lit_u64(srcs, *data) == 1u64 {
-                                return true;
-                            }
-                        }
-                    }
-                }
-            }
-            ExprKind::MethodCall { receiver, method, args, .. } => {
-                if str_eq(span_to_string(srcs, *method).as_str(), "saturating_sub") && args.len() == 1usize {
-                    if let ExprKind::Path(rp) = &ast.exprs.as_slice()[(*receiver).as_usize()].kind {
-                        if str_eq(type_path_last(srcs, rp).as_str(), nat_var) {
-                            if let ExprKind::Lit(LitAst::Int { neg: false, data }) = &ast.exprs.as_slice()[(args[0usize].expr).as_usize()].kind {
-                                if parse_int_lit_u64(srcs, *data) == 1u64 {
-                                    return true;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            _ => {}
-        }
-        false
     }
 
     fn lower_method_call_expr(
@@ -3786,6 +4735,8 @@ impl AstCrateState {
         locals: &mut Vec<AstLocal>,
         rec_ctx: Option<&AstRecCtx>,
         limit: u32,
+        want: SrcTy,
+        hint: SrcTy,
     ) -> Result<TermId, SpecElabErr> with Alloc + div
         decreases limit
     {
@@ -3800,13 +4751,29 @@ impl AstCrateState {
             if str_eq(mname.as_str(), rc.fn_short_name.as_str()) && rc.rec_param_idx == 0usize {
                 if let ExprKind::Path(rp) = &ast.exprs.as_slice()[(recv_id).as_usize()].kind {
                     let rname = type_path_last(srcs, rp);
+                    let mut rterm: Option<TermId> = Option::None;
+                    let mut li = locals.len();
+                    while li > 0usize decreases li {
+                        li -= 1usize;
+                        if str_eq(locals[li].name.as_str(), rname.as_str()) {
+                            rterm = Option::Some(locals[li].term);
+                            break;
+                        }
+                    }
                     for ii in 0usize..rc.ih_by_var.len() {
-                        if str_eq(rc.ih_by_var[ii].0.as_str(), rname.as_str()) {
+                        if rterm == Option::Some(rc.ih_by_var[ii].0) {
                             let mut cur = rc.ih_by_var[ii].1;
+                            let (_, reqs) = self.spec_pre(srcs, ast, &rc.fn_full_name);
+                            let mut actuals = Vec::<TermId>::with_capacity(args.len() + 1usize);
+                            if !reqs.is_empty() {
+                                actuals.push(self.lower_expr(ctx, srcs, ast, recv_id, false, Option::None, locals, rec_ctx, next)?);
+                            }
                             for ai in 0usize..args.len() {
-                                let av = self.lower_expr(ctx, srcs, ast, args[ai].expr, false, Option::None, locals, rec_ctx, next)?;
+                                let av = self.lower_arg(ctx, srcs, ast, &rc.fn_full_name, ai + 1usize, args[ai].expr, Option::None, locals, rec_ctx, next)?;
+                                actuals.push(av);
                                 cur = ctx.arena.app(cur, av);
                             }
+                            self.require_pre(ctx, srcs, ast, &rc.fn_full_name, actuals.as_slice(), locals.as_slice(), next)?;
                             return Result::Ok(cur);
                         }
                     }
@@ -3819,14 +4786,14 @@ impl AstCrateState {
                         if str_eq(type_path_last(srcs, rp).as_str(), lname.as_str()) {
                             if str_eq(mname.as_str(), "index_at") && args.len() == 1usize {
                                 if let ExprKind::Lit(LitAst::Int { neg: false, data }) = &ast.exprs.as_slice()[(args[0usize].expr).as_usize()].kind {
-                                    if parse_int_lit_u64(srcs, *data) == 0u64 {
+                                    if lit_is(srcs, *data, 0u64) {
                                         return Result::Ok(*h_t);
                                     }
                                 }
                             }
                             if str_eq(mname.as_str(), "subrange") && args.len() == 2usize {
                                 if let ExprKind::Lit(LitAst::Int { neg: false, data }) = &ast.exprs.as_slice()[(args[0usize].expr).as_usize()].kind {
-                                    if parse_int_lit_u64(srcs, *data) == 1u64 {
+                                    if lit_is(srcs, *data, 1u64) {
                                         return Result::Ok(*tl_t);
                                     }
                                 }
@@ -3841,7 +4808,7 @@ impl AstCrateState {
                     if let ExprKind::Path(rp) = &ast.exprs.as_slice()[(recv_id).as_usize()].kind {
                         if str_eq(type_path_last(srcs, rp).as_str(), kname.as_str()) {
                             if let ExprKind::Lit(LitAst::Int { neg: false, data }) = &ast.exprs.as_slice()[(args[0usize].expr).as_usize()].kind {
-                                if parse_int_lit_u64(srcs, *data) == 1u64 {
+                                if lit_is(srcs, *data, 1u64) {
                                     return Result::Ok(*pred_t);
                                 }
                             }
@@ -3851,19 +4818,42 @@ impl AstCrateState {
             }
         }
 
+        // The receiver's source type is relied on (its parts are read or passed on), so it is
+        // checked as built; a result made from the receiver must also fit the expected type.
+        let recv_src = self.src_ty(srcs, ast, recv_id, locals.as_slice());
+        let named = if let SrcTy::Named(_) = recv_src { true } else { false };
+        let relied = self.relied_src(srcs, ast, recv_id, locals.as_slice());
+        let makes = self.ix.src_holds_machine(srcs, ast, want);
+
         // 2. Identity methods `.copy()`, `.clone()`, `.as_slice()`, `.as_str()`, and `.view()` (String -> UTF-8 bytes!).
+        // A method of the program's own of the name is a call, lowered below or not at all.
         if (str_eq(mname.as_str(), "copy") || str_eq(mname.as_str(), "clone")
             || str_eq(mname.as_str(), "as_slice") || str_eq(mname.as_str(), "as_str")) && args.is_empty()
         {
-            return self.lower_expr(ctx, srcs, ast, recv_id, as_prop, expected_ty, locals, rec_ctx, next);
+            self.ob.want = if makes { want } else { relied };
+            self.ob.hint = hint;
+            let rv = self.lower_expr(ctx, srcs, ast, recv_id, as_prop, expected_ty, locals, rec_ctx, next)?;
+            let rt = self.infer_ast_term_ty(ctx, rv, locals.as_slice());
+            if !self.may_have_own(ctx, srcs, ast, mname.as_str(), rt) {
+                return self.built(rv);
+            }
         }
         if str_eq(mname.as_str(), "view") && args.is_empty() {
+            self.ob.want = relied;
             let rv = self.lower_expr(ctx, srcs, ast, recv_id, as_prop, expected_ty, locals, rec_ctx, next)?;
-            if self.infer_ast_term_ty(ctx, rv, locals.as_slice()) == ctx.base.string_ty {
-                ctx.ensure_string_bytes_helper();
-                return Result::Ok(ctx.arena.app(ctx.helpers.string_bytes_def, rv));
+            let rt = self.infer_ast_term_ty(ctx, rv, locals.as_slice());
+            if !self.may_have_own(ctx, srcs, ast, "view", rt) {
+                if rt == ctx.base.string_ty {
+                    ctx.ensure_string_bytes_helper();
+                    return Result::Ok(ctx.arena.app(ctx.helpers.string_bytes_def, rv));
+                }
+                if makes {
+                    self.ob.want = want;
+                    let again = self.lower_expr(ctx, srcs, ast, recv_id, as_prop, expected_ty, locals, rec_ctx, next)?;
+                    return self.built(again);
+                }
+                return Result::Ok(rv);
             }
-            return Result::Ok(rv);
         }
 
         // Propagate list element type into receiver for `Seq::push` chains (`Seq::empty().push(x)...`).
@@ -3871,7 +4861,9 @@ impl AstCrateState {
             match expected_ty {
                 Option::Some(et) => Option::Some(et),
                 Option::None => {
+                    self.fn_checked = true;
                     let probe_v = self.lower_expr(ctx, srcs, ast, args[0usize].expr, false, Option::None, locals, rec_ctx, next)?;
+                    self.fn_checked = false;
                     let probe_ty = self.infer_ast_term_ty(ctx, probe_v, locals.as_slice());
                     Option::Some(ctx.arena.app(ctx.base.list_0, probe_ty))
                 }
@@ -3880,6 +4872,15 @@ impl AstCrateState {
             Option::None
         };
 
+        // A map or set `insert` into a collection (or function) slot updates one built for it.
+        let into_coll = match want {
+            SrcTy::Map(_, _) | SrcTy::Set(_) | SrcTy::Fn(_) => str_eq(mname.as_str(), "insert"),
+            _ => false,
+        };
+        let keeps = into_coll || str_eq(mname.as_str(), "push") || str_eq(mname.as_str(), "set") || str_eq(mname.as_str(), "swap")
+            || str_eq(mname.as_str(), "subrange") || str_eq(mname.as_str(), "truncate") || str_eq(mname.as_str(), "append");
+        self.ob.want = if keeps && makes && !named { want } else { relied };
+        self.ob.hint = hint;
         let recv_t = self.lower_expr(ctx, srcs, ast, recv_id, false, recv_exp_ty, locals, rec_ctx, next)?;
         let recv_ty = self.infer_ast_term_ty(ctx, recv_t, locals.as_slice());
 
@@ -3905,13 +4906,17 @@ impl AstCrateState {
                 return Result::Ok(ctx.mk_app4(ctx.helpers.list_get_def, elem_ty, recv_t, idx_t, def_e));
             }
             if str_eq(mname.as_str(), "push") && args.len() == 1usize {
+                let seq = if let SrcTy::Seq(_, _) = want { want } else { seq_or(recv_src, want) };
+                self.ob.want = self.ix.elem_src(srcs, ast, seq, src_self(locals.as_slice()));
                 let v = self.lower_expr(ctx, srcs, ast, args[0usize].expr, false, Option::Some(elem_ty), locals, rec_ctx, next)?;
-                return Result::Ok(ctx.mk_app3(ctx.helpers.list_snoc_def, elem_ty, recv_t, v));
+                let pushed = ctx.mk_app3(ctx.helpers.list_snoc_def, elem_ty, recv_t, v);
+                return self.built(pushed);
             }
             if str_eq(mname.as_str(), "truncate") && args.len() == 1usize {
                 ctx.ensure_list_take_helpers();
                 let n_t = self.lower_expr(ctx, srcs, ast, args[0usize].expr, false, Option::Some(ctx.base.nat_ty), locals, rec_ctx, next)?;
-                return Result::Ok(ctx.mk_app3(ctx.helpers.list_take_def, elem_ty, n_t, recv_t));
+                let taken = ctx.mk_app3(ctx.helpers.list_take_def, elem_ty, n_t, recv_t);
+                return self.built(taken);
             }
             if str_eq(mname.as_str(), "subrange") && args.len() == 2usize {
                 let lo_t = self.lower_expr(ctx, srcs, ast, args[0usize].expr, false, Option::Some(ctx.base.nat_ty), locals, rec_ctx, next)?;
@@ -3919,10 +4924,11 @@ impl AstCrateState {
                 let dropped = ctx.mk_app3(ctx.helpers.list_drop_def, elem_ty, lo_t, recv_t);
                 let recv_len = ctx.mk_app2(ctx.helpers.list_len_def, elem_ty, recv_t);
                 if hi_t == recv_len {
-                    return Result::Ok(dropped);
+                    return self.built(dropped);
                 }
                 let len_sub = ctx.mk_app2(ctx.base.nat_sub, hi_t, lo_t);
-                return Result::Ok(ctx.mk_app3(ctx.helpers.list_take_def, elem_ty, len_sub, dropped));
+                let part = ctx.mk_app3(ctx.helpers.list_take_def, elem_ty, len_sub, dropped);
+                return self.built(part);
             }
             if str_eq(mname.as_str(), "is_empty") && args.is_empty() {
                 let len_t = ctx.mk_app2(ctx.helpers.list_len_def, elem_ty, recv_t);
@@ -3930,7 +4936,20 @@ impl AstCrateState {
                 return Result::Ok(if as_prop { eq_z } else { ctx.mk_app2(ctx.base.nat_beq, len_t, ctx.arena.nat_lit(0u64)) });
             }
             if str_eq(mname.as_str(), "map") && args.len() == 1usize {
-                let f_t = self.lower_expr(ctx, srcs, ast, args[0usize].expr, false, Option::None, locals, rec_ctx, next)?;
+                let fa = args[0usize].expr;
+                let fparams = self.callee_param_tys(srcs, ast, fa, locals.as_slice());
+                self.check_elems(ctx, srcs, ast, recv_id, recv_exp_ty, &fparams, 0usize, locals, rec_ctx, next)?;
+                let elem_want = self.ix.elem_src(srcs, ast, want, src_self(locals.as_slice()));
+                // The receiver is checked against `relied`, so its elements have that type.
+                let args_src = (self.ix.elem_src(srcs, ast, relied, src_self(locals.as_slice())), SrcTy::Unknown);
+                self.check_results(srcs, ast, fa, elem_want, args_src, locals.as_slice())?;
+                self.fn_checked = fparams.is_some();
+                self.fn_ret_want = elem_want;
+                self.fn_args = args_src;
+                let f_t = self.lower_expr(ctx, srcs, ast, fa, false, Option::None, locals, rec_ctx, next)?;
+                self.fn_checked = false;
+                self.fn_ret_want = SrcTy::Unknown;
+                self.fn_args = (SrcTy::Unknown, SrcTy::Unknown);
                 let b_ty = match ctx.arena.term_node(f_t) {
                     TermNode::Lam { body, .. } => {
                         let (_, fv_t) = ctx.fresh_fvar();
@@ -3941,17 +4960,48 @@ impl AstCrateState {
                     }
                     _ => elem_ty,
                 };
-                return Result::Ok(ctx.mk_app4(ctx.helpers.list_map_def, elem_ty, b_ty, f_t, recv_t));
+                let mapped = ctx.mk_app4(ctx.helpers.list_map_def, elem_ty, b_ty, f_t, recv_t);
+                return self.built(mapped);
             }
             if str_eq(mname.as_str(), "fold") && args.len() == 2usize {
+                let fa = args[1usize].expr;
+                let fparams = self.callee_param_tys(srcs, ast, fa, locals.as_slice());
+                self.check_elems(ctx, srcs, ast, recv_id, recv_exp_ty, &fparams, 1usize, locals, rec_ctx, next)?;
+                // The initial value and every result are passed back in as the accumulator.
+                let mut acc_src = self.fold_acc_src(srcs, ast, &fparams, args[0usize].expr, locals.as_slice());
+                // A `Word` result is range-checked as a whole; a compound one through the accumulator.
+                let compound = makes && (if let SrcTy::Word(_, _) = want { false } else { true });
+                if !self.ix.src_holds_machine(srcs, ast, acc_src) {
+                    acc_src = if compound { want } else { SrcTy::Unknown };
+                } else if compound && !self.ix.src_compat(srcs, ast, acc_src, want, 32u32) {
+                    return Result::Err(SpecElabErr::Obligation(String::from_str("value may not fit its machine integer type")));
+                }
+                // The accumulator has the type the initial value and every result are checked
+                // against; the elements that of the checked receiver.
+                let args_src = (acc_src, self.ix.elem_src(srcs, ast, relied, src_self(locals.as_slice())));
+                self.check_results(srcs, ast, fa, acc_src, args_src, locals.as_slice())?;
+                self.ob.want = acc_src;
                 let init_t = self.lower_expr(ctx, srcs, ast, args[0usize].expr, false, expected_ty, locals, rec_ctx, next)?;
                 let acc_ty = match expected_ty {
                     Option::Some(et) => et,
                     Option::None => self.infer_ast_term_ty(ctx, init_t, locals.as_slice()),
                 };
                 let fn_exp = ctx.mk_arrow(acc_ty, ctx.mk_arrow(elem_ty, acc_ty));
-                let f_t = self.lower_expr(ctx, srcs, ast, args[1usize].expr, false, Option::Some(fn_exp), locals, rec_ctx, next)?;
-                return Result::Ok(ctx.mk_app5(ctx.helpers.list_foldl_def, elem_ty, acc_ty, f_t, init_t, recv_t));
+                self.fn_checked = fparams.is_some();
+                self.fn_ret_want = acc_src;
+                self.fn_args = args_src;
+                let f_t = self.lower_expr(ctx, srcs, ast, fa, false, Option::Some(fn_exp), locals, rec_ctx, next)?;
+                self.fn_checked = false;
+                self.fn_ret_want = SrcTy::Unknown;
+                self.fn_args = (SrcTy::Unknown, SrcTy::Unknown);
+                let folded = ctx.mk_app5(ctx.helpers.list_foldl_def, elem_ty, acc_ty, f_t, init_t, recv_t);
+                // By induction: the initial value and every result are of the accumulator's type.
+                if let SrcTy::Word(abits, asigned) = acc_src {
+                    if self.results_checked(srcs, ast, fa, locals.as_slice()) {
+                        self.ranged_term = Option::Some((folded, abits, asigned));
+                    }
+                }
+                return self.built(folded);
             }
             if str_eq(mname.as_str(), "is_sorted") && args.is_empty() && elem_ty == ctx.base.nat_ty {
                 let (fi, i_t) = ctx.fresh_fvar();
@@ -3969,88 +5019,9 @@ impl AstCrateState {
             }
         }
 
-        // 4. Built-in `Map` (`K -> Option V`) and `Set` (`T -> Prop`) methods!
-        if let TermNode::ForallE { dom, body, .. } = ctx.arena.term_node(recv_ty) {
-            if ctx.arena.loose_bvar_bound(body) == 0u32 {
-                if (str_eq(mname.as_str(), "lookup") || str_eq(mname.as_str(), "get")) && args.len() == 1usize {
-                    let k = self.lower_expr(ctx, srcs, ast, args[0usize].expr, false, Option::Some(dom), locals, rec_ctx, next)?;
-                    return Result::Ok(ctx.arena.app(recv_t, k));
-                }
-                if str_eq(mname.as_str(), "contains_key") && args.len() == 1usize {
-                    ctx.ensure_option_inductive();
-                    let k = self.lower_expr(ctx, srcs, ast, args[0usize].expr, false, Option::Some(dom), locals, rec_ctx, next)?;
-                    let (_, ba) = ctx.unfold_app_head(body);
-                    let v_ty = if ba.len() == 1usize { ba[0usize] } else { ctx.base.nat_ty };
-                    let none_v = ctx.arena.app(ctx.helpers.opt_none_0, v_ty);
-                    let eq_none = ctx.mk_eq(body, ctx.arena.app(recv_t, k), none_v);
-                    return Result::Ok(ctx.arena.app(ctx.base.not_c, eq_none));
-                }
-                if str_eq(mname.as_str(), "contains") && args.len() == 1usize {
-                    let x = self.lower_expr(ctx, srcs, ast, args[0usize].expr, false, Option::Some(dom), locals, rec_ctx, next)?;
-                    return Result::Ok(ctx.arena.app(recv_t, x));
-                }
-                if str_eq(mname.as_str(), "subset") && args.len() == 1usize && body == ctx.base.prop_ty {
-                    let other = self.lower_expr(ctx, srcs, ast, args[0usize].expr, false, Option::Some(recv_ty), locals, rec_ctx, next)?;
-                    let (fx, x_t) = ctx.fresh_fvar();
-                    let imp = ctx.mk_arrow(ctx.arena.app(recv_t, x_t), ctx.arena.app(other, x_t));
-                    return Result::Ok(ctx.mk_forall_fv(ctx.base.nm_x, BinderInfo::Default, dom, fx, imp));
-                }
-                if str_eq(mname.as_str(), "insert") && args.len() == 1usize && body == ctx.base.prop_ty {
-                    // `Set::insert(x)` -> `fun (y : dom) => Or (Eq dom y x) (recv y)`.
-                    let x = self.lower_expr(ctx, srcs, ast, args[0usize].expr, false, Option::Some(dom), locals, rec_ctx, next)?;
-                    let (fy, y_t) = ctx.fresh_fvar();
-                    let disj = ctx.mk_app2(ctx.base.or_c, ctx.mk_eq(dom, y_t, x), ctx.arena.app(recv_t, y_t));
-                    return Result::Ok(ctx.mk_lam_fv(ctx.base.nm_x, BinderInfo::Default, dom, fy, disj));
-                }
-                if str_eq(mname.as_str(), "insert") && args.len() == 2usize && body != ctx.base.prop_ty {
-                    // Constructive `Map::insert(k, v)` -> `fun (k' : K) => Bool.rec (fun _ => Option V) (m k') (Option.some V v) (beq k' k)`!
-                    ctx.ensure_option_inductive();
-                    let (_, ba) = ctx.unfold_app_head(body);
-                    let v_ty = if ba.len() == 1usize { ba[0usize] } else { ctx.base.nat_ty };
-                    let k = self.lower_expr(ctx, srcs, ast, args[0usize].expr, false, Option::Some(dom), locals, rec_ctx, next)?;
-                    let v = self.lower_expr(ctx, srcs, ast, args[1usize].expr, false, Option::Some(v_ty), locals, rec_ctx, next)?;
-                    let (fk2, k2_t) = ctx.fresh_fvar();
-                    let beq_opt: Option<TermId> = if dom == ctx.base.nat_ty {
-                        Option::Some(ctx.mk_app2(ctx.base.nat_beq, k2_t, k))
-                    } else if dom == ctx.base.bool_ty {
-                        let eq_p = ctx.mk_eq(ctx.base.bool_ty, k2_t, k);
-                        let dec = ctx.mk_app2(ctx.base.bool_dec_eq, k2_t, k);
-                        Option::Some(ctx.mk_app2(ctx.base.decidable_decide, eq_p, dec))
-                    } else {
-                        let (dh, _) = ctx.unfold_app_head(dom);
-                        let mut beq_fidx: Option<usize> = Option::None;
-                        if let TermNode::Const { name: d_cic, .. } = ctx.arena.term_node(dh) {
-                            let beq_s = String::from_str("beq");
-                            if let Option::Some(cands) = self.methods_by_short.get(&beq_s) {
-                                for ci in 0usize..cands.len() {
-                                    let fidx = cands[ci];
-                                    if let Option::Some(stn) = &self.fns[fidx].self_type_name {
-                                        if ctx.unit_child_name(stn.as_str()) == d_cic {
-                                            beq_fidx = Option::Some(fidx);
-                                            break;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        match beq_fidx {
-                            Option::Some(fidx) => {
-                                let beq_cic = self.elaborate_fn_idx(ctx, srcs, ast, fidx)?;
-                                Option::Some(ctx.mk_app2(ctx.arena.const_term(beq_cic, &[]), k2_t, k))
-                            }
-                            Option::None => Option::None,
-                        }
-                    };
-                    if let Option::Some(beq_t) = beq_opt {
-                        let (fb, _) = ctx.fresh_fvar();
-                        let mot = ctx.mk_lam_fv(ctx.base.nm_t, BinderInfo::Default, ctx.base.bool_ty, fb, body);
-                        let some_v = ctx.mk_app2(ctx.helpers.opt_some_0, v_ty, v);
-                        let old_v = ctx.arena.app(recv_t, k2_t);
-                        let branch = ctx.mk_app4(ctx.base.bool_rec_1, mot, old_v, some_v, beq_t);
-                        return Result::Ok(ctx.mk_lam_fv(ctx.base.nm_x, BinderInfo::Default, dom, fk2, branch));
-                    }
-                }
-            }
+        // 4. Built-in `Map` and `Set` methods.
+        if let Option::Some(t) = self.lower_coll_method(ctx, srcs, ast, mname.as_str(), args, recv_t, recv_ty, recv_src, want, locals, rec_ctx, next)? {
+            return Result::Ok(t);
         }
 
         // 5. Built-in `Option` methods (`.is_some()`, `.is_none()`).
@@ -4066,14 +5037,53 @@ impl AstCrateState {
             }
         }
 
-        // 6. Built-in `Nat` & `Int` methods (`max`, `pow`, `saturating_*`, `wrapping_*`, `cast_unsigned`, `cast_signed`).
-        if recv_ty == ctx.base.int_ty {
-            if str_eq(mname.as_str(), "cast_unsigned") && args.is_empty() {
-                return Result::Ok(ctx.arena.app(ctx.base.int_nat_abs, recv_t));
+        // 6. Built-in machine, `Nat` & `Int` methods; width and signedness come from the source type.
+        let m = mname.as_str();
+        let numeric = recv_ty == ctx.base.nat_ty || recv_ty == ctx.base.int_ty;
+        // `min` / `max` may return the argument, which then has the receiver's machine type.
+        if numeric && args.len() == 1usize && (str_eq(m, "min") || str_eq(m, "max")) {
+            if let SrcTy::Word(bits, signed) = recv_src {
+                let target = SrcTy::Word(bits, signed);
+                self.ob.want = target;
+                let cty = carrier(ctx, target);
+                let _ = self.lower_expr(ctx, srcs, ast, args[0usize].expr, false, cty, locals, rec_ctx, next)?;
             }
-            if str_eq(mname.as_str(), "cast_signed") && args.is_empty() {
-                return Result::Ok(recv_t);
+        }
+        let is_cast = str_eq(m, "cast_unsigned") || str_eq(m, "cast_signed");
+        let arity: usize = if is_cast || str_eq(m, "wrapping_neg") { 0usize } else { 1usize };
+        if numeric && (is_cast || is_wrap_method(m)) && args.len() == arity {
+            let mut rs = recv_src;
+            let is_shift = str_eq(m, "wrapping_shl") || str_eq(m, "wrapping_shr");
+            if rs == SrcTy::Lit || rs == SrcTy::Unknown {
+                // A literal receiver takes the type of the argument. Any other untyped receiver
+                // has a width the context does not determine (mixed widths compare).
+                if arity == 1usize && !is_shift && is_int_lit_expr(ast, recv_id) {
+                    rs = self.src_ty(srcs, ast, args[0usize].expr, locals.as_slice());
+                    if let SrcTy::Word(w, signed) = rs {
+                        range_ob(&mut self.ob, ctx, recv_t, recv_ty == ctx.base.int_ty, w, signed)?;
+                    }
+                }
+                if let SrcTy::Word(_, _) = rs {} else {
+                    let mut y = ctx.arena.nat_lit(0u64);
+                    if arity == 1usize {
+                        y = self.lower_expr(ctx, srcs, ast, args[0usize].expr, false, Option::Some(ctx.base.nat_ty), locals, rec_ctx, next)?;
+                    }
+                    return method_any_width(&mut self.ob, ctx, m, recv_t, recv_ty == ctx.base.int_ty, y);
+                }
             }
+            let mut y = ctx.arena.nat_lit(0u64);
+            if arity == 1usize {
+                let mut ycarrier = ctx.base.nat_ty;
+                if let SrcTy::Word(w, signed) = rs {
+                    let (ybits, ysigned) = if is_shift { (32u32, false) } else { (w, signed) };
+                    self.ob.want = SrcTy::Word(ybits, ysigned);
+                    if ysigned {
+                        ycarrier = ctx.base.int_ty;
+                    }
+                }
+                y = self.lower_expr(ctx, srcs, ast, args[0usize].expr, false, Option::Some(ycarrier), locals, rec_ctx, next)?;
+            }
+            return machine_method(&mut self.ob, ctx, m, recv_t, recv_ty == ctx.base.int_ty, rs, y);
         }
         if recv_ty == ctx.base.nat_ty {
             if str_eq(mname.as_str(), "max") && args.len() == 1usize {
@@ -4083,37 +5093,8 @@ impl AstCrateState {
             }
             if str_eq(mname.as_str(), "pow") && args.len() == 1usize {
                 let b = self.lower_expr(ctx, srcs, ast, args[0usize].expr, false, Option::Some(ctx.base.nat_ty), locals, rec_ctx, next)?;
-                return Result::Ok(ctx.mk_app2(ctx.base.nat_pow, recv_t, b));
-            }
-            if str_eq(mname.as_str(), "saturating_sub") && args.len() == 1usize {
-                let b = self.lower_expr(ctx, srcs, ast, args[0usize].expr, false, Option::Some(ctx.base.nat_ty), locals, rec_ctx, next)?;
-                return Result::Ok(ctx.mk_app2(ctx.base.nat_sub, recv_t, b));
-            }
-            if (str_eq(mname.as_str(), "wrapping_add") || str_eq(mname.as_str(), "saturating_add")) && args.len() == 1usize {
-                let b = self.lower_expr(ctx, srcs, ast, args[0usize].expr, false, Option::Some(ctx.base.nat_ty), locals, rec_ctx, next)?;
-                let sum = ctx.mk_app2(ctx.base.nat_add, recv_t, b);
-                if str_eq(mname.as_str(), "wrapping_add") {
-                    if let (ExprKind::Lit(LitAst::Int { neg: false, data: d0 }), ExprKind::Lit(LitAst::Int { neg: false, data: d1 })) =
-                        (&ast.exprs.as_slice()[(recv_id).as_usize()].kind, &ast.exprs.as_slice()[(args[0usize].expr).as_usize()].kind)
-                    {
-                        let _ = d1;
-                        if let Option::Some(m) = int_lit_mod_width(*d0) {
-                            return Result::Ok(ctx.mk_app2(ctx.base.nat_mod, sum, ctx.arena.nat_lit(m)));
-                        }
-                    }
-                }
-                return Result::Ok(sum);
-            }
-            if str_eq(mname.as_str(), "wrapping_sub") && args.len() == 1usize {
-                let b = self.lower_expr(ctx, srcs, ast, args[0usize].expr, false, Option::Some(ctx.base.nat_ty), locals, rec_ctx, next)?;
-                return Result::Ok(ctx.mk_app2(ctx.base.nat_sub, recv_t, b));
-            }
-            if str_eq(mname.as_str(), "wrapping_mul") && args.len() == 1usize {
-                let b = self.lower_expr(ctx, srcs, ast, args[0usize].expr, false, Option::Some(ctx.base.nat_ty), locals, rec_ctx, next)?;
-                return Result::Ok(ctx.mk_app2(ctx.base.nat_mul, recv_t, b));
-            }
-            if str_eq(mname.as_str(), "cast_unsigned") && args.is_empty() {
-                return Result::Ok(recv_t);
+                let r = ctx.mk_app2(ctx.base.nat_pow, recv_t, b);
+                return pow_fits(&mut self.ob, ctx, r, recv_src, want, hint);
             }
             if str_eq(mname.as_str(), "cmp") && args.len() == 1usize {
                 let ord_cic = ctx.ensure_ordering_inductive();
@@ -4127,8 +5108,33 @@ impl AstCrateState {
                 let inner = ctx.mk_app5(ctx.base.ite_1, ord_ty, c_gt, ctx.mk_app2(ctx.base.nat_dec_lt, b, recv_t), gt_t, eq_t);
                 return Result::Ok(ctx.mk_app5(ctx.base.ite_1, ord_ty, c_lt, ctx.mk_app2(ctx.base.nat_dec_lt, recv_t, b), lt_t, inner));
             }
-            if str_eq(mname.as_str(), "cast_signed") && args.is_empty() {
-                return Result::Ok(ctx.arena.app(ctx.base.int_of_nat, recv_t));
+        }
+
+        // A method on `Self` in a trait law's statement is the `impl`'s own trait method.
+        if let Option::Some(impl_item) = self.trait_impl {
+            let self_cic = ctx.unit_child_name(self.scope.cur_self_ty.as_str());
+            if let TermNode::Const { name: r_cic, .. } = ctx.arena.term_node(rhead) {
+                if r_cic == self_cic {
+                    for ti in 0usize..self.trait_defs.len() {
+                        if self.trait_defs[ti].0 != impl_item || !str_eq(self.trait_defs[ti].1.as_str(), mname.as_str()) { continue; }
+                        let (f_cic, ret) = (self.trait_defs[ti].2, self.trait_defs[ti].3);
+                        let mut cur = ctx.arena.app(ctx.arena.const_term(f_cic, &[]), recv_t);
+                        for ai in 0usize..args.len() {
+                            let av = self.lower_expr(ctx, srcs, ast, args[ai].expr, false, Option::None, locals, rec_ctx, next)?;
+                            cur = ctx.arena.app(cur, av);
+                        }
+                        if as_prop && ret == ctx.base.bool_ty {
+                            return Result::Ok(ctx.mk_eq(ctx.base.bool_ty, cur, ctx.base.bool_true));
+                        }
+                        return Result::Ok(cur);
+                    }
+                    // An inherent method of the same name is not what the statement says.
+                    if self.trait_stmt {
+                        let mut msg = String::from_str("a trait law calls a method the `impl` does not define: ");
+                        msg.push_str(mname.as_str());
+                        return Result::Err(SpecElabErr::UnsupportedExpr(msg));
+                    }
+                }
             }
         }
 
@@ -4141,17 +5147,16 @@ impl AstCrateState {
                     if let Option::Some(stn) = &self.fns[fidx].self_type_name {
                         let expected_cic = ctx.unit_child_name(stn.as_str());
                         if expected_cic == r_cic {
+                            self.require_unique(type_key(stn.as_str()).as_str())?;
                             target_fidx = Option::Some(fidx);
                             break;
                         }
                     }
                 }
-                if target_fidx.is_none() && cands.len() == 1usize {
-                    target_fidx = Option::Some(cands[0usize]);
-                }
             }
         }
         if let Option::Some(fidx) = target_fidx {
+            self.require_unique(self.fns[fidx].full_name.as_str())?;
             let f_cic = self.elaborate_fn_idx(ctx, srcs, ast, fidx)?;
             let f_key = self.fns[fidx].key_id;
             let mut ptys = Vec::<TermId>::new();
@@ -4164,11 +5169,48 @@ impl AstCrateState {
             } else if let Option::Some(rt) = ctx.def_ret_by_cic.get(&f_cic.index()) {
                 rty = *rt;
             }
-            let mut cur = ctx.arena.app(ctx.arena.const_term(f_cic, &[]), recv_t);
+            let full = self.fns[fidx].full_name.clone();
+            // An executable model takes and returns bit patterns.
+            let (bits, ret_bits) = self.exec_boundary(srcs, ast, fidx)?;
+            let mut self_t = recv_t;
+            if bits.len() > 0usize && bits[0usize] != 0u32 {
+                let is_int = recv_ty == ctx.base.int_ty;
+                range_ob(&mut self.ob, ctx, recv_t, is_int, bits[0usize], true)?;
+                let x = to_int(ctx, recv_t, is_int);
+                self_t = to_bits(ctx, x, bits[0usize]);
+            }
+            let skip = ptys.len().saturating_sub(args.len() + 1usize);
+            let mut cur = ctx.arena.app(ctx.arena.const_term(f_cic, &[]), self_t);
+            let mut actuals = Vec::<TermId>::with_capacity(args.len() + 1usize);
+            actuals.push(self_t);
             for ai in 0usize..args.len() {
-                let exp_a = if (ai + 1usize) < ptys.len() { Option::Some(ptys[ai + 1usize]) } else { Option::None };
-                let av = self.lower_expr(ctx, srcs, ast, args[ai].expr, false, exp_a, locals, rec_ctx, next)?;
+                let pi = skip + ai + 1usize;
+                let exp_a = if pi < ptys.len() { Option::Some(ptys[pi]) } else { Option::None };
+                // Elements written into a sequence have its element type, not the generic `T`.
+                let mut slot = SrcTy::Unknown;
+                if rhead == ctx.base.list_0 {
+                    let seq = if let SrcTy::Seq(_, _) = want { want } else { seq_or(recv_src, want) };
+                    if ai == 1usize && str_eq(mname.as_str(), "set") {
+                        slot = self.ix.elem_src(srcs, ast, seq, src_self(locals.as_slice()));
+                    } else if ai == 0usize && str_eq(mname.as_str(), "append") {
+                        slot = seq;
+                    }
+                }
+                let av = if ai + 1usize < bits.len() && bits[ai + 1usize] != 0u32 {
+                    self.lower_bits_arg(ctx, srcs, ast, args[ai].expr, bits[ai + 1usize], locals, rec_ctx, next)?
+                } else if slot == SrcTy::Unknown {
+                    self.lower_arg(ctx, srcs, ast, &full, ai + 1usize, args[ai].expr, exp_a, locals, rec_ctx, next)?
+                } else {
+                    self.ob.want = slot;
+                    let exp = match carrier(ctx, slot) { Option::Some(c) => Option::Some(c), Option::None => exp_a };
+                    self.lower_expr(ctx, srcs, ast, args[ai].expr, false, exp, locals, rec_ctx, next)?
+                };
+                actuals.push(av);
                 cur = ctx.arena.app(cur, av);
+            }
+            self.require_pre(ctx, srcs, ast, &full, actuals.as_slice(), locals.as_slice(), next)?;
+            if ret_bits != 0u32 {
+                cur = cast_signed(ctx, cur, ret_bits)?;
             }
             if as_prop && rty == ctx.base.bool_ty {
                 return Result::Ok(ctx.mk_eq(ctx.base.bool_ty, cur, ctx.base.bool_true));
@@ -4199,7 +5241,14 @@ impl AstCrateState {
         if limit == 0u32 {
             return Result::Err(SpecElabErr::UnsupportedExpr(String::from_str("match depth limit")));
         }
+        if let Option::Some(why) = spec_arms_refusal(srcs, ast, arms) {
+            return Result::Err(SpecElabErr::UnsupportedExpr(why));
+        }
         let next = limit - 1u32;
+        let (want, hint) = self.ob.take();
+        let scrut_src = self.src_ty(srcs, ast, scrut_id, locals.as_slice());
+        // Pattern bindings take their types from the scrutinee's, so it is checked against it.
+        self.ob.want = self.relied_src(srcs, ast, scrut_id, locals.as_slice());
         let scrut_t = self.lower_expr(ctx, srcs, ast, scrut_id, false, Option::None, locals, rec_ctx, next)?;
         let scrut_ty = self.infer_ast_term_ty(ctx, scrut_t, locals.as_slice());
         let (shead, sargs) = ctx.unfold_app_head(scrut_ty);
@@ -4207,8 +5256,9 @@ impl AstCrateState {
         // Option match -> `<unit_ns>.Option.rec`!
         if ctx.helpers.opt_emitted && shead == ctx.helpers.opt_0 && sargs.len() == 1usize {
             let elem_ty = sargs[0usize];
-            let none_arm = find_ast_arm(srcs, ast, arms, "None");
-            let some_arm = find_ast_arm(srcs, ast, arms, "Some");
+            let none_arm = find_ast_arm(srcs, ast, arms, "None", &[]);
+            let payload = Vec::from([String::from_str("0")]);
+            let some_arm = find_ast_arm(srcs, ast, arms, "Some", payload.as_slice());
             let none_e = match none_arm {
                 Option::Some((be, _)) => be,
                 Option::None => return Result::Err(SpecElabErr::UnsupportedExpr(String::from_str("missing Option::None arm"))),
@@ -4217,6 +5267,7 @@ impl AstCrateState {
                 Option::Some(v) => v,
                 Option::None => return Result::Err(SpecElabErr::UnsupportedExpr(String::from_str("missing Option::Some arm"))),
             };
+            self.ob.expect(want, hint);
             let none_val = self.lower_expr(ctx, srcs, ast, none_e, as_prop, expected_ty, locals, rec_ctx, next)?;
             let res_ty = if as_prop {
                 ctx.base.prop_ty
@@ -4227,16 +5278,14 @@ impl AstCrateState {
                 }
             };
             let (fx, x_t) = ctx.fresh_fvar();
-            let vname = if !some_pnames.is_empty() && !str_eq(some_pnames[0usize].as_str(), "_") {
-                some_pnames[0usize].clone()
-            } else {
-                String::from_str("x")
-            };
+            let vname = if !some_pnames.is_empty() { some_pnames[0usize].clone() } else { String::from_str("_") };
             let mark = locals.len();
-            locals.push(AstLocal { name: vname, fvar: fx, term: x_t, ty: elem_ty });
+            let esrc = self.ix.opt_elem(srcs, ast, scrut_src);
+            locals.push(AstLocal { name: vname, fvar: fx, term: x_t, ty: elem_ty, src: esrc });
+            self.ob.expect(want, hint);
             let some_body = self.lower_expr(ctx, srcs, ast, some_e, as_prop, Option::Some(res_ty), locals, rec_ctx, next)?;
             while locals.len() > mark decreases locals.len() { let _ = locals.pop(); }
-            let some_val = ctx.mk_lam_fv(ctx.base.nm_x, BinderInfo::Default, elem_ty, fx, some_body);
+            let some_val = self.bind_lam(ctx, ctx.base.nm_x, elem_ty, fx, some_body);
             let (fm, _) = ctx.fresh_fvar();
             let mot = ctx.mk_lam_fv(ctx.base.nm_t, BinderInfo::Default, scrut_ty, fm, res_ty);
             return Result::Ok(ctx.mk_app5(ctx.helpers.opt_rec_1_0, elem_ty, mot, none_val, some_val, scrut_t));
@@ -4254,7 +5303,11 @@ impl AstCrateState {
                 Option::Some(e) => e,
                 Option::None => return Result::Err(SpecElabErr::UnsupportedExpr(String::from_str("missing true arm"))),
             };
-            let f_v = self.lower_expr(ctx, srcs, ast, f_e, as_prop, expected_ty, locals, rec_ctx, next)?;
+            // Each arm runs under what the scrutinee says about it.
+            let c = self.lower_expr(ctx, srcs, ast, scrut_id, true, Option::Some(ctx.base.prop_ty), locals, rec_ctx, next)?;
+            let not_c = ctx.arena.app(ctx.base.not_c, c);
+            self.ob.expect(want, hint);
+            let f_v = self.lower_under(ctx, srcs, ast, f_e, as_prop, expected_ty, locals, rec_ctx, next, not_c)?;
             let res_ty = if as_prop {
                 ctx.base.prop_ty
             } else {
@@ -4263,7 +5316,8 @@ impl AstCrateState {
                     Option::None => self.infer_ast_term_ty(ctx, f_v, locals.as_slice()),
                 }
             };
-            let t_v = self.lower_expr(ctx, srcs, ast, t_e, as_prop, Option::Some(res_ty), locals, rec_ctx, next)?;
+            self.ob.expect(want, hint);
+            let t_v = self.lower_under(ctx, srcs, ast, t_e, as_prop, Option::Some(res_ty), locals, rec_ctx, next, c)?;
             let (fm, _) = ctx.fresh_fvar();
             let mot = ctx.mk_lam_fv(ctx.base.nm_t, BinderInfo::Default, ctx.base.bool_ty, fm, res_ty);
             return Result::Ok(ctx.mk_app4(ctx.base.bool_rec_1, mot, f_v, t_v, scrut_t));
@@ -4272,6 +5326,7 @@ impl AstCrateState {
         // Tuple match `match (a, b) { ... }` (2-tuple of inductives!).
         if let ExprKind::Tuple(targs) = &ast.exprs.as_slice()[(scrut_id).as_usize()].kind {
             if targs.len() == 2usize {
+                self.ob.expect(want, hint);
                 return self.lower_tuple2_match_expr(ctx, srcs, ast, targs[0usize].expr, targs[1usize].expr, arms, as_prop, expected_ty, locals, rec_ctx, next);
             }
         }
@@ -4290,6 +5345,7 @@ impl AstCrateState {
                 }
                 let mut res_ty_opt: Option<TermId> = if as_prop { Option::Some(ctx.base.prop_ty) } else { expected_ty };
                 let mut minors = Vec::<TermId>::with_capacity(num_ctors);
+                let decl = self.ind_decl(k);
                 for ci in 0usize..num_ctors {
                     let mut c_short = String::new();
                     let mut c_fields = Vec::<CtorFieldMeta>::new();
@@ -4301,7 +5357,7 @@ impl AstCrateState {
                             c_fnames.push(im.ctors[ci].field_names[fi].clone());
                         }
                     }
-                    let matched = find_ast_arm(srcs, ast, arms, c_short.as_str());
+                    let matched = find_ast_arm(srcs, ast, arms, c_short.as_str(), c_fnames.as_slice());
                     let (arm_e, pat_names) = match matched {
                         Option::Some(v) => v,
                         Option::None => return Result::Err(SpecElabErr::UnsupportedExpr(String::from_str("non-exhaustive match"))),
@@ -4310,14 +5366,12 @@ impl AstCrateState {
                     let mut f_binds = Vec::<(NameId, FVarId, TermId)>::with_capacity(c_fields.len());
                     for fi in 0usize..c_fields.len() {
                         let (fv, ft) = ctx.fresh_fvar();
-                        let vname = if fi < pat_names.len() && !str_eq(pat_names[fi].as_str(), "_") {
-                            pat_names[fi].clone()
-                        } else {
-                            c_fnames[fi].clone()
-                        };
+                        let vname = if fi < pat_names.len() { pat_names[fi].clone() } else { String::from_str("_") };
                         f_binds.push((c_fields[fi].name, fv, c_fields[fi].ty));
-                        locals.push(AstLocal { name: vname, fvar: fv, term: ft, ty: c_fields[fi].ty });
+                        let fsrc = self.field_src(srcs, ast, decl, c_short.as_str(), fi);
+                        locals.push(AstLocal { name: vname, fvar: fv, term: ft, ty: c_fields[fi].ty, src: fsrc });
                     }
+                    self.ob.expect(want, hint);
                     let mut m_body = self.lower_expr(ctx, srcs, ast, arm_e, as_prop, res_ty_opt, locals, rec_ctx, next)?;
                     if res_ty_opt.is_none() {
                         res_ty_opt = Option::Some(self.infer_ast_term_ty(ctx, m_body, locals.as_slice()));
@@ -4335,7 +5389,7 @@ impl AstCrateState {
                     let mut fi2 = f_binds.len();
                     while fi2 > 0usize decreases fi2 {
                         fi2 -= 1usize;
-                        m_body = ctx.mk_lam_fv(f_binds[fi2].0, BinderInfo::Default, f_binds[fi2].2, f_binds[fi2].1, m_body);
+                        m_body = self.bind_lam(ctx, f_binds[fi2].0, f_binds[fi2].2, f_binds[fi2].1, m_body);
                     }
                     minors.push(m_body);
                 }
@@ -4377,6 +5431,7 @@ impl AstCrateState {
             return Result::Err(SpecElabErr::UnsupportedExpr(String::from_str("tuple match depth limit")));
         }
         let next = limit - 1u32;
+        let (want, hint) = self.ob.take();
         let t0 = self.lower_expr(ctx, srcs, ast, e0_id, false, Option::None, locals, rec_ctx, next)?;
         let ty0 = self.infer_ast_term_ty(ctx, t0, locals.as_slice());
         let t1 = self.lower_expr(ctx, srcs, ast, e1_id, false, Option::None, locals, rec_ctx, next)?;
@@ -4408,6 +5463,7 @@ impl AstCrateState {
             np1 = im.num_params as usize;
             nc1 = im.ctors.len();
         }
+        let (d0, d1) = (self.ind_decl(k0), self.ind_decl(k1));
         let res_ty = if as_prop {
             ctx.base.prop_ty
         } else {
@@ -4423,9 +5479,10 @@ impl AstCrateState {
         for c0 in 0usize..nc0 {
             let mut s0 = String::new();
             let mut f0 = Vec::<CtorFieldMeta>::new();
+            let mut fn0 = Vec::<String>::new();
             if let Option::Some(im) = ctx.inducts.get(&k0) {
                 s0 = im.ctors[c0].short_name.clone();
-                for fi in 0usize..im.ctors[c0].fields.len() { f0.push(im.ctors[c0].fields[fi].copy()); }
+                for fi in 0usize..im.ctors[c0].fields.len() { f0.push(im.ctors[c0].fields[fi].copy()); fn0.push(im.ctors[c0].field_names[fi].clone()); }
             }
             let (fm1, _) = ctx.fresh_fvar();
             let mot1 = ctx.mk_lam_fv(ctx.base.nm_t, BinderInfo::Default, ty1, fm1, res_ty);
@@ -4442,11 +5499,12 @@ impl AstCrateState {
             for c1 in 0usize..nc1 {
                 let mut s1 = String::new();
                 let mut f1 = Vec::<CtorFieldMeta>::new();
+                let mut fn1 = Vec::<String>::new();
                 if let Option::Some(im) = ctx.inducts.get(&k1) {
                     s1 = im.ctors[c1].short_name.clone();
-                    for fi in 0usize..im.ctors[c1].fields.len() { f1.push(im.ctors[c1].fields[fi].copy()); }
+                    for fi in 0usize..im.ctors[c1].fields.len() { f1.push(im.ctors[c1].fields[fi].copy()); fn1.push(im.ctors[c1].field_names[fi].clone()); }
                 }
-                let matched = find_ast_tuple2_arm(srcs, ast, arms, s0.as_str(), s1.as_str());
+                let matched = find_ast_tuple2_arm(srcs, ast, arms, s0.as_str(), s1.as_str(), fn0.as_slice(), fn1.as_slice());
                 let (arm_e, p0_names, p1_names) = match matched {
                     Option::Some(v) => v,
                     Option::None => return Result::Err(SpecElabErr::UnsupportedExpr(String::from_str("non-exhaustive tuple match"))),
@@ -4454,7 +5512,7 @@ impl AstCrateState {
                 let mark1 = locals.len();
                 for fi in 0usize..fb0.len() {
                     if fi < p0_names.len() && !str_eq(p0_names[fi].as_str(), "_") {
-                        locals.push(AstLocal { name: p0_names[fi].clone(), fvar: fb0[fi].1, term: fb0[fi].2, ty: fb0[fi].3 });
+                        locals.push(AstLocal { name: p0_names[fi].clone(), fvar: fb0[fi].1, term: fb0[fi].2, ty: fb0[fi].3, src: self.field_src(srcs, ast, d0, s0.as_str(), fi) });
                     }
                 }
                 let mut fb1 = Vec::<(NameId, FVarId, TermId, TermId)>::with_capacity(f1.len());
@@ -4462,9 +5520,10 @@ impl AstCrateState {
                     let (fv, ft) = ctx.fresh_fvar();
                     fb1.push((f1[fi].name, fv, ft, f1[fi].ty));
                     if fi < p1_names.len() && !str_eq(p1_names[fi].as_str(), "_") {
-                        locals.push(AstLocal { name: p1_names[fi].clone(), fvar: fv, term: ft, ty: f1[fi].ty });
+                        locals.push(AstLocal { name: p1_names[fi].clone(), fvar: fv, term: ft, ty: f1[fi].ty, src: self.field_src(srcs, ast, d1, s1.as_str(), fi) });
                     }
                 }
+                self.ob.expect(want, hint);
                 let mut body = self.lower_expr(ctx, srcs, ast, arm_e, as_prop, Option::Some(res_ty), locals, rec_ctx, next)?;
                 while locals.len() > mark1 decreases locals.len() { let _ = locals.pop(); }
                 for fi in 0usize..f1.len() {
@@ -4476,7 +5535,7 @@ impl AstCrateState {
                 let mut fi2 = fb1.len();
                 while fi2 > 0usize decreases fi2 {
                     fi2 -= 1usize;
-                    body = ctx.mk_lam_fv(fb1[fi2].0, BinderInfo::Default, fb1[fi2].3, fb1[fi2].1, body);
+                    body = self.bind_lam(ctx, fb1[fi2].0, fb1[fi2].3, fb1[fi2].1, body);
                 }
                 inner = ctx.arena.app(inner, body);
             }
@@ -4491,7 +5550,7 @@ impl AstCrateState {
             let mut fi2 = fb0.len();
             while fi2 > 0usize decreases fi2 {
                 fi2 -= 1usize;
-                m0 = ctx.mk_lam_fv(fb0[fi2].0, BinderInfo::Default, fb0[fi2].3, fb0[fi2].1, m0);
+                m0 = self.bind_lam(ctx, fb0[fi2].0, fb0[fi2].3, fb0[fi2].1, m0);
             }
             outer = ctx.arena.app(outer, m0);
         }
@@ -4500,7 +5559,209 @@ impl AstCrateState {
 
     // ---- Pass 3: Law Elaboration & Genuine CIC Proof Synthesis --------------------------------------
 
+    fn method_name_taken(&self, full: &String) -> bool {
+        if self.fn_by_full.contains_key(full) { return true; }
+        for i in 0usize..self.fns.len() {
+            if str_eq(self.fns[i].full_name.as_str(), full.as_str()) { return true; }
+        }
+        false
+    }
+
+    /// Lowers the ghost method `mi` of the trait `impl` `impl_item` from its source, which checks the
+    /// obligations of its body and proves its `ensures`. Gives the definition and its result type.
+    fn define_ghost_method(&mut self, ctx: &mut SpecElabCtx, srcs: &[String], ast: &AstArena, impl_item: u32, self_ty: &String, mi: usize) -> Result<(NameId, TermId), SpecElabErr> with Alloc + div {
+        let it = (&ast.items.as_slice()[(Id::from_raw(impl_item)).as_usize()]);
+        let ItemKind::Impl(imp) = &it.kind else { return Result::Err(SpecElabErr::UnsupportedExpr(String::from_str("missing impl"))); };
+        let mem = &imp.members[mi];
+        let ImplMemberKind::Fn(f) = &mem.kind else { return Result::Err(SpecElabErr::UnsupportedExpr(String::from_str("missing impl fn"))); };
+        let sname = decl_ident_str(srcs, f.name);
+        let mut full = self_ty.clone();
+        full.push_str("::");
+        full.push_str(sname.as_str());
+        // Another method of the type may have the name: a definition of its own is needed. An
+        // inherent method keeps its name, under which its signature is already known.
+        let taken = self.method_name_taken(&full);
+        let mut leaf = sname.clone();
+        if taken {
+            let mut tag = String::from_str("#impl");
+            crate::proof_diag::push_dec(&mut tag, impl_item as u64);
+            if imp.trait_ty.is_some() { full.push_str(tag.as_str()); }
+            leaf.push_str(tag.as_str());
+        }
+        self.scope.check_method_generics(srcs, &f.generics);
+        if !self.scope.refusal.is_empty() {
+            return Result::Err(SpecElabErr::UnsupportedExpr(self.scope.refusal.clone()));
+        }
+        let self_decl = self.ix.decl_of(self_ty.as_str());
+        self.ix.add_trait_method(full.clone(), self_decl, f);
+        let fidx = self.fns.len();
+        let key_id = self.alloc_key();
+        if taken { let _ = self.cic_leaf.insert(u32::truncate(fidx), leaf); }
+        self.fns.push(AstFnEntry {
+            key_id,
+            full_name: full.clone(),
+            short_name: sname,
+            self_type_name: Option::Some(self_ty.clone()),
+            item_id: impl_item,
+            impl_member_idx: Option::Some(mi),
+            is_const: false,
+            is_ghost: true,
+            is_open: true,
+            emitted: false,
+            in_progress: false,
+        });
+        // Its own `requires` are found by its name.
+        let named = !self.fn_by_full.contains_key(&full);
+        if named { let _ = self.fn_by_full.insert(full.clone(), fidx); }
+        let cic = self.elaborate_fn_idx(ctx, srcs, ast, fidx);
+        if named { let _ = self.fn_by_full.remove(&full); }
+        let cic = cic?;
+        let Option::Some(dm) = ctx.defs.get(&key_id) else { return Result::Err(SpecElabErr::UnsupportedExpr(full)); };
+        let ret = dm.ret_ty;
+        ctx.checked_bodies.push(((mem.span.file.0 as u64) << 32u32) | (mem.span.lo as u64));
+        Result::Ok((cic, ret))
+    }
+
+    /// Checks the ghost methods that nothing else reads as ghost: those of trait `impl`s that no law
+    /// statement has defined, and unmarked ones of a ghost type's or `ghost` inherent `impl`.
+    fn check_other_ghost_methods(&mut self, ctx: &mut SpecElabCtx, srcs: &[String], files: &[AstFile], ast: &AstArena) -> Result<(), SpecElabErr> with Alloc + div {
+        for fi in 0usize..files.len() {
+            let items = files[fi].items;
+            for ii in 0u32..items.len() {
+                let impl_item = items.at(ii).index();
+                let it = (&ast.items.as_slice()[(items.at(ii)).as_usize()]);
+                let ItemKind::Impl(imp) = &it.kind else { continue; };
+                let self_ty = match &ast.types.as_slice()[(imp.self_ty).as_usize()].kind {
+                    TypeKind::Path { path, .. } => type_path_last(srcs, path),
+                    _ => { continue; }
+                };
+                let ghost_self = match self.type_by_name.get(&self_ty) {
+                    Option::Some(tidx) => ast.items.as_slice()[(Id::from_raw(self.types[*tidx].item_id)).as_usize()].mods.ghost_span.is_some(),
+                    Option::None => false,
+                };
+                for mi in 0usize..imp.members.len() {
+                    let mem = &imp.members[mi];
+                    let ImplMemberKind::Fn(f) = &mem.kind else { continue; };
+                    let marked = mem.mods.ghost_span.is_some();
+                    if f.body.is_none() || !(it.mods.ghost_span.is_some() || marked || ghost_self) { continue; }
+                    if imp.trait_ty.is_none() && marked { continue; }
+                    let sname = decl_ident_str(srcs, f.name);
+                    let mut known = false;
+                    for i in 0usize..self.trait_defs.len() {
+                        if self.trait_defs[i].0 == impl_item && str_eq(self.trait_defs[i].1.as_str(), sname.as_str()) { known = true; }
+                    }
+                    if !known { let _ = self.define_ghost_method(ctx, srcs, ast, impl_item, &self_ty, mi)?; }
+                }
+            }
+        }
+        Result::Ok(())
+    }
+
+    /// Defines the methods of its own `impl` that the statement of the trait law `lidx` calls: the
+    /// `Core₀` function of an executable one, the source body of one of a ghost type.
+    fn define_trait_methods(&mut self, ctx: &mut SpecElabCtx, srcs: &[String], ast: &AstArena, lidx: usize, core: Option<(&HirArena, &CoreElabOutput)>) -> Result<(), SpecElabErr> with Alloc + div {
+        let Option::Some((trait_item, trait_member)) = self.laws[lidx].trait_law else { return Result::Ok(()); };
+        let impl_item = self.laws[lidx].item_id;
+        let self_ty = match &self.laws[lidx].self_type_name { Option::Some(s) => s.clone(), Option::None => String::new() };
+        let it = (&ast.items.as_slice()[(Id::from_raw(impl_item)).as_usize()]);
+        let ItemKind::Impl(imp) = &it.kind else { return Result::Ok(()); };
+        let ItemKind::Trait(tr) = &ast.items.as_slice()[(Id::from_raw(trait_item)).as_usize()].kind else { return Result::Ok(()); };
+        let stmt = span_to_string(srcs, tr.members[trait_member].span);
+        let ghost_self = match self.type_by_name.get(&self_ty) {
+            Option::Some(tidx) => ast.items.as_slice()[(Id::from_raw(self.types[*tidx].item_id)).as_usize()].mods.ghost_span.is_some(),
+            Option::None => false,
+        };
+        for mi in 0usize..imp.members.len() {
+            let mem = &imp.members[mi];
+            let ImplMemberKind::Fn(f) = &mem.kind else { continue; };
+            let sname = decl_ident_str(srcs, f.name);
+            let mut call = String::from_str(".");
+            call.push_str(sname.as_str());
+            if !text_has_suffix_ident(stmt.as_str(), call.as_str()) { continue; }
+            let mut known = false;
+            for i in 0usize..self.trait_defs.len() {
+                if self.trait_defs[i].0 == impl_item && str_eq(self.trait_defs[i].1.as_str(), sname.as_str()) { known = true; }
+            }
+            if known { continue; }
+            let mut full = self_ty.clone();
+            full.push_str("::");
+            full.push_str(sname.as_str());
+            let mut why = String::from_str("cannot state the trait's law about ");
+            why.push_str(full.as_str());
+            // A law over all values says nothing of a method that demands more of them.
+            for ci in 0u32..f.tail.clauses.len() {
+                if ast.clauses.as_slice()[(f.tail.clauses.at(ci)).as_usize()].kind == ClauseKind::Requires {
+                    why.push_str(": the method has a `requires` clause");
+                    return Result::Err(SpecElabErr::UnsupportedExpr(why));
+                }
+            }
+            // An exec method is its Core0 model; a ghost one, or one on a ghost type that has
+            // none, is lowered from its source.
+            let ghost_fn = it.mods.ghost_span.is_some() || mem.mods.ghost_span.is_some();
+            let modeled = match core {
+                Option::Some((hir, core_out)) => {
+                    if ghost_fn { Option::None } else { elaborate_core_trait_method(ctx, hir, core_out, sname.as_str(), mem.span.lo, mem.span.hi) }
+                }
+                Option::None => Option::None,
+            };
+            let (cic, ret) = match modeled {
+                Option::Some(r) => {
+                    let cic = r?;
+                    let Option::Some(ret) = ctx.def_ret_by_cic.get(&cic.index()) else { return Result::Err(SpecElabErr::UnsupportedExpr(why)); };
+                    (cic, *ret)
+                }
+                Option::None => {
+                    if !ghost_fn && !ghost_self {
+                        why.push_str(": no one Core0 function models it");
+                        return Result::Err(SpecElabErr::UnsupportedExpr(why));
+                    }
+                    // Calls in the statement are typed by the name, so it must mean this method.
+                    if self.method_name_taken(&full) {
+                        why.push_str(": another method of the type has its name");
+                        return Result::Err(SpecElabErr::UnsupportedExpr(why));
+                    }
+                    self.define_ghost_method(ctx, srcs, ast, impl_item, &self_ty, mi)?
+                }
+            };
+            self.trait_defs.push((impl_item, sname, cic, ret));
+        }
+        Result::Ok(())
+    }
+
     fn elaborate_law_idx(
+        &mut self,
+        ctx: &mut SpecElabCtx,
+        srcs: &[String],
+        ast: &AstArena,
+        lidx: usize,
+    ) -> Result<NameId, SpecElabErr> with Alloc + div {
+        if let Option::Some(n) = self.family_rule_law(ctx, lidx) { return Result::Ok(n); }
+        let frame = self.ob.enter();
+        self.fam.begin_law();
+        let r = self.elaborate_law_decl(ctx, srcs, ast, lidx);
+        self.ob.leave(frame);
+        in_decl(r, self.laws[lidx].full_name.as_str())
+    }
+
+    fn elaborate_law_decl(
+        &mut self,
+        ctx: &mut SpecElabCtx,
+        srcs: &[String],
+        ast: &AstArena,
+        lidx: usize,
+    ) -> Result<NameId, SpecElabErr> with Alloc + div {
+        let self_ty = match &self.laws[lidx].self_type_name { Option::Some(s) => s.clone(), Option::None => String::new() };
+        let file = (&ast.items.as_slice()[(Id::from_raw(self.laws[lidx].item_id)).as_usize()]).span.file.0;
+        let (outer, outer_file) = self.set_scope(self_ty, file);
+        if self.laws[lidx].trait_law.is_some() { self.trait_impl = Option::Some(self.laws[lidx].item_id); }
+        let res = self.elaborate_law_in_scope(ctx, srcs, ast, lidx);
+        self.trait_impl = Option::None;
+        self.scope.stmt_file = Option::None;
+        let _ = self.set_scope(outer, outer_file);
+        res
+    }
+
+    fn elaborate_law_in_scope(
         &mut self,
         ctx: &mut SpecElabCtx,
         srcs: &[String],
@@ -4532,6 +5793,7 @@ impl AstCrateState {
             Option::Some(stn) => {
                 if let Option::Some(tidx) = self.type_by_name.get(stn) {
                     let tidx_v = *tidx;
+                    self.require_unique(type_key(stn.as_str()).as_str())?;
                     let ind_nm = self.elaborate_type_idx(ctx, srcs, ast, tidx_v)?;
                     Option::Some(ctx.arena.const_term(ind_nm, &[]))
                 } else {
@@ -4546,10 +5808,26 @@ impl AstCrateState {
             (ItemKind::Law(l), Option::None) => l,
             (ItemKind::Impl(imp), Option::Some(mi)) => match &imp.members[mi].kind {
                 ImplMemberKind::Law(l) => l,
-                _ => return Result::Err(SpecElabErr::ProofFailed { law_name: full_name, detail: String::from_str("missing impl law") }),
+                _ => return Result::Err(SpecElabErr::ProofFailed { law_name: full_name, detail: String::from_str("missing impl law"), notes: String::new() }),
             },
-            _ => return Result::Err(SpecElabErr::ProofFailed { law_name: full_name, detail: String::from_str("missing law item") }),
+            _ => return Result::Err(SpecElabErr::ProofFailed { law_name: full_name, detail: String::from_str("missing law item"), notes: String::new() }),
         };
+        // A trait `impl`'s law proves the trait's statement; its own item only names the parameters.
+        let stmt_ref: &LawItem = match self.laws[lidx].trait_law {
+            Option::Some((ti, tm)) => match &ast.items.as_slice()[(Id::from_raw(ti)).as_usize()].kind {
+                ItemKind::Trait(tr) => match &tr.members[tm].kind {
+                    TraitMemberKind::Law(l) => l,
+                    _ => return Result::Err(SpecElabErr::ProofFailed { law_name: full_name, detail: String::from_str("missing trait law") }),
+                },
+                _ => return Result::Err(SpecElabErr::ProofFailed { law_name: full_name, detail: String::from_str("missing trait") }),
+            },
+            Option::None => law_ref,
+        };
+
+        // The statement's names are also checked where the trait writes them.
+        if let Option::Some((ti, _)) = self.laws[lidx].trait_law {
+            self.scope.stmt_file = Option::Some((&ast.items.as_slice()[(Id::from_raw(ti)).as_usize()]).span.file.0);
+        }
 
         // 1. Lower generic params and value params.
         let g_mark = self.generic_ty_stack.len();
@@ -4572,26 +5850,32 @@ impl AstCrateState {
             law_ihs: Vec::new(),
         };
         let mut param_binds = Vec::<(String, NameId, FVarId, TermId, TermId)>::new();
-        let mut uint_param_names = Vec::<String>::new();
         let mut uint_param_bounds = Vec::<(TermId, u32)>::new();
         if law_ref.params.self_param.is_some() {
             let st_t = match self_ty_cic {
                 Option::Some(t) => t,
                 Option::None => {
                     self.truncate_generics(g_mark);
-                    return Result::Err(SpecElabErr::ProofFailed { law_name: full_name, detail: String::from_str("missing Self type in law") });
+                    return Result::Err(SpecElabErr::ProofFailed { law_name: full_name, detail: String::from_str("missing Self type in law"), notes: String::new() });
                 }
             };
             let (fv, ft) = ctx.fresh_fvar();
             let nm = ctx.arena.intern_name(&Name::str1("self"));
             param_binds.push((String::from_str("self"), nm, fv, ft, st_t));
             env.st.vars.push(VarBind { fvar: fv, term: ft, ty: st_t });
-            env.locals.push(AstLocal { name: String::from_str("self"), fvar: fv, term: ft, ty: st_t });
+            let ssrc = match &self_ty_name_opt {
+                Option::Some(stn) => match self.ix.decl_of(stn.as_str()) {
+                    Option::Some(d) => SrcTy::Named(d),
+                    Option::None => SrcTy::Unknown,
+                },
+                Option::None => SrcTy::Unknown,
+            };
+            env.locals.push(AstLocal { name: String::from_str("self"), fvar: fv, term: ft, ty: st_t, src: ssrc });
             env.law_param_names.push(String::from_str("self"));
         }
-        for pi in 0usize..law_ref.params.params.len() {
-            let vp = &law_ref.params.params[pi];
-            let pstr = pat_ident_name(srcs, ast, vp.pat);
+        for pi in 0usize..stmt_ref.params.params.len() {
+            let vp = &stmt_ref.params.params[pi];
+            let pstr = pat_ident_name(srcs, ast, law_ref.params.params[pi].pat);
             let pnm = ctx.arena.intern_name(&Name::str1(pstr.as_str()));
             let pty = match self.lower_type(ctx, srcs, ast, vp.ty, self_ty_cic, Option::None, 32u32) {
                 Result::Ok(t) => t,
@@ -4601,71 +5885,62 @@ impl AstCrateState {
                 }
             };
             let (fv, ft) = ctx.fresh_fvar();
-            if type_is_unsigned_machine_int(srcs, ast, vp.ty) {
-                uint_param_names.push(pstr.clone());
-                if let TypeKind::Path { path: tp, .. } = &ast.types.as_slice()[vp.ty.as_usize()].kind {
-                    let tn = type_path_last(srcs, tp);
-                    let wbits: u32 = if str_eq(tn.as_str(), "u8") { 8u32 }
-                        else if str_eq(tn.as_str(), "u16") { 16u32 }
-                        else if str_eq(tn.as_str(), "u32") { 32u32 }
-                        else if str_eq(tn.as_str(), "u64") || str_eq(tn.as_str(), "usize") { 64u32 }
-                        else { 0u32 };
-                    if wbits > 0u32 { uint_param_bounds.push((ft, wbits)); }
+            let psrc = self.type_src(srcs, ast, vp.ty, env.locals.as_slice());
+            if let SrcTy::Word(w, false) = psrc {
+                if w <= 64u32 {
+                    uint_param_bounds.push((ft, w));
                 }
             }
             param_binds.push((pstr.clone(), pnm, fv, ft, pty));
             env.st.vars.push(VarBind { fvar: fv, term: ft, ty: pty });
-            env.locals.push(AstLocal { name: pstr.clone(), fvar: fv, term: ft, ty: pty });
+            env.locals.push(AstLocal { name: pstr.clone(), fvar: fv, term: ft, ty: pty, src: psrc });
             env.law_param_names.push(pstr);
         }
 
+        // A machine parameter lies in its type's range.
+        let mut compound = Vec::<TermId>::new();
+        self.assume_ranges(ctx, srcs, ast, env.locals.as_slice(), &mut compound, false);
+
         // 2. Lower EXACT `requires` and `ensures` clauses!
+        self.ob.owed.clear();
+        self.ob.defer_exec = true;
         let mut req_binds = Vec::<(FVarId, TermId, TermId)>::new();
         let mut ens_props = Vec::<TermId>::new();
-        for ci in 0u32..law_ref.clauses.len() {
-            let cl = (&ast.clauses.as_slice()[(law_ref.clauses.at(ci)).as_usize()]);
+        // The statement is written with the trait's parameter names.
+        let impl_locals = env.locals.len();
+        if self.laws[lidx].trait_law.is_some() {
+            for pi in 0usize..stmt_ref.params.params.len() {
+                let tname = pat_ident_name(srcs, ast, stmt_ref.params.params[pi].pat);
+                let (fv, ft, pty) = (param_binds[pi].2, param_binds[pi].3, param_binds[pi].4);
+                let src = env.locals[pi].src;
+                env.locals.push(AstLocal { name: tname, fvar: fv, term: ft, ty: pty, src });
+            }
+            self.trait_stmt = true;
+        }
+        for ci in 0u32..stmt_ref.clauses.len() {
+            let cl = (&ast.clauses.as_slice()[(stmt_ref.clauses.at(ci)).as_usize()]);
             if cl.kind == ClauseKind::Requires {
-                let mut rp = match self.lower_expr(ctx, srcs, ast, cl.expr, true, Option::Some(ctx.base.prop_ty), &mut env.locals, Option::None, 44u32) {
+                let rp = match self.lower_expr(ctx, srcs, ast, cl.expr, true, Option::Some(ctx.base.prop_ty), &mut env.locals, Option::None, 44u32) {
                     Result::Ok(t) => t,
                     Result::Err(e) => {
                         self.truncate_generics(g_mark);
                         return Result::Err(e);
                     }
                 };
-                // Exact integer semantics for checked subtraction `a - b` on unsigned
-                // machine integer parameters (`u8..u128`/`usize`) inside `requires`: `x <= a - b` implies `b <= a`.
-                if !uint_param_names.is_empty() {
-                    if let ExprKind::Binary { op: BinOp::Le, rhs: sub_e, .. } = &ast.exprs.as_slice()[(cl.expr).as_usize()].kind {
-                        if let ExprKind::Binary { op: BinOp::Sub, lhs: sa, rhs: sb } = &ast.exprs.as_slice()[(*sub_e).as_usize()].kind {
-                            let is_uint_var = |eid: ExprId| -> bool {
-                                if let ExprKind::Path(p) = &ast.exprs.as_slice()[(eid).as_usize()].kind {
-                                    let nm = type_path_last(srcs, p);
-                                    for ui in 0usize..uint_param_names.len() {
-                                        if str_eq(uint_param_names[ui].as_str(), nm.as_str()) { return true; }
-                                    }
-                                }
-                                false
-                            };
-                            if is_uint_var(*sa) || is_uint_var(*sb) {
-                                if let Option::Some((rh, ra0, ra1)) = ctx.unfold_app2(rp) {
-                                    if rh == ctx.base.nat_le {
-                                        if let Option::Some((sh, sa0, sa1)) = ctx.unfold_app2(ra1) {
-                                            if sh == ctx.base.nat_sub {
-                                                let _ = ra0;
-                                                rp = ctx.mk_app2(ctx.base.and_c, ctx.mk_app2(ctx.base.nat_le, sa1, sa0), rp);
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
                 let (fh, ht) = ctx.fresh_fvar();
                 req_binds.push((fh, ht, rp));
+                self.fam.label(srcs, cl.label, ht, rp);
                 ctx.assume_hyp(&mut env.st, ht, rp, 12u32);
+                self.ob.assume_bound(fh, ht, rp);
             } else if cl.kind == ClauseKind::Ensures {
-                let ep = match self.lower_expr(ctx, srcs, ast, cl.expr, true, Option::Some(ctx.base.prop_ty), &mut env.locals, Option::None, 44u32) {
+                // Earlier clauses may justify the definedness of later ones.
+                let mark = self.ob.hyps.len();
+                for ei in 0usize..ens_props.len() {
+                    let _ = self.ob.assume(ctx, ens_props[ei]);
+                }
+                let ep_res = self.lower_expr(ctx, srcs, ast, cl.expr, true, Option::Some(ctx.base.prop_ty), &mut env.locals, Option::None, 44u32);
+                self.ob.pop_hyps(mark);
+                let ep = match ep_res {
                     Result::Ok(t) => t,
                     Result::Err(e) => {
                         self.truncate_generics(g_mark);
@@ -4673,11 +5948,21 @@ impl AstCrateState {
                     }
                 };
                 if let Option::Some(cj) = &cl.by_call {
+                    let (lenient, proof_steps) = (self.ob.lenient, self.ob.proof_steps);
+                    self.ob.lenient = true;
+                    self.ob.proof_steps = true;
                     self.assume_callj_law_hints(ctx, srcs, ast, cj, &mut env.st);
+                    self.ob.lenient = lenient;
+                    self.ob.proof_steps = proof_steps;
                 }
                 ens_props.push(ep);
             }
         }
+
+        self.ob.defer_exec = false;
+        self.trait_stmt = false;
+        self.scope.stmt_file = Option::None;
+        while env.locals.len() > impl_locals decreases env.locals.len() { let _ = env.locals.pop(); }
 
         let goal_prop = if ens_props.is_empty() {
             ctx.base.true_ty
@@ -4693,17 +5978,38 @@ impl AstCrateState {
 
         // 3. Auto-instantiate proved `fn__ensures` contracts for any contracted fns mentioned in `goal_prop`.
         ctx.instantiate_fn_ensures_in_term(goal_prop, &mut env.st, 24u32);
+        if let Option::Some(goal) = self.ob.discharge_owed(ctx, &env.st) {
+            self.truncate_generics(g_mark);
+            note_law_goal(ctx, &env, it.span.lo, "this call's `requires` was not proved", goal);
+            return Result::Err(SpecElabErr::Obligation(String::from_str("precondition of an executable function call in a law's statement may not hold")));
+        }
 
         // 4. Synthesize GENUINE CIC proof term guided by the law's body!
+        // Terms lowered inside the body are proof steps checked by the kernel, not part of the statement.
+        self.ob.lenient = true;
+        self.ob.proof_steps = true;
+        self.ob.collect = true;
+        self.ob.owed.clear();
+        self.law_reqs.clear();
+        self.law_req_params.clear();
+        for i in 0usize..req_binds.len() { self.law_reqs.push(req_binds[i].2); }
+        for i in 0usize..param_binds.len() { self.law_req_params.push(param_binds[i].2); }
+        self.law_calls.clear();
+        let mut checked_mark = ctx.model_proofs.checked_asserts().len();
         let mut pf_res = match &law_ref.body {
-            LawBody::Block(bid) => self.prove_with_ast_block(ctx, srcs, ast, *bid, &mut env, goal_prop, 12u32),
+            LawBody::Block(bid) => self.prove_with_ast_block(ctx, srcs, ast, *bid, &mut env, goal_prop, 64u32),
             LawBody::ByCall(cj) => {
                 self.assume_callj_law_hints(ctx, srcs, ast, cj, &mut env.st);
                 ctx.prove_goal(&mut env.st, goal_prop, 10u32)
             }
-            LawBody::None => ctx.prove_goal(&mut env.st, goal_prop, 10u32),
+            LawBody::None => match imported_law(ctx, srcs, ast, it, gen_binds.len(), param_binds.as_slice(), req_binds.as_slice()) { Option::Some(p) => Result::Ok(p), Option::None => ctx.prove_goal(&mut env.st, goal_prop, 10u32) },
         };
-        if pf_res.is_err() && !uint_param_bounds.is_empty() {
+        if pf_res.is_err() && (!uint_param_bounds.is_empty() || !compound.is_empty()) {
+            for ci in 0usize..compound.len() {
+                let (fh, ht) = ctx.fresh_fvar();
+                req_binds.push((fh, ht, compound[ci]));
+                ctx.assume_hyp(&mut env.st, ht, compound[ci], 4u32);
+            }
             for ui in 0usize..uint_param_bounds.len() {
                 let (pt, wb) = uint_param_bounds[ui];
                 let lim = if wb < 64u32 { ctx.arena.nat_lit(1u64 << wb) } else {
@@ -4714,16 +6020,46 @@ impl AstCrateState {
                 req_binds.push((fh, ht, bp));
                 ctx.assume_hyp(&mut env.st, ht, bp, 4u32);
             }
+            checked_mark = ctx.model_proofs.checked_asserts().len();
+            self.ob.owed.clear();
+            self.law_calls.clear();
             pf_res = match &law_ref.body {
-                LawBody::Block(bid) => self.prove_with_ast_block(ctx, srcs, ast, *bid, &mut env, goal_prop, 12u32),
+                LawBody::Block(bid) => self.prove_with_ast_block(ctx, srcs, ast, *bid, &mut env, goal_prop, 64u32),
                 LawBody::ByCall(_) | LawBody::None => ctx.prove_goal(&mut env.st, goal_prop, 10u32),
             };
+        }
+        if pf_res.is_ok() {
+            let at = it.span.lo;
+            if let Result::Err(m) = self.check_owed(ctx, &mut env, at) { pf_res = Result::Err(m); }
+        }
+        self.ob.lenient = false;
+        self.ob.proof_steps = false;
+        self.ob.collect = false;
+        self.ob.owed.clear();
+        // The walk above skips what it does not reach: such an `assert` or effect is unchecked.
+        if pf_res.is_ok() {
+            if let Option::Some(m) = law_unchecked(srcs, ast, it, mem_idx_opt, ctx.model_proofs.checked_asserts(), checked_mark) { pf_res = Result::Err(m); }
+        }
+        if pf_res.is_ok() {
+            if let LawBody::Block(bid) = &law_ref.body {
+                if let Option::Some(m) = self.law_call_unchecked(srcs, ast, *bid, env.law_name.as_str()) { pf_res = Result::Err(m); }
+            }
         }
         let mut pf = match pf_res {
             Result::Ok(p) => p,
             Result::Err(reason) => {
                 self.truncate_generics(g_mark);
-                return Result::Err(SpecElabErr::ProofFailed { law_name: full_name, detail: reason });
+                name_locals(ctx, &env.locals);
+                let mut notes = String::from_str("  in ");
+                let place = ctx.diag.place(full_name.as_str(), it.span.lo);
+                notes.push_str(place.as_str());
+                notes.push_str("\n    law goal: ");
+                let goal = ctx.goal_text(goal_prop);
+                notes.push_str(goal.as_str());
+                notes.push_str("\n");
+                let more = ctx.diag.report(full_name.as_str());
+                notes.push_str(more.as_str());
+                return Result::Err(SpecElabErr::ProofFailed { law_name: full_name, detail: reason, notes });
             }
         };
 
@@ -4739,16 +6075,20 @@ impl AstCrateState {
         while pi2 > 0usize decreases pi2 {
             pi2 -= 1usize;
             full_ty = ctx.mk_forall_fv(param_binds[pi2].1, BinderInfo::Default, param_binds[pi2].4, param_binds[pi2].2, full_ty);
+            self.ob.bind(ctx, param_binds[pi2].1, param_binds[pi2].4, param_binds[pi2].2);
             pf = ctx.mk_lam_fv(param_binds[pi2].1, BinderInfo::Default, param_binds[pi2].4, param_binds[pi2].2, pf);
         }
         let mut gi2 = gen_binds.len();
         while gi2 > 0usize decreases gi2 {
             gi2 -= 1usize;
             full_ty = ctx.mk_forall_fv(gen_binds[gi2].0, BinderInfo::Default, ctx.base.type0_ty, gen_binds[gi2].1, full_ty);
+            self.ob.bind(ctx, gen_binds[gi2].0, ctx.base.type0_ty, gen_binds[gi2].1);
             pf = ctx.mk_lam_fv(gen_binds[gi2].0, BinderInfo::Default, ctx.base.type0_ty, gen_binds[gi2].1, pf);
         }
 
         self.truncate_generics(g_mark);
+        let obs = self.ob.pending();
+        pf = wrap_obligations(ctx, obs.as_slice(), pf)?;
         ctx.record_thm(law_cic_name, Vec::new(), full_ty, pf, false);
         let _ = ctx.laws.insert(key_id, LawMeta {
             cic_name: law_cic_name,
@@ -4756,7 +6096,8 @@ impl AstCrateState {
             param_count: gen_binds.len() + param_binds.len(),
             req_count: req_binds.len(),
         });
-        let _ = self.law_by_name.insert(short_name, key_id);
+        // A trait `impl`'s law is named by its type: many `impl`s share the short name.
+        if self.laws[lidx].trait_law.is_none() { let _ = self.law_by_name.insert(short_name, key_id); }
         let _ = self.law_by_name.insert(full_name, key_id);
         Result::Ok(law_cic_name)
     }
@@ -4805,31 +6146,36 @@ impl AstCrateState {
                     // Check if statement is a `match` / `if` / `forall` proof step (control-flow proof!).
                     let ek = &ast.exprs.as_slice()[(*expr).as_usize()].kind;
                     match ek {
-                        ExprKind::Match { .. } | ExprKind::If { .. } | ExprKind::Quant { is_forall: true, .. } => {
+                        ExprKind::Match { .. } | ExprKind::If { .. } | ExprKind::Induction { .. } | ExprKind::Quant { is_forall: true, .. } => {
                             if si + 1u32 == blk.stmts.len() && blk.tail.is_none() {
                                 let pf = self.prove_with_ast_expr(ctx, srcs, ast, *expr, env, goal, next)?;
                                 return Result::Ok(wrap_lets(ctx, let_wraps.as_slice(), pf));
                             }
                             // Non-final `if cond { lemma_call(); }` splits the remaining block via `Decidable.byCases`!
                             if let ExprKind::If { cond, then_block, else_expr } = ek {
-                                if let Result::Ok(c_prop) = self.lower_expr(ctx, srcs, ast, *cond, true, Option::Some(ctx.base.prop_ty), &mut env.locals, Option::None, 32u32) {
+                                let lowered = self.lower_expr(ctx, srcs, ast, *cond, true, Option::Some(ctx.base.prop_ty), &mut env.locals, Option::None, 32u32);
+                                self.check_owed(ctx, env, st.span.lo)?;
+                                if let Result::Ok(c_prop) = lowered {
                                     if let Option::Some(dec) = ctx.build_decidable(c_prop, 12u32) {
                                         let (fh_t, ht) = ctx.fresh_fvar();
                                         let mut env_t = env.clone_env();
                                         ctx.assume_hyp(&mut env_t.st, ht, c_prop, 4u32);
-                                        self.exec_stmt_block_effects(ctx, srcs, ast, *then_block, &mut env_t);
+                                        let ck_t = self.exec_stmt_block_effects(ctx, srcs, ast, *then_block, &mut env_t)?;
                                         let pf_t = self.prove_with_ast_block_from(ctx, srcs, ast, bid, si + 1u32, &mut env_t, goal, next)?;
+                                        let pf_t = wrap_lets(ctx, ck_t.as_slice(), pf_t);
 
                                         let not_c = ctx.arena.app(ctx.base.not_c, c_prop);
                                         let (fh_f, hf) = ctx.fresh_fvar();
                                         let mut env_f = env.clone_env();
                                         ctx.assume_hyp(&mut env_f.st, hf, not_c, 4u32);
+                                        let mut ck_f = Vec::<(FVarId, TermId, TermId)>::new();
                                         if let Option::Some(ee) = else_expr {
                                             if let ExprKind::Block(eb) = &ast.exprs.as_slice()[(*ee).as_usize()].kind {
-                                                self.exec_stmt_block_effects(ctx, srcs, ast, *eb, &mut env_f);
+                                                ck_f = self.exec_stmt_block_effects(ctx, srcs, ast, *eb, &mut env_f)?;
                                             }
                                         }
                                         let pf_f = self.prove_with_ast_block_from(ctx, srcs, ast, bid, si + 1u32, &mut env_f, goal, next)?;
+                                        let pf_f = wrap_lets(ctx, ck_f.as_slice(), pf_f);
                                         let lam_t = ctx.mk_lam_fv(ctx.base.nm_h, BinderInfo::Default, c_prop, fh_t, pf_t);
                                         let lam_f = ctx.mk_lam_fv(ctx.base.nm_h, BinderInfo::Default, not_c, fh_f, pf_f);
                                         let split_pf = ctx.mk_app5(ctx.base.decidable_by_cases_0, c_prop, goal, dec, lam_t, lam_f);
@@ -4842,13 +6188,23 @@ impl AstCrateState {
                     }
                     // Otherwise treat as a lemma call or intermediate fact to assume in `env.st.hyps`!
                     self.try_apply_lemma_stmt(ctx, srcs, ast, *expr, env);
+                    self.check_owed(ctx, env, st.span.lo)?;
                 }
                 StmtKind::Assert { pred, by_just, .. } => {
-                    if let Result::Ok(p_t) = self.lower_expr(ctx, srcs, ast, *pred, true, Option::Some(ctx.base.prop_ty), &mut env.locals, Option::None, 32u32) {
-                        if let Result::Ok(p_pf) = self.prove_assert_pred(ctx, srcs, ast, p_t, by_just, env, next) {
-                            ctx.assume_hyp(&mut env.st, p_pf, p_t, 4u32);
+                    let Result::Ok(p_t) = self.lower_expr(ctx, srcs, ast, *pred, true, Option::Some(ctx.base.prop_ty), &mut env.locals, Option::None, 32u32) else {
+                        ctx.diag.note(env.law_name.as_str(), st.span.lo, String::from_str("this `assert` cannot be expressed"));
+                        return Result::Err(String::from_str("`assert` cannot be expressed"));
+                    };
+                    self.check_owed(ctx, env, st.span.lo)?;
+                    let p_pf = match self.prove_assert_pred(ctx, srcs, ast, p_t, by_just, env, next) {
+                        Result::Ok(p) => p,
+                        Result::Err(why) => {
+                            note_law_goal(ctx, env, st.span.lo, "this `assert` was not proved", p_t);
+                            return Result::Err(why);
                         }
-                    }
+                    };
+                    ctx.assume_hyp(&mut env.st, p_pf, p_t, 4u32);
+                    let_wraps.push(ctx.model_proofs.checked_assert(blk.stmts.at(si).as_usize(), p_t, p_pf));
                 }
                 StmtKind::Let { pat, ty, init, .. } => {
                     let exp_t = match ty {
@@ -4858,7 +6214,13 @@ impl AstCrateState {
                         },
                         Option::None => Option::None,
                     };
-                    if let Result::Ok(val_t) = self.lower_expr(ctx, srcs, ast, *init, false, exp_t, &mut env.locals, Option::None, 32u32) {
+                    let lsrc = match ty {
+                        Option::Some(tid) => self.type_src(srcs, ast, *tid, env.locals.as_slice()),
+                        Option::None => self.src_ty(srcs, ast, *init, env.locals.as_slice()),
+                    };
+                    let lowered = self.lower_expr(ctx, srcs, ast, *init, false, exp_t, &mut env.locals, Option::None, 32u32);
+                    self.check_owed(ctx, env, st.span.lo)?;
+                    if let Result::Ok(val_t) = lowered {
                         // If a proved equality hyp equates `val_t` to a cleaner FVar (e.g. `_list_take_len : s.subrange(1, len) = tl`),
                         // bind the proof-local directly to that FVar so subsequent lemma calls match `tl` cleanly!
                         let mut bound_t = val_t;
@@ -4886,11 +6248,11 @@ impl AstCrateState {
                         };
                         let pname = pat_ident_name(srcs, ast, *pat);
                         if let TermNode::FVar(bfv) = ctx.arena.term_node(bound_t) {
-                            env.locals.push(AstLocal { name: pname, fvar: bfv, term: bound_t, ty: val_ty });
+                            env.locals.push(AstLocal { name: pname, fvar: bfv, term: bound_t, ty: val_ty, src: lsrc });
                         } else {
                             let (fv, _) = ctx.fresh_fvar();
                             let_wraps.push((fv, val_ty, bound_t));
-                            env.locals.push(AstLocal { name: pname, fvar: fv, term: bound_t, ty: val_ty });
+                            env.locals.push(AstLocal { name: pname, fvar: fv, term: bound_t, ty: val_ty, src: lsrc });
                         }
                     }
                 }
@@ -4905,6 +6267,19 @@ impl AstCrateState {
         Result::Ok(wrap_lets(ctx, let_wraps.as_slice(), pf))
     }
 
+    /// Proves the preconditions of the calls lowered since the last check, in the proof state where
+    /// they stand.
+    fn check_owed(&mut self, ctx: &mut SpecElabCtx, env: &mut AstProofEnv, at: u32) -> Result<(), String> with Alloc + div {
+        if self.ob.owed.len() == 0usize { return Result::Ok(()); }
+        match self.ob.discharge_owed(ctx, &env.st) {
+            Option::None => Result::Ok(()),
+            Option::Some(goal) => {
+                note_law_goal(ctx, env, at, "this call's `requires` was not proved", goal);
+                Result::Err(String::from_str("the `requires` of a call in this proof was not proved"))
+            }
+        }
+    }
+
     fn exec_stmt_block_effects(
         &mut self,
         ctx: &mut SpecElabCtx,
@@ -4912,27 +6287,41 @@ impl AstCrateState {
         ast: &AstArena,
         bid: BlockId,
         env: &mut AstProofEnv,
-    ) with Alloc + div {
+    ) -> Result<Vec<(FVarId, TermId, TermId)>, String> with Alloc + div {
         let blk = (&ast.blocks.as_slice()[(bid).as_usize()]);
+        let mut checks = Vec::<(FVarId, TermId, TermId)>::new();
         for si in 0u32..blk.stmts.len() {
             let st = (&ast.stmts.as_slice()[(blk.stmts.at(si)).as_usize()]);
             match &st.kind {
                 StmtKind::Expr { expr, .. } | StmtKind::GhostBlock(expr) | StmtKind::GhostExpr { expr, .. } => {
                     self.try_apply_lemma_stmt(ctx, srcs, ast, *expr, env);
+                    self.check_owed(ctx, env, st.span.lo)?;
                 }
                 StmtKind::Assert { pred, by_just, .. } => {
-                    if let Result::Ok(p_t) = self.lower_expr(ctx, srcs, ast, *pred, true, Option::Some(ctx.base.prop_ty), &mut env.locals, Option::None, 32u32) {
-                        if let Result::Ok(p_pf) = self.prove_assert_pred(ctx, srcs, ast, p_t, by_just, env, 8u32) {
-                            ctx.assume_hyp(&mut env.st, p_pf, p_t, 4u32);
+                    let Result::Ok(p_t) = self.lower_expr(ctx, srcs, ast, *pred, true, Option::Some(ctx.base.prop_ty), &mut env.locals, Option::None, 32u32) else {
+                        ctx.diag.note(env.law_name.as_str(), st.span.lo, String::from_str("this `assert` cannot be expressed"));
+                        return Result::Err(String::from_str("`assert` cannot be expressed"));
+                    };
+                    self.check_owed(ctx, env, st.span.lo)?;
+                    let p_pf = match self.prove_assert_pred(ctx, srcs, ast, p_t, by_just, env, 8u32) {
+                        Result::Ok(p) => p,
+                        Result::Err(why) => {
+                            note_law_goal(ctx, env, st.span.lo, "this `assert` was not proved", p_t);
+                            return Result::Err(why);
                         }
-                    }
+                    };
+                    ctx.assume_hyp(&mut env.st, p_pf, p_t, 4u32);
+                    checks.push(ctx.model_proofs.checked_assert(blk.stmts.at(si).as_usize(), p_t, p_pf));
                 }
                 _ => {}
             }
         }
         if let Option::Some(tid) = blk.tail {
             self.try_apply_lemma_stmt(ctx, srcs, ast, tid, env);
+            let at = (&ast.exprs.as_slice()[(tid).as_usize()]).span.lo;
+            self.check_owed(ctx, env, at)?;
         }
+        Result::Ok(checks)
     }
 
     fn prove_assert_pred(
@@ -4996,23 +6385,43 @@ impl AstCrateState {
         eid: ExprId,
         env: &mut AstProofEnv,
     ) with Alloc + div {
-        let (callee_name, call_args) = match &ast.exprs.as_slice()[(eid).as_usize()].kind {
+        let site = (&ast.exprs.as_slice()[(eid).as_usize()]);
+        let src_at = site.span.lo;
+        let mut rule: Option<u32> = Option::None;
+        let (callee_name, call_args) = match &site.kind {
             ExprKind::Call { callee, args } => match &ast.exprs.as_slice()[(*callee).as_usize()].kind {
-                ExprKind::Path(p) => (type_path_last(srcs, p), args.as_slice()),
-                _ => return,
+                ExprKind::Path(p) => { rule = self.family_rule_called(srcs, p); (type_path_last(srcs, p), args.as_slice()) }
+                _ => {
+                    ctx.note_dropped(env.law_name.as_str(), src_at, "?", "the callee is not a plain name", 0usize);
+                    return;
+                }
             },
+            ExprKind::If { .. } | ExprKind::Match { .. } | ExprKind::Block(_) => {
+                ctx.diag.note(env.law_name.as_str(), src_at, String::from_str("proof step dropped: an `if`, `match` or block here adds no facts"));
+                return;
+            }
+            ExprKind::MethodCall { method, .. } => {
+                let name = span_to_string(srcs, *method);
+                self.owe_dropped_call(ctx, srcs, ast, eid, env, name.as_str());
+                return;
+            }
             _ => return,
         };
+        let recursive = rule.is_none() && str_eq(callee_name.as_str(), env.law_name.as_str());
 
         // 1. Recursive call to the CURRENT law -> instantiate matching structural IH from `env.law_ihs`!
-        if str_eq(callee_name.as_str(), env.law_name.as_str()) {
+        if recursive {
             let mut lowered_args = Vec::<TermId>::with_capacity(call_args.len());
             for ai in 0usize..call_args.len() {
                 match self.lower_expr(ctx, srcs, ast, call_args[ai].expr, false, Option::None, &mut env.locals, Option::None, 24u32) {
                     Result::Ok(t) => lowered_args.push(t),
-                    Result::Err(_) => return,
+                    Result::Err(_) => {
+                        ctx.note_dropped(env.law_name.as_str(), src_at, callee_name.as_str(), "cannot be expressed", ai + 1usize);
+                        return;
+                    }
                 }
             }
+            let reqs_owed = self.owe_law_reqs(ctx, lowered_args.as_slice());
             for ii in 0usize..env.law_ihs.len() {
                 let ih_field_t = env.law_ihs[ii].field_term;
                 let mut matched_pos: Option<usize> = Option::None;
@@ -5057,7 +6466,7 @@ impl AstCrateState {
                     for _ in 0usize..8usize {
                         if let TermNode::ForallE { dom, body, .. } = ctx.arena.term_node(cur_ty) {
                             if ctx.arena.loose_bvar_bound(body) == 0u32 {
-                                if let Result::Ok(req_pf) = ctx.prove_goal(&mut env.st, dom, 6u32) {
+                                if let Result::Ok(req_pf) = ctx.prove_premise(&mut env.st, dom) {
                                     cur_pf = ctx.arena.app(cur_pf, req_pf);
                                     cur_ty = body;
                                     continue;
@@ -5066,15 +6475,26 @@ impl AstCrateState {
                         }
                         break;
                     }
+                    if let TermNode::ForallE { dom, body, .. } = ctx.arena.term_node(cur_ty) {
+                        if ctx.arena.loose_bvar_bound(body) == 0u32 {
+                            note_law_goal(ctx, env, src_at, "induction hypothesis: hypothesis not proved, so its conclusion is known only under it", dom);
+                        }
+                    }
                     ctx.assume_hyp(&mut env.st, cur_pf, cur_ty, 4u32);
+                    if reqs_owed { self.law_calls.push(eid.as_usize()); }
                     return;
                 }
+            }
+            if self.family_ih_call(ctx, env, lowered_args.as_slice()) {
+                if reqs_owed { self.law_calls.push(eid.as_usize()); }
+                return;
             }
         }
 
         // 2. Call to an earlier proved law in `self.law_by_name`!
-        let lm_opt = match self.law_by_name.get(&callee_name) {
-            Option::Some(lk) => match ctx.laws.get(lk) {
+        let law_key = match rule { Option::Some(k) => Option::Some(k), Option::None => match self.law_by_name.get(&callee_name) { Option::Some(k) => Option::Some(*k), Option::None => Option::None } };
+        let lm_opt = match law_key {
+            Option::Some(lk) => match ctx.laws.get(&lk) {
                 Option::Some(lm) => Option::Some(lm.copy()),
                 Option::None => Option::None,
             },
@@ -5091,20 +6511,35 @@ impl AstCrateState {
                             cur_pf = ctx.arena.app(cur_pf, av);
                             cur_ty = match instantiate1(&mut ctx.arena, body, av) {
                                 Result::Ok(r) => r,
-                                Result::Err(_) => { ok = false; break; }
+                                Result::Err(_) => {
+                                    ctx.note_dropped(env.law_name.as_str(), src_at, callee_name.as_str(), "cannot be substituted into its theorem", ai + 1usize);
+                                    ok = false;
+                                    break;
+                                }
                             };
                         }
-                        Result::Err(_) => { ok = false; break; }
+                        Result::Err(_) => {
+                            ctx.note_dropped(env.law_name.as_str(), src_at, callee_name.as_str(), "cannot be expressed", ai + 1usize);
+                            ok = false;
+                            break;
+                        }
                     }
                 }
             }
             if ok {
                 for _ in 0usize..lm.req_count {
                     if let TermNode::ForallE { dom, body, .. } = ctx.arena.term_node(cur_ty) {
-                        if let Result::Ok(req_pf) = ctx.prove_goal(&mut env.st, dom, 6u32) {
+                        if let Result::Ok(req_pf) = ctx.prove_premise(&mut env.st, dom) {
                             cur_pf = ctx.arena.app(cur_pf, req_pf);
                             cur_ty = body;
                         } else {
+                            let mut what = String::from_str("lemma call `");
+                            what.push_str(callee_name.as_str());
+                            what.push_str("` dropped: hypothesis not proved");
+                            note_law_goal(ctx, env, src_at, what.as_str(), dom);
+                            // The call owes it: `check_owed` tries again and refuses the law.
+                            self.ob.owe(ctx, dom);
+                            self.law_calls.push(eid.as_usize());
                             ok = false;
                             break;
                         }
@@ -5113,8 +6548,136 @@ impl AstCrateState {
             }
             if ok {
                 ctx.assume_hyp(&mut env.st, cur_pf, cur_ty, 4u32);
+                self.law_calls.push(eid.as_usize());
+            }
+        } else {
+            let why = if recursive {
+                "no induction hypothesis matches its arguments"
+            } else {
+                "it is not a `law` proved before this one"
+            };
+            ctx.note_dropped(env.law_name.as_str(), src_at, callee_name.as_str(), why, 0usize);
+            if !recursive { self.owe_dropped_call(ctx, srcs, ast, eid, env, callee_name.as_str()); }
+        }
+    }
+
+    /// Owes the `requires` of the law being proven at the arguments `args` of a recursive call.
+    /// `false` when they cannot be stated.
+    fn owe_law_reqs(&mut self, ctx: &mut SpecElabCtx, args: &[TermId]) -> bool with Alloc + div {
+        if self.law_reqs.len() == 0usize { return true; }
+        if args.len() != self.law_req_params.len() { return false; }
+        // Through fresh variables, so that an argument that reads a parameter is not substituted.
+        let mut tmps = Vec::<(FVarId, TermId)>::with_capacity(args.len());
+        for i in 0usize..args.len() { tmps.push(ctx.fresh_fvar()); }
+        for ri in 0usize..self.law_reqs.len() {
+            let mut g = self.law_reqs[ri];
+            for i in 0usize..args.len() { g = ctx.subst_fvar(g, self.law_req_params[i], tmps[i].1); }
+            for i in 0usize..args.len() { g = ctx.subst_fvar(g, tmps[i].0, args[i]); }
+            self.ob.owe(ctx, g);
+        }
+        true
+    }
+
+    /// The first call in the law's proof `bid` that the proof does not check and that has a
+    /// `requires`, or that recurses into the law: a proof step that walks past one drops it.
+    fn law_call_unchecked(&self, srcs: &[String], ast: &AstArena, bid: BlockId, law_name: &str) -> Option<String> with Alloc + div {
+        let sp = ast.blocks.as_slice()[(bid).as_usize()].span;
+        let exprs = ast.exprs.as_slice();
+        // A justification's arguments are hints to the prover, not calls: nothing is taken from them.
+        let mut hints = Vec::<Span>::new();
+        for i in 0usize..exprs.len() {
+            if !span_within(exprs[i].span, sp) { continue; }
+            if let ExprKind::ByExpr(cj) = &exprs[i].kind { hints.push(cj.span); }
+        }
+        let stmts = ast.stmts.as_slice();
+        for i in 0usize..stmts.len() {
+            if !span_within(stmts[i].span, sp) { continue; }
+            if let StmtKind::Assert { by_just: Option::Some(AssertBy::Call(cj)), .. } = &stmts[i].kind { hints.push(cj.span); }
+        }
+        for i in 0usize..exprs.len() {
+            if !span_within(exprs[i].span, sp) { continue; }
+            let mut hinted = false;
+            for k in 0usize..hints.len() { hinted = hinted || span_within(exprs[i].span, hints[k]); }
+            if hinted { continue; }
+            let (name, recursive) = match &exprs[i].kind {
+                ExprKind::Call { callee, .. } => match &exprs[(*callee).as_usize()].kind {
+                    ExprKind::Path(p) => {
+                        let n = type_path_last(srcs, p);
+                        let r = str_eq(n.as_str(), law_name);
+                        (n, r)
+                    }
+                    _ => (String::from_str("?"), false),
+                },
+                ExprKind::MethodCall { method, .. } => (span_to_string(srcs, *method), false),
+                _ => continue,
+            };
+            let mut seen = false;
+            for k in 0usize..self.law_calls.len() {
+                if self.law_calls[k] == i { seen = true; break; }
+            }
+            if seen { continue; }
+            let mut why = String::new();
+            if recursive {
+                why.push_str("a recursive call applies no induction hypothesis, so its measure may not go down, at line ");
+            } else if self.law_has_requires(ast, name.as_str()) {
+                why.push_str("the `requires` of `");
+                why.push_str(name.as_str());
+                why.push_str("` is not checked: only a `law` proven before this one is applied, as a step of the proof, at line ");
+            } else if self.fn_has_requires(srcs, ast, name.as_str()) {
+                why.push_str("the `requires` of `");
+                why.push_str(name.as_str());
+                why.push_str("` is not checked: the proof does not reach this call, at line ");
+            } else {
+                continue;
+            }
+            return Option::Some(unchecked_at(srcs, why.as_str(), exprs[i].span));
+        }
+        Option::None
+    }
+
+    /// A call of `name` that applies no lemma still owes its callee's `requires`: a function's are
+    /// collected by lowering the call.
+    fn owe_dropped_call(&mut self, ctx: &mut SpecElabCtx, srcs: &[String], ast: &AstArena, eid: ExprId, env: &mut AstProofEnv, name: &str) with Alloc + div {
+        if self.fn_has_requires(srcs, ast, name)
+            && self.lower_expr(ctx, srcs, ast, eid, false, Option::None, &mut env.locals, Option::None, 24u32).is_err() {
+            ctx.note_dropped(env.law_name.as_str(), ast.exprs.as_slice()[(eid).as_usize()].span.lo, name, "cannot be expressed", 0usize);
+        }
+    }
+
+    /// Whether some `law` named `name` has a `requires`.
+    fn law_has_requires(&self, ast: &AstArena, name: &str) -> bool {
+        for li in 0usize..self.laws.len() {
+            if !str_eq(self.laws[li].short_name.as_str(), name) && !str_eq(self.laws[li].full_name.as_str(), name) { continue; }
+            let stmt: &LawItem = match self.laws[li].trait_law {
+                Option::Some((ti, tm)) => match &ast.items.as_slice()[(Id::from_raw(ti)).as_usize()].kind {
+                    ItemKind::Trait(tr) => match &tr.members[tm].kind { TraitMemberKind::Law(l) => l, _ => return true },
+                    _ => return true,
+                },
+                Option::None => match (&ast.items.as_slice()[(Id::from_raw(self.laws[li].item_id)).as_usize()].kind, self.laws[li].impl_member_idx) {
+                    (ItemKind::Law(l), Option::None) => l,
+                    (ItemKind::Impl(imp), Option::Some(mi)) => match &imp.members[mi].kind { ImplMemberKind::Law(l) => l, _ => return true },
+                    _ => return true,
+                },
+            };
+            for ci in 0u32..stmt.clauses.len() {
+                if ast.clauses.as_slice()[(stmt.clauses.at(ci)).as_usize()].kind == ClauseKind::Requires { return true; }
             }
         }
+        false
+    }
+
+    /// Whether some function or method named `name` has a `requires`.
+    fn fn_has_requires(&self, srcs: &[String], ast: &AstArena, name: &str) -> bool with Alloc {
+        let key = String::from_str(name);
+        let (_, reqs) = self.spec_pre(srcs, ast, &key);
+        if !reqs.is_empty() { return true; }
+        if let Option::Some(cands) = self.methods_by_short.get(&key) {
+            for i in 0usize..cands.len() {
+                let (_, mreqs) = self.spec_pre(srcs, ast, &self.fns[cands[i]].full_name);
+                if !mreqs.is_empty() { return true; }
+            }
+        }
+        false
     }
 
     fn prove_with_ast_expr(
@@ -5141,6 +6704,7 @@ impl AstCrateState {
             }
             ExprKind::Call { .. } => {
                 self.try_apply_lemma_stmt(ctx, srcs, ast, eid, env);
+                self.check_owed(ctx, env, e.span.lo)?;
                 return ctx.prove_goal(&mut env.st, goal, 10u32);
             }
             ExprKind::Quant { is_forall: true, binders, body } => {
@@ -5168,9 +6732,16 @@ impl AstCrateState {
                         };
                         intro_binds.push((bnm, binfo, dom, fv));
                         env2.st.vars.push(VarBind { fvar: fv, term: ft, ty: dom });
-                        env2.locals.push(AstLocal { name: pname, fvar: fv, term: ft, ty: dom });
+                        let bsrc = match &binders[bi] {
+                            QuantBinder::Typed { ty, .. } => self.type_src(srcs, ast, *ty, env2.locals.as_slice()),
+                            QuantBinder::Bounded { .. } => if dom == ctx.base.nat_ty { SrcTy::Nat } else { SrcTy::Unknown },
+                        };
+                        env2.locals.push(AstLocal { name: pname, fvar: fv, term: ft, ty: dom, src: bsrc });
                         self.instantiate_univ_hyps_for_var(ctx, &mut env2.st, ft, dom);
                         cur_goal = opened;
+                    }
+                    if bi + 1usize < binders.len() {
+                        self.intro_binder_range(ctx, srcs, ast, &binders[bi + 1usize], &mut cur_goal, &mut env2.st, &mut intro_binds);
                     }
                 }
                 for _ in 0usize..8usize {
@@ -5198,10 +6769,14 @@ impl AstCrateState {
                 if let Option::Some(else_eid) = else_expr {
                     if let ExprKind::Binary { op: BinOp::Eq, lhs, rhs } = &ast.exprs.as_slice()[(*cond).as_usize()].kind {
                         let rhs_is_zero = match &ast.exprs.as_slice()[(*rhs).as_usize()].kind {
-                            ExprKind::Lit(LitAst::Int { neg: false, data }) => parse_int_lit_u64(srcs, *data) == 0u64,
+                            ExprKind::Lit(LitAst::Int { neg: false, data }) => lit_is(srcs, *data, 0u64),
                             _ => false,
                         };
                         if rhs_is_zero {
+                            // An induction tried and discarded leaves no record and owes nothing.
+                            self.check_owed(ctx, env, e.span.lo)?;
+                            let calls_mark = self.law_calls.len();
+                            let checked_len = ctx.model_proofs.checked_asserts().len();
                             // Strategy A: `if k == 0 { ... } else { ... }` -> `Nat.rec.{0}` on `k: Nat`!
                             if let ExprKind::Path(kp) = &ast.exprs.as_slice()[(*lhs).as_usize()].kind {
                                 let kname = type_path_last(srcs, kp);
@@ -5210,9 +6785,12 @@ impl AstCrateState {
                                         match self.prove_with_ast_nat_ind(ctx, srcs, ast, kname.as_str(), kfv, kt, *then_block, *else_eid, env, goal, next) {
                                             Result::Ok(pf) => return Result::Ok(pf),
                                             Result::Err(e) => {
-                                                if self.expr_mentions_fn(srcs, ast, *else_eid, env.law_name.as_str(), env.law_name.as_str(), false, false, 32u32) {
+                                                if expr_mentions_fn(srcs, ast, *else_eid, env.law_name.as_str(), env.law_name.as_str(), false, false, 32u32) {
                                                     return Result::Err(e);
                                                 }
+                                                self.law_calls.truncate(calls_mark);
+                                                ctx.model_proofs.truncate_checked(checked_len);
+                                                self.ob.owed.clear();
                                             }
                                         }
                                     }
@@ -5229,9 +6807,12 @@ impl AstCrateState {
                                                 match self.prove_with_ast_list_ind(ctx, srcs, ast, sname.as_str(), sfv, st_t, sty, sa[0usize], *then_block, *else_eid, env, goal, next) {
                                                     Result::Ok(pf) => return Result::Ok(pf),
                                                     Result::Err(e) => {
-                                                        if self.expr_mentions_fn(srcs, ast, *else_eid, env.law_name.as_str(), env.law_name.as_str(), false, false, 32u32) {
+                                                        if expr_mentions_fn(srcs, ast, *else_eid, env.law_name.as_str(), env.law_name.as_str(), false, false, 32u32) {
                                                             return Result::Err(e);
                                                         }
+                                                        self.law_calls.truncate(calls_mark);
+                                                        ctx.model_proofs.truncate_checked(checked_len);
+                                                        self.ob.owed.clear();
                                                     }
                                                 }
                                             }
@@ -5242,7 +6823,9 @@ impl AstCrateState {
                         }
                     }
                 }
-                if let Result::Ok(c_prop) = self.lower_expr(ctx, srcs, ast, *cond, true, Option::Some(ctx.base.prop_ty), &mut env.locals, Option::None, 32u32) {
+                let lowered = self.lower_expr(ctx, srcs, ast, *cond, true, Option::Some(ctx.base.prop_ty), &mut env.locals, Option::None, 32u32);
+                self.check_owed(ctx, env, e.span.lo)?;
+                if let Result::Ok(c_prop) = lowered {
                     if let Option::Some(dec) = ctx.build_decidable(c_prop, 12u32) {
                         let (fh_t, ht) = ctx.fresh_fvar();
                         let mut env_t = env.clone_env();
@@ -5265,6 +6848,9 @@ impl AstCrateState {
             }
             ExprKind::Match { scrutinee, arms } => {
                 return self.prove_with_ast_match(ctx, srcs, ast, *scrutinee, *arms, env, goal, next);
+            }
+            ExprKind::Induction { target, principle, arms } => {
+                return self.prove_family_induction(ctx, srcs, ast, eid, *target, principle, *arms, env, goal, next);
             }
             ExprKind::ByExpr(cj) => {
                 self.assume_callj_law_hints(ctx, srcs, ast, cj, &mut env.st);
@@ -5365,7 +6951,7 @@ impl AstCrateState {
         goal: TermId,
         ind_fv: FVarId,
         ind_val: TermId,
-        gen_vars: &[(String, FVarId, TermId, TermId)],
+        gen_vars: &[(String, FVarId, TermId, TermId, SrcTy)],
         gen_hyps: &[(TermId, TermId)],
         derived_locals: &[AstLocal],
     ) -> (TermId, Vec<(NameId, FVarId, TermId, TermId)>, Vec<(FVarId, TermId)>) with Alloc + div {
@@ -5377,14 +6963,14 @@ impl AstCrateState {
             let nm = ctx.arena.intern_name(&Name::str1(gen_vars[g].0.as_str()));
             reintro_vars.push((nm, nfv, nft, gen_vars[g].3));
             br_env.st.vars.push(VarBind { fvar: nfv, term: nft, ty: gen_vars[g].3 });
-            br_env.locals.push(AstLocal { name: gen_vars[g].0.clone(), fvar: nfv, term: nft, ty: gen_vars[g].3 });
+            br_env.locals.push(AstLocal { name: gen_vars[g].0.clone(), fvar: nfv, term: nft, ty: gen_vars[g].3, src: gen_vars[g].4 });
             branch_goal = ctx.subst_fvar(branch_goal, gen_vars[g].1, nft);
         }
         for di in 0usize..derived_locals.len() {
             let mut dterm = ctx.subst_fvar(derived_locals[di].term, ind_fv, ind_val);
             for g in 0usize..gen_vars.len() { dterm = ctx.subst_fvar(dterm, gen_vars[g].1, reintro_vars[g].2); }
             let (fdl, _) = ctx.fresh_fvar();
-            br_env.locals.push(AstLocal { name: derived_locals[di].name.clone(), fvar: fdl, term: dterm, ty: derived_locals[di].ty });
+            br_env.locals.push(AstLocal { name: derived_locals[di].name.clone(), fvar: fdl, term: dterm, ty: derived_locals[di].ty, src: derived_locals[di].src });
         }
         let mut ghi = gen_hyps.len();
         while ghi > 0usize decreases ghi {
@@ -5421,8 +7007,8 @@ impl AstCrateState {
         derived_mode: u8,
         skip_name: &str,
         unfold_hyp: bool,
-    ) -> (TermId, Vec<(String, FVarId, TermId, TermId)>, Vec<AstLocal>, Vec<AstLocal>, Vec<(TermId, TermId)>, Vec<(TermId, TermId)>) with Alloc + div {
-        let mut gen_vars = Vec::<(String, FVarId, TermId, TermId)>::new();
+    ) -> (TermId, Vec<(String, FVarId, TermId, TermId, SrcTy)>, Vec<AstLocal>, Vec<AstLocal>, Vec<(TermId, TermId)>, Vec<(TermId, TermId)>) with Alloc + div {
+        let mut gen_vars = Vec::<(String, FVarId, TermId, TermId, SrcTy)>::new();
         let mut keep_vars = Vec::<AstLocal>::new();
         let mut derived_locals = Vec::<AstLocal>::new();
         let mut gen_hyps = Vec::<(TermId, TermId)>::new();
@@ -5456,7 +7042,7 @@ impl AstCrateState {
                         if gen_vars[g].1 == lf { dup = true; break; }
                     }
                     if !dup {
-                        gen_vars.push((env.locals[li].name.clone(), lf, env.locals[li].term, env.locals[li].ty));
+                        gen_vars.push((env.locals[li].name.clone(), lf, env.locals[li].term, env.locals[li].ty, env.locals[li].src));
                     }
                 } else if in_outer_ih {
                     keep_vars.push(env.locals[li].clone_local());
@@ -5519,7 +7105,7 @@ impl AstCrateState {
         let z_pf = {
             let mut br_env = self.init_ind_branch_env(ctx, env, keep_vars.as_slice(), keep_hyps.as_slice());
             let (fk0, _) = ctx.fresh_fvar();
-            br_env.locals.push(AstLocal { name: String::from_str(k_name), fvar: fk0, term: zero, ty: nat });
+            br_env.locals.push(AstLocal { name: String::from_str(k_name), fvar: fk0, term: zero, ty: nat, src: src_named(env.locals.as_slice(), k_name) });
             let (branch_goal, reintro_vars, reintro_hyps) = self.setup_ind_branch_reintro(ctx, &mut br_env, goal, k_fv, zero, gen_vars.as_slice(), gen_hyps.as_slice(), &[]);
             let pf = match self.prove_with_ast_block(ctx, srcs, ast, then_block, &mut br_env, branch_goal, depth) {
                 Result::Ok(p) => p,
@@ -5540,7 +7126,7 @@ impl AstCrateState {
             let (fih, ih_t) = ctx.fresh_fvar();
             let mut br_env = self.init_ind_branch_env(ctx, env, keep_vars.as_slice(), keep_hyps.as_slice());
             br_env.st.vars.push(VarBind { fvar: fn_, term: n_t, ty: nat });
-            br_env.locals.push(AstLocal { name: String::from_str(k_name), fvar: fn_, term: sn_t, ty: nat });
+            br_env.locals.push(AstLocal { name: String::from_str(k_name), fvar: fn_, term: sn_t, ty: nat, src: src_named(env.locals.as_slice(), k_name) });
             ctx.assume_hyp(&mut br_env.st, ih_t, ih_prop, 4u32);
             br_env.law_ihs.push(LawIhBind {
                 field_name: String::from_str(k_name),
@@ -5599,7 +7185,7 @@ impl AstCrateState {
         let nil_pf = {
             let mut br_env = self.init_ind_branch_env(ctx, env, keep_vars.as_slice(), keep_hyps.as_slice());
             let (fs0, _) = ctx.fresh_fvar();
-            br_env.locals.push(AstLocal { name: String::from_str(s_name), fvar: fs0, term: nil_val, ty: list_ty });
+            br_env.locals.push(AstLocal { name: String::from_str(s_name), fvar: fs0, term: nil_val, ty: list_ty, src: src_named(env.locals.as_slice(), s_name) });
             let (branch_goal, reintro_vars, reintro_hyps) = self.setup_ind_branch_reintro(ctx, &mut br_env, goal, s_fv, nil_val, gen_vars.as_slice(), gen_hyps.as_slice(), derived_locals.as_slice());
             let pf = match self.prove_with_ast_block(ctx, srcs, ast, then_block, &mut br_env, branch_goal, depth) {
                 Result::Ok(p) => p,
@@ -5623,7 +7209,7 @@ impl AstCrateState {
             br_env.st.vars.push(VarBind { fvar: fh, term: h_t, ty: elem_ty });
             br_env.st.vars.push(VarBind { fvar: ft, term: tl_t, ty: list_ty });
             let (fcs, _) = ctx.fresh_fvar();
-            br_env.locals.push(AstLocal { name: String::from_str(s_name), fvar: fcs, term: cons_val, ty: list_ty });
+            br_env.locals.push(AstLocal { name: String::from_str(s_name), fvar: fcs, term: cons_val, ty: list_ty, src: src_named(env.locals.as_slice(), s_name) });
             ctx.assume_hyp(&mut br_env.st, ih_t, ih_prop, 4u32);
             let tl_take = ctx.mk_app3(ctx.helpers.list_take_def, elem_ty, ctx.mk_app2(ctx.helpers.list_len_def, elem_ty, tl_t), tl_t);
             let tl_take_eq = ctx.mk_eq(list_ty, tl_take, tl_t);
@@ -5674,7 +7260,10 @@ impl AstCrateState {
     ) -> Result<TermId, String> with Alloc + div
         decreases depth
     {
-        let scrut_t = match self.lower_expr(ctx, srcs, ast, scrut_id, false, Option::None, &mut env.locals, Option::None, 32u32) {
+        let lowered = self.lower_expr(ctx, srcs, ast, scrut_id, false, Option::None, &mut env.locals, Option::None, 32u32);
+        let at = (&ast.exprs.as_slice()[(scrut_id).as_usize()]).span.lo;
+        self.check_owed(ctx, env, at)?;
+        let scrut_t = match lowered {
             Result::Ok(t) => t,
             Result::Err(_) => return ctx.prove_goal(&mut env.st, goal, 10u32),
         };
@@ -5707,7 +7296,7 @@ impl AstCrateState {
             Option::Some(sfv) => self.partition_ind_motive(ctx, env, sfv, goal, 0u8, "", false),
             Option::None => (
                 goal,
-                Vec::<(String, FVarId, TermId, TermId)>::new(),
+                Vec::<(String, FVarId, TermId, TermId, SrcTy)>::new(),
                 Vec::<AstLocal>::new(),
                 Vec::<AstLocal>::new(),
                 Vec::<(TermId, TermId)>::new(),
@@ -5749,7 +7338,7 @@ impl AstCrateState {
                     c_fnames.push(im.ctors[ci].field_names[fi].clone());
                 }
             }
-            let matched = find_ast_arm(srcs, ast, arms, c_short.as_str());
+            let matched = find_ast_arm(srcs, ast, arms, c_short.as_str(), c_fnames.as_slice());
             let pat_names = match &matched {
                 Option::Some((_, pn)) => {
                     let mut v = Vec::<String>::with_capacity(pn.len());
@@ -5776,7 +7365,7 @@ impl AstCrateState {
                 f_binds.push((c_fields[fi].name, fv, ft, c_fields[fi].ty, vname.clone()));
                 ctor_val = ctx.arena.app(ctor_val, ft);
                 br_env.st.vars.push(VarBind { fvar: fv, term: ft, ty: c_fields[fi].ty });
-                br_env.locals.push(AstLocal { name: vname, fvar: fv, term: ft, ty: c_fields[fi].ty });
+                br_env.locals.push(AstLocal { name: vname, fvar: fv, term: ft, ty: c_fields[fi].ty, src: self.field_src(srcs, ast, self.ind_decl(ind_key), c_short.as_str(), fi) });
             }
 
             // Bind exact generalized induction hypotheses `ih : motive f_rec`!
@@ -5813,7 +7402,7 @@ impl AstCrateState {
                     let nm = ctx.arena.intern_name(&Name::str1(gen_vars[g].0.as_str()));
                     reintro_vars.push((nm, nfv, nft, gen_vars[g].3));
                     br_env.st.vars.push(VarBind { fvar: nfv, term: nft, ty: gen_vars[g].3 });
-                    br_env.locals.push(AstLocal { name: gen_vars[g].0.clone(), fvar: nfv, term: nft, ty: gen_vars[g].3 });
+                    br_env.locals.push(AstLocal { name: gen_vars[g].0.clone(), fvar: nfv, term: nft, ty: gen_vars[g].3, src: gen_vars[g].4 });
                     branch_goal = ctx.subst_fvar(branch_goal, gen_vars[g].1, nft);
                 }
                 let mut gi = gen_hyps.len();
@@ -5836,6 +7425,15 @@ impl AstCrateState {
                 let (feq, heq) = ctx.fresh_fvar();
                 reintro_hyps.push((feq, eq_p));
                 ctx.assume_hyp(&mut br_env.st, heq, eq_p, 4u32);
+            }
+            // The arm still names a variable scrutinee, now the constructor value.
+            if let (Option::Some(_), ExprKind::Path(p)) = (&scrut_fv_opt, &ast.exprs.as_slice()[(scrut_id).as_usize()].kind) {
+                let name = type_path_last(srcs, p);
+                let (fvar, _) = ctx.fresh_fvar();
+                let mut bound = false;
+                for i in 0usize..pat_names.len() { if str_eq(pat_names[i].as_str(), name.as_str()) { bound = true; } }
+                let src = src_named(env.locals.as_slice(), name.as_str());
+                if !bound { br_env.locals.push(AstLocal { name, fvar, term: ctor_val, ty: scrut_ty, src }); }
             }
 
             // Auto-instantiate any proved `fn__ensures` mentioned in `branch_goal` and universal hyps on new field vars!
@@ -5911,144 +7509,35 @@ fn wrap_lets(ctx: &mut SpecElabCtx, lets: &[(FVarId, TermId, TermId)], mut pf: T
     let mut i = lets.len();
     while i > 0usize decreases i {
         i -= 1usize;
-        pf = ctx.subst_fvar(pf, lets[i].0, lets[i].2);
+        if lets[i].0 == FVarId::from_raw(u32::MAX) { // a `ModelProofs::checked_assert` entry
+            let (h, _) = ctx.fresh_fvar();
+            let lam = ctx.mk_lam_fv(ctx.base.nm_h, BinderInfo::Default, lets[i].1, h, pf);
+            pf = ctx.arena.app(lam, lets[i].2);
+        } else {
+            pf = ctx.subst_fvar(pf, lets[i].0, lets[i].2);
+        }
     }
     pf
 }
 
-// ---- AST Pattern Matching Utilities -----------------------------------------------------------------
+fn ghost_ensures_err(full: &String, why: &str) -> SpecElabErr with Alloc {
+    let mut name = full.clone();
+    name.push_str(".ensures");
+    SpecElabErr::ProofFailed { law_name: name, detail: String::from_str(why), notes: String::new() }
+}
 
-fn pat_matches_ctor(srcs: &[String], ast: &AstArena, pat_id: PatId, ctor_short: &str) -> Option<Vec<String>> with Alloc + div {
-    let p = (&ast.pats.as_slice()[(pat_id).as_usize()]);
-    match &p.kind {
-        PatKind::Wild => Option::Some(Vec::new()),
-        PatKind::Ident { name, subpat: Option::None, .. } => {
-            let s = span_to_string(srcs, *name);
-            if str_eq(s.as_str(), ctor_short) {
-                Option::Some(Vec::new())
-            } else {
-                let bs = s.as_bytes();
-                if !bs.is_empty() && bs[0usize] >= 65u8 && bs[0usize] <= 90u8 {
-                    Option::None
-                } else {
-                    Option::Some(Vec::new())
-                }
-            }
-        }
-        PatKind::Path(ExprPathOrQual::Path(tp)) => {
-            let last = type_path_last(srcs, tp);
-            if str_eq(last.as_str(), ctor_short) {
-                Option::Some(Vec::new())
-            } else {
-                Option::None
-            }
-        }
-        PatKind::TupleStruct { path: ExprPathOrQual::Path(tp), elems } => {
-            let last = type_path_last(srcs, tp);
-            if str_eq(last.as_str(), ctor_short) {
-                let mut names = Vec::<String>::with_capacity(elems.len());
-                for i in 0usize..elems.len() {
-                    match &elems[i] {
-                        PatElem::Pat { pat, .. } => names.push(pat_ident_name(srcs, ast, *pat)),
-                        PatElem::Rest { .. } => {}
-                    }
-                }
-                Option::Some(names)
-            } else {
-                Option::None
-            }
-        }
-        PatKind::Struct { path: ExprPathOrQual::Path(tp), fields, .. } => {
-            let last = type_path_last(srcs, tp);
-            if str_eq(last.as_str(), ctor_short) {
-                let mut names = Vec::<String>::with_capacity(fields.len());
-                for i in 0usize..fields.len() {
-                    if let FieldPatAst::Field { field_name, pat, .. } = &fields[i] {
-                        match pat {
-                            Option::Some(pid) => names.push(pat_ident_name(srcs, ast, *pid)),
-                            Option::None => names.push(span_to_string(srcs, *field_name)),
-                        }
-                    }
-                }
-                Option::Some(names)
-            } else {
-                Option::None
-            }
-        }
-        PatKind::Or(alts) => {
-            for i in 0usize..alts.len() {
-                if let Option::Some(ns) = pat_matches_ctor(srcs, ast, alts[i], ctor_short) {
-                    return Option::Some(ns);
-                }
-            }
-            Option::None
-        }
-        PatKind::Ref { inner, .. } => pat_matches_ctor(srcs, ast, *inner, ctor_short),
-        _ => Option::None,
+/// Lets failure messages print the proof's locals by name.
+fn name_locals(ctx: &mut SpecElabCtx, locals: &Vec<AstLocal>) with Alloc {
+    for i in 0usize..locals.len() {
+        ctx.diag.name_fvar(locals[i].fvar, locals[i].name.as_str());
     }
 }
 
-fn find_ast_arm(
-    srcs: &[String],
-    ast: &AstArena,
-    arms: IdRange<MatchArm>,
-    ctor_short: &str,
-) -> Option<(ExprId, Vec<String>)> with Alloc + div {
-    for i in 0u32..arms.len() {
-        if let MatchArm::Arm { pat, body: ArmBody::Expr(be), .. } = (&ast.arms.as_slice()[(arms.at(i)).as_usize()]) {
-            if let Option::Some(names) = pat_matches_ctor(srcs, ast, *pat, ctor_short) {
-                return Option::Some((*be, names));
-            }
-        }
-    }
-    Option::None
+/// Records that `what` happened at `at` of the law being proved, with the goal in question.
+fn note_law_goal(ctx: &mut SpecElabCtx, env: &AstProofEnv, at: u32, what: &str, goal: TermId) with Alloc + div {
+    name_locals(ctx, &env.locals);
+    ctx.note_goal(env.law_name.as_str(), at, what, goal);
 }
-
-fn find_ast_tuple2_arm(
-    srcs: &[String],
-    ast: &AstArena,
-    arms: IdRange<MatchArm>,
-    c0: &str,
-    c1: &str,
-) -> Option<(ExprId, Vec<String>, Vec<String>)> with Alloc + div {
-    for i in 0u32..arms.len() {
-        if let MatchArm::Arm { pat, body: ArmBody::Expr(be), .. } = (&ast.arms.as_slice()[(arms.at(i)).as_usize()]) {
-            let p = (&ast.pats.as_slice()[(*pat).as_usize()]);
-            match &p.kind {
-                PatKind::Wild => return Option::Some((*be, Vec::new(), Vec::new())),
-                PatKind::Tuple(elems) => {
-                    if elems.len() == 2usize {
-                        if let (PatElem::Pat { pat: p0, .. }, PatElem::Pat { pat: p1, .. }) = (&elems[0usize], &elems[1usize]) {
-                            if let Option::Some(n0) = pat_matches_ctor(srcs, ast, *p0, c0) {
-                                if let Option::Some(n1) = pat_matches_ctor(srcs, ast, *p1, c1) {
-                                    return Option::Some((*be, n0, n1));
-                                }
-                            }
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    Option::None
-}
-
-fn find_ast_bool_arm(ast: &AstArena, arms: IdRange<MatchArm>, target: bool) -> Option<ExprId> {
-    for i in 0u32..arms.len() {
-        if let MatchArm::Arm { pat, body: ArmBody::Expr(be), .. } = (&ast.arms.as_slice()[(arms.at(i)).as_usize()]) {
-            match &ast.pats.as_slice()[(*pat).as_usize()].kind {
-                PatKind::Lit(LitAst::Bool(b)) => {
-                    if *b == target { return Option::Some(*be); }
-                }
-                PatKind::Wild => return Option::Some(*be),
-                _ => {}
-            }
-        }
-    }
-    Option::None
-}
-
 
 // ---- Public Entrypoint ------------------------------------------------------------------------------
 
@@ -6058,27 +7547,76 @@ fn elaborate_ast_crate_impl(
     ctx: &mut SpecElabCtx,
     srcs: &[String],
     files: &[AstFile],
+    lib: &[AstFile],
+    unseen: &[AstFile],
     ast: &AstArena,
+    traits: Vec<ResolvedTrait>,
     one_core: Option<(&HirArena, &CoreElabOutput)>,
     many_hirs: &[HirArena],
     many_cores: &[CoreElabOutput],
 ) -> Result<SpecElabReport, SpecElabErr> with Alloc + div {
     let mut state = AstCrateState::new();
-    state.index_files(srcs, files, ast);
+    state.scope.resolved_traits = traits;
+    state.index_files(srcs, files, lib, ast);
+    state.index_own_identity(srcs, files, unseen, ast);
+    state.ix = SrcIndex::build(srcs, files, ast);
+    if !state.scope.refusal.is_empty() {
+        return Result::Err(SpecElabErr::UnsupportedExpr(state.scope.refusal.clone()));
+    }
+
+    // Where each function and law is, for failure messages.
+    ctx.diag.set_sources(srcs);
+    for fi in 0usize..state.fns.len() {
+        let at = (&ast.items.as_slice()[(Id::from_raw(state.fns[fi].item_id)).as_usize()]).span;
+        ctx.diag.set_owner(state.fns[fi].full_name.as_str(), at.file.0, at.lo);
+    }
+    for li in 0usize..state.laws.len() {
+        let at = (&ast.items.as_slice()[(Id::from_raw(state.laws[li].item_id)).as_usize()]).span;
+        ctx.diag.set_owner(state.laws[li].full_name.as_str(), at.file.0, at.lo);
+    }
 
     // Pass 1: Elaborate all Struct / Enum types.
     for ti in 0usize..state.types.len() {
         let _ = state.elaborate_type_idx(ctx, srcs, ast, ti)?;
     }
 
-    // Pass 2: Elaborate all `open ghost fn`, `const`, and `#[kernel("...")]` items.
+    // Pass 2: Elaborate all `#[kernel("...")]` items, `const`s and ghost fns: a ghost fn's body and
+    // clauses owe obligations (a call's preconditions, say) whether or not anything calls it.
     for ki in 0usize..state.kernel_fns.len() {
         let _ = state.ensure_kernel_fn_lowered(ctx, srcs, ast, ki)?;
     }
     for fi in 0usize..state.fns.len() {
-        if (state.fns[fi].is_ghost && state.fns[fi].is_open) || state.fns[fi].is_const {
-            let _ = state.elaborate_fn_idx(ctx, srcs, ast, fi)?;
+        let ghost_owes = state.fns[fi].is_ghost && !state.is_family_fn(ast, fi)
+            && (state.fns[fi].is_open || state.entry_has_ensures(ast, fi) || state.entry_owes(ast, fi));
+        if ghost_owes || state.fns[fi].is_const {
+            // One elaborated only for what its body owes, over a type the specification cannot
+            // state (an opaque `ghost type`), states nothing a proof can use.
+            let only_owes = !state.fns[fi].is_const && !state.fns[fi].is_open && !state.entry_has_ensures(ast, fi);
+            let nm = match state.elaborate_fn_idx(ctx, srcs, ast, fi) {
+                Result::Ok(n) => n,
+                Result::Err(SpecElabErr::UnsupportedType(m)) => {
+                    if only_owes { continue; }
+                    return Result::Err(SpecElabErr::UnsupportedType(m));
+                }
+                Result::Err(e) => return Result::Err(e),
+            };
+            // `core_safety` binds these by name, which must not pick one of several.
+            let full = state.fns[fi].full_name.clone();
+            if state.scope.declared_twice(full.as_str()) { let _ = ctx.ambiguous_defs.insert(nm.index(), true); }
         }
+    }
+
+    state.elaborate_families(ctx, srcs, ast)?;
+
+    // Pass 2a: a `contract` law is a theorem of the proof base and uses no function of this
+    // crate, and an `assert` in a function may call it, so these come before the functions.
+    let mut imported = Vec::<bool>::new();
+    for li in 0usize..state.laws.len() {
+        let lit = &ast.items.as_slice()[(Id::from_raw(state.laws[li].item_id)).as_usize()];
+        let free = state.laws[li].impl_member_idx.is_none() && state.laws[li].self_type_name.is_none();
+        let early = free && contract_binding(srcs, ast, lit).is_some();
+        imported.push(early);
+        if early { let _ = state.elaborate_law_idx(ctx, srcs, ast, li)?; }
     }
 
     // Pass 2b (Pure-Core₀): Elaborate and strictly prove ALL monomorphic executable `ensures`
@@ -6088,7 +7626,7 @@ fn elaborate_ast_crate_impl(
         elaborate_core_exec_ensures_funs(ctx, h, co)?;
     } else {
         for ci in 0usize..n_many {
-            elaborate_core_exec_ensures_funs(ctx, &many_hirs[ci], &many_cores[ci])?;
+            elaborate_linked_ensures_funs(ctx, many_hirs, many_cores, ci)?;
         }
     }
 
@@ -6101,6 +7639,20 @@ fn elaborate_ast_crate_impl(
                 for li in 0usize..state.laws.len() {
                     let lit = &ast.items.as_slice()[(Id::from_raw(state.laws[li].item_id)).as_usize()];
                     let ltxt = span_to_string(srcs, lit.span);
+                    // Once `m` names a definition, only `.m`, `Type::m` or `Self::m` cite the method.
+                    let precise = ctx.def_by_path.contains_key(&state.fns[fi].short_name);
+                    if let (true, Option::Some(ty)) = (precise, &state.fns[fi].self_type_name) {
+                        let mut dot = String::from_str(".");
+                        dot.push_str(sname);
+                        let own = match &state.laws[li].self_type_name { Option::Some(t) => str_eq(t.as_str(), ty.as_str()), Option::None => false };
+                        let mut self_form = String::from_str("Self::");
+                        self_form.push_str(sname);
+                        cited = text_has_suffix_ident(ltxt.as_str(), dot.as_str())
+                            || text_has_suffix_ident(ltxt.as_str(), state.fns[fi].full_name.as_str())
+                            || (own && text_has_suffix_ident(ltxt.as_str(), self_form.as_str()));
+                        if cited { break; }
+                        continue;
+                    }
                     let hb = ltxt.as_bytes();
                     let nb = sname.as_bytes();
                     if !nb.is_empty() && nb.len() <= hb.len() {
@@ -6118,10 +7670,10 @@ fn elaborate_ast_crate_impl(
                 }
                 if cited {
                     if let Option::Some((h, co)) = one_core {
-                        let _ = elaborate_core_exec_fn_by_name(ctx, h, co, state.fns[fi].full_name.as_str(), sname);
+                        let _ = elaborate_core_exec_fn_by_name(ctx, h, co, state.fns[fi].full_name.as_str());
                     } else {
                         for ci in 0usize..n_many {
-                            if elaborate_core_exec_fn_by_name(ctx, &many_hirs[ci], &many_cores[ci], state.fns[fi].full_name.as_str(), sname).is_ok() {
+                            if elaborate_linked_exec_fn_by_name(ctx, many_hirs, many_cores, ci, state.fns[fi].full_name.as_str()).is_ok() {
                                 break;
                             }
                         }
@@ -6131,9 +7683,28 @@ fn elaborate_ast_crate_impl(
         }
     }
 
+    // The methods of a trait `impl` that its laws' statements call.
+    for li in 0usize..state.laws.len() {
+        if state.laws[li].trait_law.is_none() { continue; }
+        let file = (&ast.items.as_slice()[(Id::from_raw(state.laws[li].item_id)).as_usize()]).span.file.0;
+        let mut core = one_core;
+        if core.is_none() {
+            for ci in 0usize..n_many {
+                if ci < files.len() && files[ci].file.0 == file { core = Option::Some((&many_hirs[ci], &many_cores[ci])); }
+            }
+        }
+        state.define_trait_methods(ctx, srcs, ast, li, core)?;
+    }
+
     // Pass 3: Elaborate and genuinely prove every `law` item!
     for li in 0usize..state.laws.len() {
-        let _ = state.elaborate_law_idx(ctx, srcs, ast, li)?;
+        if !imported[li] { let _ = state.elaborate_law_idx(ctx, srcs, ast, li)?; }
+    }
+
+    state.check_other_ghost_methods(ctx, srcs, files, ast)?;
+
+    if !state.scope.unproven.is_empty() {
+        return Result::Err(SpecElabErr::UnsupportedExpr(state.scope.unproven.clone()));
     }
 
     let mut names_copy = Vec::<Name>::with_capacity(ctx.report.decl_names.len());
@@ -6149,26 +7720,22 @@ fn elaborate_ast_crate_impl(
     })
 }
 
-fn rec_ho_ty(
-    ctx: &mut SpecElabCtx,
-    param_specs: &[(String, NameId, FVarId, TermId, TermId)],
-    ret_ty: TermId,
-    skip_pi: Option<usize>,
-) -> TermId with Alloc {
-    let mut ho_ty = ret_ty;
-    let mut oi = param_specs.len();
-    while oi > 0usize decreases oi {
-        oi -= 1usize;
-        if skip_pi != Option::Some(oi) {
-            ho_ty = ctx.mk_arrow(param_specs[oi].4, ho_ty);
+/// Whether the innermost local named `name` still stands for `term`.
+fn names_term(locals: &[AstLocal], name: &str, term: TermId) -> bool {
+    let mut i = locals.len();
+    while i > 0usize decreases i {
+        i -= 1usize;
+        if str_eq(locals[i].name.as_str(), name) {
+            return locals[i].term == term;
         }
     }
-    ho_ty
+    false
 }
 
 fn rec_push_other_params(
     ctx: &mut SpecElabCtx,
     param_specs: &[(String, NameId, FVarId, TermId, TermId)],
+    psrcs: &[SrcTy],
     skip_pi: Option<usize>,
     locs: &mut Vec<AstLocal>,
 ) -> Vec<(NameId, FVarId, TermId, TermId)> with Alloc {
@@ -6177,13 +7744,14 @@ fn rec_push_other_params(
         if skip_pi != Option::Some(oi) {
             let (fvo, ot) = ctx.fresh_fvar();
             other.push((param_specs[oi].1, fvo, ot, param_specs[oi].4));
-            locs.push(AstLocal { name: param_specs[oi].0.clone(), fvar: fvo, term: ot, ty: param_specs[oi].4 });
+            locs.push(AstLocal { name: param_specs[oi].0.clone(), fvar: fvo, term: ot, ty: param_specs[oi].4, src: psrcs[oi] });
         }
     }
     other
 }
 
 fn rec_wrap_other_lams(
+    ob: &mut ObCtx,
     ctx: &mut SpecElabCtx,
     other: &[(NameId, FVarId, TermId, TermId)],
     mut body: TermId,
@@ -6191,46 +7759,41 @@ fn rec_wrap_other_lams(
     let mut i = other.len();
     while i > 0usize decreases i {
         i -= 1usize;
+        ob.bind(ctx, other[i].0, other[i].3, other[i].1);
         body = ctx.mk_lam_fv(other[i].0, BinderInfo::Default, other[i].3, other[i].1, body);
     }
     body
 }
 
-fn rec_apply_other_args(
-    ctx: &mut SpecElabCtx,
-    param_specs: &[(String, NameId, FVarId, TermId, TermId)],
-    skip_pi: Option<usize>,
-    mut res: TermId,
-) -> TermId with Alloc {
-    for oi in 0usize..param_specs.len() {
-        if skip_pi != Option::Some(oi) {
-            res = ctx.arena.app(res, param_specs[oi].3);
-        }
-    }
-    res
-}
-
 /// Lossless multi-file specification & law elaborator entrypoint.
 /// Executable functions and machine-safety obligations run strictly over `Core0` (`compiler::model::core_safety`).
+/// `lib` holds other crates' files that declare the traits this unit implements, `traits` the trait
+/// the compiler gives each of the unit's `impl`s.
 pub fn elaborate_ast_crate(
     ctx: &mut SpecElabCtx,
     srcs: &[String],
     files: &[AstFile],
+    lib: &[AstFile],
     ast: &AstArena,
+    traits: Vec<ResolvedTrait>,
     hir: &HirArena,
     core_out: &CoreElabOutput,
 ) -> Result<SpecElabReport, SpecElabErr> with Alloc + div {
-    elaborate_ast_crate_impl(ctx, srcs, files, ast, Option::Some((hir, core_out)), &[], &[])
+    elaborate_ast_crate_impl(ctx, srcs, files, lib, &[], ast, traits, Option::Some((hir, core_out)), &[], &[])
 }
 
 /// Filtered `--file` spec-bundle elaborator (executable `ensures` run strictly through `Core0`).
+/// `unseen` holds the crate's files the run leaves out, whose methods are still the program's.
 pub fn elaborate_ast_crate_spec_only(
     ctx: &mut SpecElabCtx,
     srcs: &[String],
     files: &[AstFile],
+    lib: &[AstFile],
+    unseen: &[AstFile],
     ast: &AstArena,
+    traits: Vec<ResolvedTrait>,
     hirs: &[HirArena],
     core_outs: &[CoreElabOutput],
 ) -> Result<SpecElabReport, SpecElabErr> with Alloc + div {
-    elaborate_ast_crate_impl(ctx, srcs, files, ast, Option::None, hirs, core_outs)
+    elaborate_ast_crate_impl(ctx, srcs, files, lib, unseen, ast, traits, Option::None, hirs, core_outs)
 }

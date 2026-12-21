@@ -72,7 +72,7 @@ pub fn build_duplicated_token_fun() -> (f: FunArena<CoreDX>) with Alloc
         Vec::from([TyIx::new(0u32)]),
     ));
 
-    let blk0 = Block::new(
+    let blk0: Block<CoreDX> = Block::new(
         Vec::from([TyIx::new(0u32)]),
         body,
         Term::Return(Vec::from([Opnd::Res(0u32)])),

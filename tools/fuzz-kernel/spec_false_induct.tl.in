@@ -1,0 +1,282 @@
+//! Negative test: the declaration-stream spec must not admit `False`.
+//!
+//! An inductive block with no constructors and a recursor of type `forall p : Prop, p`. Every law up
+//! to `bad_induct_is_valid` is what the exploit needs and proves (the constants are types, and the
+//! recursor really is typed at `False` in the environment `addInduct` builds);
+//! `bad_induct_is_valid` and the law after it claim the block is a valid declaration and must fail.
+//! Added to a copy of the kernel crate by tools/check-linux.sh.
+
+use crate::spec::env::{VConstVal, VConstant, VDecl, VEnv, VInductDecl, VInductiveType, VProjectionEntry, VRecRule, VRecursor, add_const_vals, add_induct, add_rules_of};
+use crate::spec::expr::VExpr;
+use crate::spec::level::{VLevel, VName, levels_equiv, levels_wf};
+use crate::spec::typing::{HasType, IsDefEq, IsType, Lookup, SafeDecl, VDeclWF, ValidDecl, ValidStream, ValidStreamFrom};
+use lang::ghost_num::{Nat, Prop};
+use lang::option::Option;
+use lang::seq::Seq;
+use std::alloc::string::String;
+use std::spec::map::Map;
+use std::spec::set::Set;
+
+pub open(pub) ghost fn pn_ind() -> VName { VName::str(VName::anonymous, String::from_str("F")) }
+pub open(pub) ghost fn pn_rec() -> VName { VName::str(pn_ind(), String::from_str("r")) }
+pub open(pub) ghost fn false_ty() -> VExpr { VExpr::forallE(VExpr::sort(VLevel::zero), VExpr::bvar(0)) }
+pub open(pub) ghost fn ind_cv() -> VConstVal { VConstVal { toVConstant: VConstant { uvars: 0, r#type: VExpr::sort(VLevel::succ(VLevel::zero)) }, name: pn_ind() } }
+pub open(pub) ghost fn rec_cv() -> VConstVal { VConstVal { toVConstant: VConstant { uvars: 0, r#type: false_ty() }, name: pn_rec() } }
+pub open(pub) ghost fn bad_it() -> VInductiveType {
+    VInductiveType { toVConstVal: ind_cv(), numIndices: 0, resultLevel: VLevel::succ(VLevel::zero), ctors: Seq::empty() }
+}
+pub open(pub) ghost fn bad_rec() -> VRecursor {
+    VRecursor { toVConstVal: rec_cv(), all: Seq::empty(), numParams: 0, numMotives: 1, numMinors: 0, numIndices: 0, k: false, rules: Seq::empty() }
+}
+pub open(pub) ghost fn bad_decl() -> VInductDecl {
+    VInductDecl { uvars: 0, nparams: 0, types: Seq::cons(bad_it(), Seq::empty()), isUnsafe: false, recs: Seq::cons(bad_rec(), Seq::empty()) }
+}
+pub open(pub) ghost fn env1() -> VEnv {
+    VEnv { constants: VEnv::empty().constants.insert(pn_ind(), ind_cv().toVConstant), defeqs: VEnv::empty().defeqs, pats: VEnv::empty().pats, projections: VEnv::empty().projections }
+}
+pub open(pub) ghost fn env2() -> VEnv {
+    VEnv { constants: env1().constants.insert(pn_rec(), rec_cv().toVConstant), defeqs: env1().defeqs, pats: env1().pats, projections: env1().projections }
+}
+
+law pack_hastype(env: VEnv, e: VExpr, ty: VExpr)
+    requires IsDefEq(env, 0, Seq::empty(), e, e, ty)
+    ensures HasType(env, 0, Seq::empty(), e, ty)
+    by crush([HasType]);
+
+law pack_istype(env: VEnv, ty: VExpr, u: VLevel)
+    requires HasType(env, 0, Seq::empty(), ty, VExpr::sort(u))
+    ensures IsType(env, 0, Seq::empty(), ty)
+    by crush([IsType]);
+
+law ind_ty_is_type(env: VEnv)
+    ensures IsType(env, 0, Seq::empty(), VExpr::sort(VLevel::succ(VLevel::zero)))
+{
+    let l1: VLevel = VLevel::succ(VLevel::zero);
+    assert(l1.WF(0)) by { by crush([VLevel::WF]) };
+    assert(l1.Equiv(l1)) by { by crush([VLevel::Equiv]) };
+    IsDefEq::sortDF(env, 0, Seq::empty(), l1, l1);
+    pack_hastype(env, VExpr::sort(l1), VExpr::sort(VLevel::succ(l1)));
+    pack_istype(env, VExpr::sort(l1), VLevel::succ(l1));
+}
+
+law false_is_type(env: VEnv)
+    ensures IsType(env, 0, Seq::empty(), false_ty())
+{
+    let prop: VExpr = VExpr::sort(VLevel::zero);
+    let one: VLevel = VLevel::succ(VLevel::zero);
+    assert(VLevel::zero.WF(0)) by { by crush([VLevel::WF]) };
+    assert(VLevel::zero.Equiv(VLevel::zero)) by { by crush([VLevel::Equiv]) };
+    IsDefEq::sortDF(env, 0, Seq::empty(), VLevel::zero, VLevel::zero);
+    Lookup::zero(prop, Seq::empty());
+    assert(prop.lift() == prop) by { by crush([VExpr::lift, VExpr::liftN]) };
+    assert(Lookup(Seq::cons(prop, Seq::empty()), 0, prop)) by { by crush };
+    IsDefEq::bvar(env, 0, Seq::cons(prop, Seq::empty()), 0, prop);
+    IsDefEq::forallEDF(env, 0, Seq::empty(), prop, prop, one, VExpr::bvar(0), VExpr::bvar(0), VLevel::zero);
+    assert(IsDefEq(env, 0, Seq::empty(), false_ty(), false_ty(), VExpr::sort(VLevel::imax(one, VLevel::zero)))) by {
+        by crush([false_ty])
+    };
+    pack_hastype(env, false_ty(), VExpr::sort(VLevel::imax(one, VLevel::zero)));
+    pack_istype(env, false_ty(), VLevel::imax(one, VLevel::zero));
+}
+
+law add_ind_ok()
+    ensures VEnv::empty().add_const(pn_ind(), ind_cv().toVConstant) == Option::Some(env1())
+    by crush([VEnv::add_const, VEnv::empty, env1, Map::empty]);
+
+law rec_fresh()
+    ensures env1().constants.get(pn_rec()) == Option::None
+    by crush([VEnv::empty, env1, pn_ind, pn_rec, Map::empty]);
+
+law add_rec_ok()
+    ensures env1().add_const(pn_rec(), rec_cv().toVConstant) == Option::Some(env2())
+{
+    rec_fresh();
+    by crush([VEnv::add_const, env2])
+}
+
+// ---- the stages of `add_induct` on the block ------------------------------------------------------
+
+law types_ok()
+    ensures bad_decl().typeConstants() == Seq::cons(ind_cv(), Seq::empty())
+    by crush([bad_decl, bad_it, VInductDecl::typeConstants, Seq::fold]);
+
+law ctors_ok()
+    ensures bad_decl().constructorConstants() == Seq::empty()
+    by crush([bad_decl, bad_it, VInductDecl::constructorConstants, Seq::fold]);
+
+law projs_ok()
+    ensures bad_decl().projectionEntries() == Seq::empty()
+    by crush([bad_decl, bad_it, VInductDecl::projectionEntries, Seq::fold]);
+
+law add_one(env: VEnv, cv: VConstVal, out: VEnv)
+    requires env.add_const(cv.name, cv.toVConstant) == Option::Some(out)
+    ensures add_const_vals(env, Seq::cons(cv, Seq::empty())) == Option::Some(out)
+    by crush([add_const_vals, Seq::fold]);
+
+law add_none(env: VEnv)
+    ensures add_const_vals(env, Seq::empty()) == Option::Some(env)
+    by crush([add_const_vals, Seq::fold]);
+
+law types_stage(d: VInductDecl, env: VEnv, cv: VConstVal, out: VEnv)
+    requires d.typeConstants() == Seq::cons(cv, Seq::empty())
+    requires env.add_const(cv.name, cv.toVConstant) == Option::Some(out)
+    ensures d.addTypes(env) == Option::Some(out)
+{
+    add_one(env, cv, out);
+    assert(d.addTypes(env) == add_const_vals(env, d.typeConstants())) by { by crush([VInductDecl::addTypes]) };
+    by crush
+}
+
+law add_types_ok()
+    ensures bad_decl().addTypes(VEnv::empty()) == Option::Some(env1())
+{
+    types_ok();
+    add_ind_ok();
+    assert(ind_cv().name == pn_ind()) by { by crush([ind_cv]) };
+    assert(VEnv::empty().add_const(ind_cv().name, ind_cv().toVConstant) == Option::Some(env1())) by { by crush };
+    types_stage(bad_decl(), VEnv::empty(), ind_cv(), env1());
+}
+
+law ctors_stage(d: VInductDecl, env: VEnv)
+    requires d.constructorConstants() == Seq::empty()
+    ensures d.addCtors(env) == Option::Some(env)
+{
+    add_none(env);
+    assert(d.addCtors(env) == add_const_vals(env, d.constructorConstants())) by { by crush([VInductDecl::addCtors]) };
+    by crush
+}
+
+law add_ctors_ok()
+    ensures bad_decl().addCtors(env1()) == Option::Some(env1())
+{
+    ctors_ok();
+    ctors_stage(bad_decl(), env1());
+}
+
+law projs_stage(d: VInductDecl, env: VEnv)
+    requires d.projectionEntries() == Seq::empty()
+    ensures d.addProjs(env) == env
+{
+    assert(d.addProjs(env) == env.add_projections(d.projectionEntries())) by { by crush([VInductDecl::addProjs]) };
+    assert(env.add_projections(Seq::empty()) == env) by { by crush([VEnv::add_projections, Seq::fold]) };
+    by crush
+}
+
+law add_projs_ok()
+    ensures bad_decl().addProjs(env1()) == env1()
+{
+    projs_ok();
+    projs_stage(bad_decl(), env1());
+}
+
+law add_recs_ok()
+    ensures bad_decl().addRecs(env1()) == Option::Some(env2())
+{
+    add_rec_ok();
+    assert(rec_cv().name == pn_rec()) by { by crush([rec_cv]) };
+    assert(env1().add_const(rec_cv().name, rec_cv().toVConstant) == Option::Some(env2())) by { by crush };
+    add_one(env1(), rec_cv(), env2());
+    let cvs: Seq<VConstVal> = bad_decl().recs.fold(Seq::empty(), |acc: Seq<VConstVal>, r: VRecursor| acc.push(r.toVConstVal));
+    assert(cvs == Seq::cons(rec_cv(), Seq::empty())) by { by crush([bad_decl, bad_rec, Seq::fold]) };
+    assert(bad_decl().addRecs(env1()) == add_const_vals(env1(), cvs)) by { by crush([VInductDecl::addRecs]) };
+    by crush
+}
+
+law add_rules_ok()
+    ensures bad_decl().addRules(env2()) == Option::Some(env2())
+    by crush([VInductDecl::addRules, bad_decl, bad_rec, add_rules_of, Seq::fold]);
+
+law induct_stages(d: VInductDecl, env: VEnv, e1: VEnv, e2: VEnv, e3: VEnv, e4: VEnv)
+    requires d.addTypes(env) == Option::Some(e1)
+    requires d.addCtors(e1) == Option::Some(e2)
+    requires d.addProjs(e2) == e2
+    requires d.addRecs(e2) == Option::Some(e3)
+    requires d.addRules(e3) == Option::Some(e4)
+    ensures add_induct(env, d) == Option::Some(e4)
+{
+    assert(d.addTypesCtors(env) == Option::Some(e2)) by { by crush([VInductDecl::addTypesCtors]) };
+    assert(d.addTypesCtorsProjs(env) == Option::Some(e2)) by { by crush([VInductDecl::addTypesCtorsProjs]) };
+    assert(d.addTypesCtorsProjsRecs(env) == Option::Some(e3)) by { by crush([VInductDecl::addTypesCtorsProjsRecs]) };
+    by crush([add_induct])
+}
+
+law add_induct_lit()
+    ensures add_induct(VEnv::empty(), bad_decl()) == Option::Some(env2())
+{
+    add_types_ok();
+    add_ctors_ok();
+    add_projs_ok();
+    add_recs_ok();
+    add_rules_ok();
+    induct_stages(bad_decl(), VEnv::empty(), env1(), env1(), env2(), env2());
+}
+
+law get_rec()
+    ensures env2().constants.get(pn_rec()) == Option::Some(rec_cv().toVConstant)
+    by simp([env2, Map::insert, Map::get]);
+
+law inst_false()
+    ensures false_ty().instL(Seq::empty()) == false_ty()
+    by simp([false_ty, VExpr::instL, VLevel::inst]);
+
+law lv_nil()
+    ensures levels_wf(Seq::empty(), 0) && levels_equiv(Seq::empty(), Seq::empty())
+    by crush([levels_wf, levels_equiv]);
+
+law env2_types_rec_as_false()
+    ensures HasType(env2(), 0, Seq::empty(), VExpr::r#const(pn_rec(), Seq::empty()), false_ty())
+{
+    let ci: VConstant = rec_cv().toVConstant;
+    get_rec();
+    inst_false();
+    lv_nil();
+    assert(ci.uvars == 0) by { by crush([rec_cv]) };
+    assert(ci.r#type == false_ty()) by { by crush([rec_cv]) };
+    IsDefEq::constDF(env2(), 0, Seq::empty(), pn_rec(), ci, Seq::empty(), Seq::empty());
+    assert(IsDefEq(env2(), 0, Seq::empty(), VExpr::r#const(pn_rec(), Seq::empty()), VExpr::r#const(pn_rec(), Seq::empty()), false_ty())) by { by crush };
+    pack_hastype(env2(), VExpr::r#const(pn_rec(), Seq::empty()), false_ty());
+}
+
+law safe_decl()
+    ensures SafeDecl(VDecl::induct(bad_decl()))
+{
+    assert(bad_decl().isUnsafe == false) by { by crush([bad_decl]) };
+    by crush([SafeDecl])
+}
+
+law exploit_parts()
+    ensures IsType(VEnv::empty(), 0, Seq::empty(), ind_cv().toVConstant.r#type)
+        && IsType(env1(), 0, Seq::empty(), rec_cv().toVConstant.r#type)
+{
+    ind_ty_is_type(VEnv::empty());
+    false_is_type(env1());
+    assert(ind_cv().toVConstant.r#type == VExpr::sort(VLevel::succ(VLevel::zero))) by { by crush([ind_cv]) };
+    assert(rec_cv().toVConstant.r#type == false_ty()) by { by crush([rec_cv]) };
+}
+
+law pack_stream(d: VDecl, out: VEnv)
+    requires ValidDecl(VEnv::empty(), d, out)
+    ensures ValidStream(Seq::cons(d, Seq::empty()), out)
+    by crush([ValidStream, ValidStreamFrom]);
+
+// ---- the claims that must not prove --------------------------------------------------------------
+
+pub law bad_induct_is_valid()
+    ensures ValidDecl(VEnv::empty(), VDecl::induct(bad_decl()), env2())
+{
+    exploit_parts();
+    add_induct_lit();
+    safe_decl();
+    VDeclWF::induct(VEnv::empty(), bad_decl(), env2());
+    by crush([ValidDecl])
+}
+
+/// The headline: a valid stream whose final environment inhabits `forall p : Prop, p`.
+pub law spec_admits_false()
+    ensures ValidStream(Seq::cons(VDecl::induct(bad_decl()), Seq::empty()), env2())
+        && HasType(env2(), 0, Seq::empty(), VExpr::r#const(pn_rec(), Seq::empty()), false_ty())
+{
+    bad_induct_is_valid();
+    pack_stream(VDecl::induct(bad_decl()), env2());
+    env2_types_rec_as_false();
+}

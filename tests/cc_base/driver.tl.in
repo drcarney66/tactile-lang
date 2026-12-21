@@ -1,0 +1,56 @@
+
+// The test driver, appended to compiler/proved/cc_expr.tl: it reads programs from stdin, each
+// `n: u8`, `n` tags and `n` little-endian `u64` operands, compiles each with `compile` and
+// writes `len: u32` little-endian and the code. Not part of what is proven.
+
+use std::os::io::{STDIN, STDOUT, read, write};
+
+pub fn main() -> (code: u8) with World + Alloc + div + trap {
+    let mut input: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        match read(STDIN, &mut chunk) {
+            Result::Ok(0usize) => break,
+            Result::Ok(n) => {
+                for k in 0usize..n { input.push(chunk[k]); }
+            }
+            Result::Err(_) => return 1u8,
+        }
+    }
+    let mut out: Vec<u8> = Vec::new();
+    let mut at: usize = 0usize;
+    while at < input.len() {
+        let n = input[at] as usize;
+        at += 1usize;
+        let mut tags: Vec<u8> = Vec::new();
+        for k in 0usize..n { tags.push(input[at + k]); }
+        at += n;
+        let mut vals: Vec<u64> = Vec::new();
+        for k in 0usize..n {
+            let mut v: u64 = 0u64;
+            let mut b: usize = 8usize;
+            while b > 0usize {
+                b -= 1usize;
+                v = v * 256u64 + (input[at + 8usize * k + b] as u64);
+            }
+            vals.push(v);
+        }
+        at += 8usize * n;
+        let bytes = compile(tags.as_slice(), vals.as_slice());
+        let len = bytes.len();
+        out.push(u8::truncate((len % 256usize) as u64));
+        out.push(u8::truncate(((len / 256usize) % 256usize) as u64));
+        out.push(u8::truncate(((len / 65536usize) % 256usize) as u64));
+        out.push(u8::truncate(((len / 16777216usize) % 256usize) as u64));
+        for k in 0usize..len { out.push(bytes[k]); }
+    }
+    let mut off: usize = 0usize;
+    while off < out.len() {
+        match write(STDOUT, out.as_slice().sub_slice(off, out.len())) {
+            Result::Ok(0usize) => return 1u8,
+            Result::Ok(w) => { off += w; }
+            Result::Err(_) => return 1u8,
+        }
+    }
+    0u8
+}

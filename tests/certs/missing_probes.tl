@@ -57,7 +57,7 @@ pub fn build_large_frame_sel_fun() -> (fa: FunArena<A64SelD<DefaultOracle, Empty
     spec.stack_bytes = UNPROBED_FRAME_BYTES as u64;
     let mut fa = FunArena::<A64SelD<DefaultOracle, EmptyExts>>::new(0u32, 0u32, spec);
     let body: Vec<(Inst<A64SelD<DefaultOracle, EmptyExts>>, Vec<MirRegTyX>)> = Vec::new();
-    let blk0 = Block::new(Vec::new(), body, Term::Return(Vec::new()));
+    let blk0: Block<A64SelD<DefaultOracle, EmptyExts>> = Block::new(Vec::new(), body, Term::Return(Vec::new()));
     let _ = fa.insert_block(0u32, blk0);
     fa
 }
@@ -70,7 +70,7 @@ pub fn build_unprobed_phys_fun() -> (fp: FunArena<A64PhysD<DefaultOracle, EmptyE
     let spec = A64FunSpecX::new(0u32, 0u32, Vec::new(), UNPROBED_FRAME_BYTES, false);
     let mut fp = FunArena::<A64PhysD<DefaultOracle, EmptyExts>>::new(0u32, 0u32, spec);
     let body: Vec<(Inst<A64PhysD<DefaultOracle, EmptyExts>>, Vec<MirRegTyX>)> = Vec::new();
-    let blk0 = Block::new(Vec::new(), body, Term::Return(Vec::new()));
+    let blk0: Block<A64PhysD<DefaultOracle, EmptyExts>> = Block::new(Vec::new(), body, Term::Return(Vec::new()));
     let _ = fp.insert_block(0u32, blk0);
     fp
 }

@@ -35,7 +35,7 @@ pub const ACCEL_PINS_DOMAIN_TAG: &str = "tactile.accel.ref-pins.v1";
 
 /// Expected combined SHA-256 over the sorted 12-entry verified reference pin table.
 pub const ACCEL_PINS_EXPECTED_COMBINED_SHA256: &str =
-    "b6706c41a97accd6e08ca480a94027b11fafabd2e21b669f05bbaaf8008371dd";
+    "c0a34e6ecd64c8df9be129f697c795f9d7e047db6ad7f963a5df05f0bf443a33";
 
 const NUM_PINNED_REFS: usize = 12usize;
 
@@ -71,10 +71,10 @@ const PIN_REF_PATHS: [&str; 12] = [
 ];
 
 const PIN_REF_HASHES: [&str; 12] = [
-    "2f8acbc9f27894190d7bcc48e190a90ccce0ed7669a478828bf27a9c08782b39",
-    "66c17a3ddcbe133c37a1ecd5786c616e004cd96ef84138759eddc2d95dedfa8b",
+    "3c110c5b2063118a90e88bfda6c8fc8c48dd566884a8dd312d4e6407dba9fc68",
+    "07a6554a93a9138b93ab4ae1e2d92169953ee2aa77406957a9f7e68bcd0984ed",
     "fe0619ef2c1244e94555efa4e4c94bff828e8c3ef3bae3d212742b14a3c5f8a6",
-    "21644154fae61f668902c73bc50a6c10fc05b5bb9e1418a374901debee18ce7a",
+    "89cc8ee3d93e75fb560ce83c2a4221d5b71639bc821ad6bc13568202a7bd8953",
     "a5305da4e6b879ecbd48ecac5f547768ef3cd4c16120aa16b9d5322b8449f9dc",
     "468feea49bbeb2f3cfc6242cdf818060a9cea30c2637f15477c9f32792cf4629",
     "2c2befe13ba4611b07e2fee1d8a2f487b9d8cf7908a2032ea9f6f24305df49ca",

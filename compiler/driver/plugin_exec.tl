@@ -7,6 +7,7 @@
 //! verifies MIR `SimWitness`es, and enforces `on_uncertified` + `[ratchets] dropped_passes`.
 
 use crate::a64_lower::compile_entry_to_a64_macho;
+use crate::checker_names::checker_names;
 use crate::workspace::{LoadedWorkspace, path_dirname, path_join, path_normalize};
 use compiler::obj::macho::ExtraSection;
 use compiler::passes::plugin_wire::{
@@ -221,17 +222,17 @@ fn compile_and_link_worker(
     rt_posix_c: &str,
 ) -> Result<(), String> with World + Alloc + div {
     let compile_res = if has_compiler_dep {
-        compile_entry_to_a64_macho(manifest_path, "__tl_pass_w", worker_tl, "__tl_pass_w::tl_main", "tl_main")
+        compile_entry_to_a64_macho(manifest_path, "__tl_pass_w", worker_tl, "__tl_pass_w::tl_main", "tl_main", Option::Some(checker_names(manifest_path)?))
     } else {
         let wrap = build_wrapper_manifest(manifest_path, root_pkg, tag)?;
-        compile_entry_to_a64_macho(wrap.as_str(), "__tl_pass_w", worker_tl, "__tl_pass_w::tl_main", "tl_main")
+        compile_entry_to_a64_macho(wrap.as_str(), "__tl_pass_w", worker_tl, "__tl_pass_w::tl_main", "tl_main", Option::Some(checker_names(wrap.as_str())?))
     };
     let obj_out = match compile_res {
         Result::Ok(o) => o,
         Result::Err(err) => {
             if !has_compiler_dep { return Result::Err(err); }
             let wrap = build_wrapper_manifest(manifest_path, root_pkg, tag)?;
-            match compile_entry_to_a64_macho(wrap.as_str(), "__tl_pass_w", worker_tl, "__tl_pass_w::tl_main", "tl_main") {
+            match compile_entry_to_a64_macho(wrap.as_str(), "__tl_pass_w", worker_tl, "__tl_pass_w::tl_main", "tl_main", Option::Some(checker_names(wrap.as_str())?)) {
                 Result::Ok(o2) => o2,
                 Result::Err(_) => return Result::Err(err),
             }

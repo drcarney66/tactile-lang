@@ -36,7 +36,7 @@ use std::alloc::alloc::Alloc;
 use std::alloc::string::String;
 use std::alloc::vec::Vec;
 use std::clone::Clone;
-use std::tools::blake3::{self, Hasher as Blake3Hasher};
+use std::tools::blake3::{Hasher as Blake3Hasher, hash as blake3_hash};
 use tactics_api::attrs::simp;
 use tcb::checker::precheck::{PinnedBaseSpec, PrecheckErr, PrecheckHeap, precheck_closed_stream};
 use tcb::checker::supervisor::{CheckerPin, ResourceLimits, SuperviseReject, SupervisorOs, supervise_checker};
@@ -251,7 +251,7 @@ pub fn admit_supervised_ndjson(
         }
     };
     match supervise_checker(pin, args, limits, pre.total_declarations, true) {
-        Result::Ok(_) => Result::Ok(blake3::hash(ndjson_stream)),
+        Result::Ok(_) => Result::Ok(blake3_hash(ndjson_stream)),
         Result::Err(SuperviseReject::WallTimeout { .. }) => {
             Result::Err(make_kerr(KErrKind::Budget, "door: supervised checker timed out"))
         }

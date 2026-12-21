@@ -1110,7 +1110,7 @@ impl Stage1FallbackClient {
         ensures self.stats().total_enter_steps >= old(self).stats().total_enter_steps
     {
         self.stats.decl_calls = self.stats.decl_calls.saturating_add(1u64);
-        let hex_buf = name.to_hex_buf();
+        let hex_buf = name.to_hex_string();
         let Option::Some(resp) = self.exec_fallback_query(
             "decl",
             0u32,

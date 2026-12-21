@@ -27,8 +27,9 @@ pub trait Hasher: Sized {
     /// Finalizes the accumulated state into a 64-bit hash digest.
     fn finish(&self) -> u64;
 
-    /// Feeds a byte slice into the hash state and returns the updated state.
-    fn write(self, bytes: &[u8]) -> Self;
+    /// Feeds a byte slice into the hash state and returns the updated state, which keeps no
+    /// reference into the slice.
+    fn write(self, bytes: &[u8]) -> (r: Self) from self;
 
     /// Feeds a single `u8` into the hash state.
     fn write_u8(self, i: u8) -> Self {

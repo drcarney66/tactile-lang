@@ -5,7 +5,7 @@
 format = "lean4export-3.1.0"
 lean_version = "4.35.0"
 allowed_axioms = "propext,Quot.sound"
-total_fixtures = "29"
+total_fixtures = "32"
 
 [[fixture]]
 name = "forged_quot"
@@ -265,3 +265,46 @@ sha256 = "e96a7ae9c2355f345cb27d065fcb051175f026fd0f1c678fe60a41609c320753"
 mode = "unit"
 expect = "accept"
 description = "Control unit exercising big shiftRight, String literals, Quot.sound, and propext"
+
+[[fixture]]
+name = "rec_rule_ill_typed_false"
+file = "rec_rule_ill_typed_false.ndjson"
+sha256 = "dd788dbfc3a753aaeb9b2644a3016cf2ab70b69c18e998248ddc6986f39a0491"
+mode = "closed-stream"
+expect = "refuse"
+error_contains = "disagrees with kernel-derived RecursorVal"
+description = "Ill typed proof in a recursor rule, then boom : False (accepted by unpatched nanoda)"
+
+[[fixture]]
+name = "rec_rule_ill_typed_false_nested"
+file = "rec_rule_ill_typed_false_nested.ndjson"
+sha256 = "a8029b0991eee0b164fcb6606176a18826f778a9f1cb78ac19a9aa0e83e78382"
+mode = "closed-stream"
+expect = "refuse"
+error_contains = "disagrees with kernel-derived RecursorVal"
+description = "The same through a nested inductive's rule, which nanoda compares on its own path"
+
+[[fixture]]
+name = "accept_rec_rule_control"
+file = "accept_rec_rule_control.ndjson"
+sha256 = "87010223b27be91aefbe223de2af358f81d0987defae3913796f76e0e3433d70"
+mode = "closed-stream"
+expect = "accept"
+description = "Both rec_rule_ill_typed_false streams with their rules unchanged"
+
+[[fixture]]
+name = "elim_sometimes_prop_false"
+file = "elim_sometimes_prop_false.ndjson"
+sha256 = "b29f5f583a60a08f36c1a443abb5c9bbb098dc0f9282b236a6bd3cfe82b975e8"
+mode = "closed-stream"
+expect = "refuse"
+error_contains = "disagrees with kernel-derived RecursorVal"
+description = "Large elimination from a Sort u type with two constructors, then boom : False at u = 0 (accepted by tlc before the never-zero check)"
+
+[[fixture]]
+name = "accept_elim_sometimes_prop"
+file = "accept_elim_sometimes_prop.ndjson"
+sha256 = "888cc000597db562e44d3081156e13ee133831192a1c151e07514d499d3becd2"
+mode = "closed-stream"
+expect = "accept"
+description = "Honest Sort u types: two constructors eliminate into Prop only, one nullary constructor into any sort"

@@ -6,6 +6,7 @@
 //! into 512-bit 16-word `Pcb.ByteMap.chunks16` decimal literals) into a self-contained Lean 4
 //! certificate module verified against `machine.lean.MirA64` on strict `{propext, Quot.sound}`.
 
+use crate::kernel_cert::CertContract;
 use crate::prove_synth::{
     KernelFnBinding, TactileBranchGuard, TactileContractProofKind, TactileLoopAccumOp, TactileLoopDir,
     TactileLoopProofMeta, push_u64_dec, synthesize_tactile_contract_proof_lean,
@@ -910,6 +911,7 @@ fn push_pcc_preamble(out: &mut String, kbinds: &[KernelFnBinding]) with Alloc {
     out.push_str("set_option maxHeartbeats 0\n");
     out.push_str("set_option linter.unusedSimpArgs false\n");
     out.push_str("set_option linter.unusedVariables false\n");
+    out.push_str("set_option autoImplicit false\n");
     out.push_str("noncomputable section\n\n");
 
     // Verify every `#[kernel("...")]` declaration's exact Lean 4 signature (rejects forged signatures!).
@@ -923,7 +925,7 @@ fn push_pcc_preamble(out: &mut String, kbinds: &[KernelFnBinding]) with Alloc {
         }
         let rlt = tl_ty_to_lean_ty(kb.ret_ty.as_str());
         out.push_str(rlt.as_str());
-        out.push_str(" := ");
+        out.push_str(" := _root_.");
         out.push_str(kb.lean_name.as_str());
         out.push_str("\n");
     }
@@ -2227,7 +2229,7 @@ fn infer_early_exit_val(a: &PccFunArtifact, m: &TactileLoopProofMeta) -> Option<
     }
 }
 
-fn is_slice_u32_asmfn_eligible(a: &PccFunArtifact) -> bool {
+fn is_slice_u32_asmfn_eligible(a: &PccFunArtifact) -> bool with Alloc {
     if !a.is_slice_u32_sig || !a.has_loop || has_frame_ops(a) || !a.callees.is_empty() || !a.externs.is_empty() {
         return false;
     }
@@ -2709,6 +2711,7 @@ struct SliceSymVal {
 }
 
 impl Drop for SliceSymVal {
+    effect E = Alloc;
     fn drop(self) with Alloc {
         let SliceSymVal { kind: _, val_lean, nat_lean, lt_proof, is_mod_w64: _ } = self;
         drop(val_lean);
@@ -2886,6 +2889,7 @@ struct SliceRunEnv {
 }
 
 impl Drop for SliceRunEnv {
+    effect E = Alloc;
     fn drop(self) with Alloc {
         let SliceRunEnv {
             pfx, fid: _, loop_head: _, is_forward: _, accum_op: _, c_lit: _, is_base_case: _,
@@ -3316,6 +3320,7 @@ struct SliceNoTrapEnv {
 }
 
 impl Drop for SliceNoTrapEnv {
+    effect E = Alloc;
     fn drop(self) with Alloc {
         let SliceNoTrapEnv {
             pfx, fid: _, loop_head: _, is_forward: _,
@@ -4564,7 +4569,7 @@ fn emit_slice_loop_proofs(
 
 /// Returns `true` iff `a` produces a genuine operand-exact `Machine.AsmFn` / `Machine.AsmFnSliceU32`
 /// + `a64BridgeCheck` / `a64BridgeCheckSliceU32` theorem (zero opcode-mask-only inflation).
-pub fn is_asmfn_certified_artifact(a: &PccFunArtifact) -> bool {
+pub fn is_asmfn_certified_artifact(a: &PccFunArtifact) -> bool with Alloc {
     is_asmfn_eligible(a) || is_slice_u32_asmfn_eligible(a)
 }
 
@@ -4623,7 +4628,58 @@ fn emit_trans_canonical_step(out: &mut String, pfx: &str, fid: u64, fun_sfx: &st
     out.push_str(match_pf); out.push_str(") "); out.push_str(lhs_h); out.push_str(" "); out.push_str(rhs_h); out.push_str("\n");
 }
 
-pub fn emit_pcc_lean_module(arts: &[PccFunArtifact], kbinds: &[KernelFnBinding]) -> String with Alloc {
+fn find_contract(contracts: &[CertContract], fid: u64) -> Option<usize> {
+    for i in 0usize..contracts.len() {
+        if contracts[i].fid == fid {
+            return Option::Some(i);
+        }
+    }
+    Option::None
+}
+
+/// `meta` with the spec constants and precondition of the translated contract.
+fn meta_with_contract(meta: &TactileLoopProofMeta, cc: &CertContract) -> TactileLoopProofMeta with Alloc {
+    let mut pnames: Vec<String> = Vec::with_capacity(meta.param_names.len());
+    for i in 0usize..meta.param_names.len() { pnames.push(meta.param_names[i].clone()); }
+    let mut branches: Vec<TactileBranchGuard> = Vec::with_capacity(meta.branches.len());
+    for i in 0usize..meta.branches.len() {
+        let g = &meta.branches[i];
+        branches.push(TactileBranchGuard {
+            lhs_param: g.lhs_param.clone(),
+            op_str: g.op_str.clone(),
+            rhs_param: g.rhs_param.clone(),
+            ret_param: g.ret_param.clone(),
+        });
+    }
+    TactileLoopProofMeta {
+        kind: meta.kind,
+        fn_name: meta.fn_name.clone(),
+        param_names: pnames,
+        ret_name: meta.ret_name.clone(),
+        req_expr_lean: cc.req.clone(),
+        ens_expr_lean: cc.ens.clone(),
+        kernel_top_const: cc.top.clone(),
+        kernel_prefix_const: cc.prefix.clone(),
+        elem_lookup_const: meta.elem_lookup_const.clone(),
+        loop_var: meta.loop_var.clone(),
+        slice_param: meta.slice_param.clone(),
+        elem_zero_lit: meta.elem_zero_lit.clone(),
+        branches,
+        default_ret_param: meta.default_ret_param.clone(),
+        loop_dir: meta.loop_dir,
+        accum_op: meta.accum_op,
+        accum_init: meta.accum_init,
+        early_exit_eq_val: meta.early_exit_eq_val,
+    }
+}
+
+/// Emits the certificate for the artifacts that have a translated contract; every theorem states
+/// that contract (`contracts`, built by `kernel_cert`), never names taken from the compiled code.
+pub fn emit_pcc_lean_module(
+    arts: &[PccFunArtifact],
+    kbinds: &[KernelFnBinding],
+    contracts: &[CertContract],
+) -> String with Alloc {
     let mut out = String::new();
     push_pcc_preamble(&mut out, kbinds);
 
@@ -4633,6 +4689,13 @@ pub fn emit_pcc_lean_module(arts: &[PccFunArtifact], kbinds: &[KernelFnBinding])
         let asmfn_ok = is_asmfn_eligible(a);
         let slice_u32_ok = !asmfn_ok && is_slice_u32_asmfn_eligible(a);
         if !asmfn_ok && !slice_u32_ok {
+            continue;
+        }
+        let Option::Some(ci) = find_contract(contracts, a.fid) else {
+            continue;
+        };
+        let cc = &contracts[ci];
+        if cc.is_slice != slice_u32_ok {
             continue;
         }
         let has_facts = !a.facts.is_empty();
@@ -5132,10 +5195,10 @@ pub fn emit_pcc_lean_module(arts: &[PccFunArtifact], kbinds: &[KernelFnBinding])
                 fn_name: meta.fn_name.clone(),
                 param_names: pnames_m,
                 ret_name: meta.ret_name.clone(),
-                req_expr_lean: meta.req_expr_lean.clone(),
-                ens_expr_lean: meta.ens_expr_lean.clone(),
-                kernel_top_const: meta.kernel_top_const.clone(),
-                kernel_prefix_const: meta.kernel_prefix_const.clone(),
+                req_expr_lean: cc.req.clone(),
+                ens_expr_lean: cc.ens.clone(),
+                kernel_top_const: cc.top.clone(),
+                kernel_prefix_const: cc.prefix.clone(),
                 elem_lookup_const: meta.elem_lookup_const.clone(),
                 loop_var: meta.loop_var.clone(),
                 slice_param: meta.slice_param.clone(),
@@ -5248,7 +5311,7 @@ pub fn emit_pcc_lean_module(arts: &[PccFunArtifact], kbinds: &[KernelFnBinding])
         // 6. Full ZERO-HYPOTHESIS end-to-end `Pcb.top_fn` + N-ary `Machine.AsmFn` / `Machine.AsmFnSliceU32` theorem!
         if asmfn_ok {
             let rn = a.ret_name.as_str();
-            let req_str = if a.req_expr_lean.is_empty() { "True" } else { a.req_expr_lean.as_str() };
+            let req_str = cc.req.as_str();
             let fuel_n: usize = a.blocks.len() + 2usize;
 
             let mut pnames_sp = String::new();
@@ -5274,17 +5337,7 @@ pub fn emit_pcc_lean_module(arts: &[PccFunArtifact], kbinds: &[KernelFnBinding])
             pnames_words.push_str("]");
             param_tys_s.push_str("]");
 
-            let mut ens_owned = String::new();
-            if !a.kernel_eq_lean_const.is_empty() {
-                ens_owned.push_str(rn);
-                ens_owned.push_str(" = ");
-                ens_owned.push_str(a.kernel_eq_lean_const.as_str());
-                ens_owned.push_str(" ");
-                ens_owned.push_str(pnames_sp.as_str());
-            } else {
-                ens_owned = a.ens_expr_lean.clone();
-            }
-            let ens_str = ens_owned.as_str();
+            let ens_str = cc.ens.as_str();
 
             out.push_str("def "); out.push_str(pfx); out.push_str("_reqPred (args : List Pcb.Val) (_tr : Pcb.CoreTrace) : Prop :=\n");
             out.push_str("  ∃ "); out.push_str(pnames_sp.as_str()); out.push_str(" : UInt64,\n");
@@ -5312,7 +5365,8 @@ pub fn emit_pcc_lean_module(arts: &[PccFunArtifact], kbinds: &[KernelFnBinding])
                     && meta.param_names.len() == k_arity
                     && !meta.kernel_top_const.is_empty()
                 {
-                    if let Option::Some(tactile_lean) = synthesize_tactile_contract_proof_lean(meta) {
+                    let eff = meta_with_contract(meta, cc);
+                    if let Option::Some(tactile_lean) = synthesize_tactile_contract_proof_lean(&eff) {
                         out.push_str(tactile_lean.as_str());
                         out.push_str("\n");
 
@@ -5325,6 +5379,8 @@ pub fn emit_pcc_lean_module(arts: &[PccFunArtifact], kbinds: &[KernelFnBinding])
                         emit_symret_eq_coresym_cases(&mut out, meta.branches.as_slice(), meta.default_ret_param.as_str(), 0usize, 1usize);
                         out.push_str("\n");
 
+                        out.push_str(cc.post.as_str());
+
                         out.push_str("theorem "); out.push_str(pfx); out.push_str("_post_proof (");
                         out.push_str(pnames_sp.as_str()); out.push_str(" : UInt64) (hReq : "); out.push_str(req_str); out.push_str(") :\n");
                         out.push_str("    ∃ "); out.push_str(rn); out.push_str(" : UInt64,\n");
@@ -5335,7 +5391,7 @@ pub fn emit_pcc_lean_module(arts: &[PccFunArtifact], kbinds: &[KernelFnBinding])
                         out.push_str("  ⟨"); out.push_str(pfx); out.push_str("_coreSym "); out.push_str(pnames_sp.as_str());
                         out.push_str(",\n   congrArg (fun v => [Pcb.Val.Word .W64 v]) ("); out.push_str(pfx); out.push_str("_symRet_eq_coreSym ");
                         out.push_str(pnames_sp.as_str()); out.push_str("),\n   ");
-                        out.push_str(pfx); out.push_str("_tactile_cic_post "); out.push_str(pnames_sp.as_str()); out.push_str(" hReq⟩\n\n");
+                        out.push_str(pfx); out.push_str("_contract_post "); out.push_str(pnames_sp.as_str()); out.push_str(" hReq⟩\n\n");
                         emitted_tactile_branch = true;
                     }
                 }
@@ -5354,9 +5410,7 @@ pub fn emit_pcc_lean_module(arts: &[PccFunArtifact], kbinds: &[KernelFnBinding])
                 out.push_str("    repeat (any_goals split)\n");
                 out.push_str("    all_goals first | rw [cUInt64_ofNat_toNat, cNat_lor_zero, cUInt64_toNat_mod] | rw [cUInt64_ofNat_toNat, cUInt64_toNat_mod]\n");
                 out.push_str("  · unfold "); out.push_str(pfx); out.push_str("_symRet");
-                if !a.kernel_eq_lean_const.is_empty() {
-                    out.push_str(" "); out.push_str(a.kernel_eq_lean_const.as_str());
-                }
+                out.push_str(" "); out.push_str(cc.top.as_str());
                 out.push_str("\n    rfl\n\n");
             }
 
@@ -5459,7 +5513,6 @@ pub fn emit_pcc_lean_module(arts: &[PccFunArtifact], kbinds: &[KernelFnBinding])
             out.push_str(pnames_comma.as_str()); out.push_str("], _ => exact hEns "); out.push_str(pnames_sp.as_str()); out.push_str(" rfl hReq\n");
             out.push_str("  · exact "); out.push_str(pfx); out.push_str("_fn_certified\n\n");
         } else if slice_u32_ok {
-            let top_c = a.kernel_eq_lean_const.as_str();
             out.push_str("def "); out.push_str(pfx); out.push_str("_reqPred (args : List Pcb.Val) (_tr : Pcb.CoreTrace) : Prop :=\n");
             out.push_str("  ∃ xs : List UInt32, xs.length < W.W64.modulus ∧ args = [Machine.sliceU32ToVal xs, .Word .W64 xs.length]\n\n");
 
@@ -5516,14 +5569,13 @@ pub fn emit_pcc_lean_module(arts: &[PccFunArtifact], kbinds: &[KernelFnBinding])
             out.push_str(pfx); out.push_str("_ext .leaf ifaces witnesses pCoreW pPhysW ⟨1⟩ "); out.push_str(pfx); out.push_str("_exportSpec\n");
             out.push_str("    cert_"); out.push_str(pfx); out.push_str("_link cert_"); out.push_str(pfx); out.push_str("_data hPlace hCoreEq hCorePre hChain hBridge\n\n");
 
-            let ens_lhs = if slice_is_forward { "r" } else { "r.toNat" };
             out.push_str("theorem "); out.push_str(pfx); out.push_str("_correct :\n");
             out.push_str("    Machine.AsmFnSliceU32 Machine.A64 "); out.push_str(pfx); out.push_str("_img \""); out.push_str(pfx); out.push_str("\"\n");
             out.push_str("      («requires» := fun _ => True)\n");
-            out.push_str("      («ensures»  := fun xs r => "); out.push_str(ens_lhs); out.push_str(" = "); out.push_str(top_c); out.push_str(" xs) := by\n");
+            out.push_str("      («ensures»  := fun xs r => "); out.push_str(cc.ens.as_str()); out.push_str(") := by\n");
             out.push_str("  apply Machine.asmFnSliceU32_of_fn_certified "); out.push_str(pfx); out.push_str("_img \""); out.push_str(pfx); out.push_str("\" ⟨1⟩ ");
             out.push_str(pfx); out.push_str("_ext "); out.push_str(pfx); out.push_str("_exportSpec\n");
-            out.push_str("    (fun _ => True) (fun xs r => "); out.push_str(ens_lhs); out.push_str(" = "); out.push_str(top_c); out.push_str(" xs)\n");
+            out.push_str("    (fun _ => True) (fun xs r => "); out.push_str(cc.ens.as_str()); out.push_str(")\n");
             out.push_str("    rfl rfl rfl rfl (by unfold "); out.push_str(pfx); out.push_str("_exportSpec Pcb.stack_size Pcb.natInfGt ");
             out.push_str(pfx); out.push_str("_img "); out.push_str(pfx); out.push_str("_raw_img; decide)\n");
             out.push_str("  · intro xs hLen _; exact ⟨xs, hLen, rfl⟩\n");
@@ -5532,15 +5584,9 @@ pub fn emit_pcc_lean_module(arts: &[PccFunArtifact], kbinds: &[KernelFnBinding])
             out.push_str("    have hRet := hEns (Machine.sliceU32ToValRadix xs) xs.length hLen rfl\n");
             out.push_str("    rw ["); out.push_str(pfx); out.push_str("_vrLoop_eq_tactile_loop xs xs.length (Nat.le_refl xs.length)] at hRet\n");
             out.push_str("    have hPostLoop := "); out.push_str(pfx); out.push_str("_tactile_cic_post xs\n");
-            if !slice_is_forward {
-                out.push_str("    have hLt : "); out.push_str(pfx); out.push_str("_tactile_loop xs xs.length < W.W64.modulus := Nat.lt_of_le_of_lt hPostLoop.2 hLen\n");
-                out.push_str("    exact ⟨UInt64.ofNat ("); out.push_str(pfx); out.push_str("_tactile_loop xs xs.length),\n");
-                out.push_str("      Eq.trans hRet (congrArg (fun v => [Pcb.Val.Word .W64 v]) (Eq.symm (Nat.mod_eq_of_lt hLt))),\n");
-                out.push_str("      Eq.trans (Nat.mod_eq_of_lt hLt) hPostLoop.1⟩\n");
-            } else {
-                out.push_str("    exact ⟨"); out.push_str(pfx); out.push_str("_tactile_loop xs xs.length, hRet, hPostLoop⟩\n");
-            }
+            out.push_str(cc.post.as_str());
             out.push_str("  · exact "); out.push_str(pfx); out.push_str("_fn_certified\n\n");
+            out.push_str(cc.vcs.as_str());
         }
     }
 

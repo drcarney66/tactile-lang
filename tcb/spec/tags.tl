@@ -11,6 +11,7 @@
 use crate::spec::prims::{PrimKey, PrimSafety, prim_entry, prim_safety, prim_safety_eq, pin_row};
 
 /// Operand or conversion-target type family at the surface-to-Core boundary.
+#[derive(Copy)]
 pub enum OperandTy {
     U8,
     U16,
@@ -30,6 +31,7 @@ pub enum OperandTy {
 }
 
 /// Surface syntactic form recorded on every Core `Tagged { op, tag }` instruction.
+#[derive(Copy)]
 pub enum SurfTag {
     // Implicit checked arithmetic & shift operators (8):
     Add,

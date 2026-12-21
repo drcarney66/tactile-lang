@@ -449,9 +449,10 @@ pub fn compute_dead_linear_mask(
     };
     let param_cnt = u32::truncate(blk.params.len());
     let mut slot_linear = BitSet::empty();
+    let linear: &BitSet = &caller.spec.linear;
     for pi in 0usize..blk.params.len() {
         let p_slot = u32::truncate(pi);
-        if p_slot < val_off && caller.spec.linear.test(blk.params[pi].index()) {
+        if p_slot < val_off && linear.test(blk.params[pi].index()) {
             slot_linear.set(p_slot);
         }
     }
@@ -463,7 +464,7 @@ pub fn compute_dead_linear_mask(
         let res_tys = &blk.body[ii].1;
         for ri in 0usize..res_tys.len() {
             let slot = param_cnt.wrapping_add(next_res);
-            if slot < val_off && caller.spec.linear.test(res_tys[ri].index()) {
+            if slot < val_off && linear.test(res_tys[ri].index()) {
                 slot_linear.set(slot);
             }
             next_res = next_res.wrapping_add(1u32);

@@ -818,9 +818,24 @@ fn compute_drop_effect_rec(
                 }
             }
             // Also propagate structural drops across type arguments and exec fields/variants.
+            // Type parameters listed beside other arguments only hold those arguments' places
+            // (`lower_hir`): they are not walked, and `walked` counts the arguments that are.
+            let (mut params, mut known) = (0usize, 0usize);
+            for ai in 0usize..args.len() {
+                match hir.get_ty(args[ai]) {
+                    Option::Some(HirType::GenericParam(_)) => { params += 1usize; }
+                    Option::Some(HirType::Error) => {}
+                    _ => { known += 1usize; }
+                }
+            }
+            let placed = params > 0usize && known > 0usize;
+            let mut walked = 0usize;
             for ai in 0usize..args.len()
                 invariant atoms_row_var_safe(out.view())
             {
+                let is_param = match hir.get_ty(args[ai]) { Option::Some(HirType::GenericParam(_)) => true, _ => false };
+                if placed && is_param { continue; }
+                if walked < args.len() { walked += 1usize; }
                 compute_drop_effect_rec(hir, args[ai], visited, bound, out);
             }
             // Bind the item's type parameters that `args` instantiates for the walk over its
@@ -833,7 +848,7 @@ fn compute_drop_effect_rec(
                     let g = gs[gi];
                     if (g.index() as usize) < hir.generics.len() {
                         if let HirGenericKind::Type { .. } = &hir.generics[g.index() as usize].kind {
-                            if tp_ord < args.len() {
+                            if tp_ord < walked {
                                 bound.push(g);
                             }
                             tp_ord += 1usize;
@@ -1423,7 +1438,9 @@ fn check_handle_arm_expr(
             expr_is_never
         }
         HirExprKind::CallValue { callee_expr, args } => {
-            let _ = check_handle_arm_expr(hir, *callee_expr, false, st);
+            if !hir.callee_is_field_of_receiver(*callee_expr, args) {
+                let _ = check_handle_arm_expr(hir, *callee_expr, false, st);
+            }
             for ai in 0usize..args.len() {
                 let (aexpr, _) = args[ai];
                 let _ = check_handle_arm_expr(hir, aexpr, false, st);
@@ -1644,7 +1661,8 @@ pub fn check_handle_expr(
             for hi in 0usize..all_handled.len() {
                 let eid = all_handled[hi];
                 result_row.remove_effect(eid);
-                if (eid.index() as usize) < hir.items.len() {
+                // A `handle` lowering refused keeps no arms.
+                if arms.len() > 0usize && (eid.index() as usize) < hir.items.len() {
                     match &hir.item(eid).kind {
                         HirItemKind::Effect { ops, .. } => {
                             for oi in 0usize..ops.len() {
@@ -1756,7 +1774,11 @@ fn check_exits_expr_bounded(
             errs
         }
         HirExprKind::CallValue { callee_expr, args } => {
-            let mut errs = check_exits_expr_bounded(hir, *callee_expr, next_lim);
+            let mut errs = if hir.callee_is_field_of_receiver(*callee_expr, args) {
+                0usize
+            } else {
+                check_exits_expr_bounded(hir, *callee_expr, next_lim)
+            };
             for i in 0usize..args.len() {
                 let (ae, _) = args[i];
                 errs += check_exits_expr_bounded(hir, ae, next_lim);
@@ -1905,6 +1927,50 @@ impl Drop for EffectsReport {
     }
 }
 
+/// Drops the effects the arms of the `handle` `expr` handle, matched by name.
+fn remove_handled_names(hir: &HirArena, expr: HirExprId, row: &mut RowSet) with Alloc {
+    let mut ids: Vec<HirItemId> = Vec::new();
+    for i in 0usize..row.atoms.len() {
+        if handled_by_callee(hir, expr, &row.atoms[i]) {
+            if let EffectAtom::Named { effect_id, args: _ } = &row.atoms[i] {
+                ids.push(*effect_id);
+            }
+        }
+    }
+    for i in 0usize..ids.len() {
+        row.remove_effect(ids[i]);
+    }
+}
+
+/// Adds what the callee of `call`, which leaves the unit, may do.
+fn insert_extern_effects(hir: &HirArena, call: HirExprId, row: &mut RowSet) with Alloc {
+    let at = call.index();
+    if let Option::Some(dropped) = hir.drop_effects.get(&at) {
+        for i in 0usize..dropped.len() {
+            let _ = row.insert(dropped[i].clone());
+        }
+    }
+    // `extern_effects` is in call order.
+    let mut lo = 0usize;
+    let mut hi = hir.extern_effects.len();
+    while lo < hi
+        decreases hi - lo
+    {
+        let mid = lo + (hi - lo) / 2usize;
+        if hir.extern_effects[mid].0.index() < call.index() {
+            lo = mid + 1usize;
+        } else {
+            hi = mid;
+        }
+    }
+    if lo >= hir.extern_effects.len() || hir.extern_effects[lo].0.index() != call.index() {
+        return;
+    }
+    for i in 0usize..hir.extern_effects[lo].1.len() {
+        let _ = row.insert(hir.extern_effects[lo].1[i].clone());
+    }
+}
+
 /// Collects direct effects of an expression (without call-graph propagation) into `row`.
 fn collect_expr_direct_effects(
     hir: &HirArena,
@@ -1916,6 +1982,7 @@ fn collect_expr_direct_effects(
         return;
     }
     let expr = hir.expr(expr_id);
+    insert_extern_effects(hir, expr_id, row);
     match &expr.kind {
         HirExprKind::Perform { effect_id, ty_args, op_index: _, args } => {
             for i in 0usize..args.len() {
@@ -1955,6 +2022,7 @@ fn collect_expr_direct_effects(
             for hi in 0usize..handled_effects.len() {
                 sub.remove_effect(handled_effects[hi]);
             }
+            remove_handled_names(hir, expr_id, &mut sub);
             let _ = row.union_with(&sub);
             for ai in 0usize..arms.len() {
                 collect_expr_direct_effects(hir, arms[ai].body, row);
@@ -1991,7 +2059,9 @@ fn collect_expr_direct_effects(
             }
         }
         HirExprKind::CallValue { callee_expr, args } => {
-            collect_expr_direct_effects(hir, *callee_expr, row);
+            if !hir.callee_is_field_of_receiver(*callee_expr, args) {
+                collect_expr_direct_effects(hir, *callee_expr, row);
+            }
             for i in 0usize..args.len() {
                 let (ae, _) = args[i];
                 collect_expr_direct_effects(hir, ae, row);
@@ -1999,6 +2069,13 @@ fn collect_expr_direct_effects(
         }
         HirExprKind::TryOp { expr: inner, .. } => {
             collect_expr_direct_effects(hir, *inner, row);
+        }
+        HirExprKind::Closure { body, .. } => {
+            if (body.index() as usize) < hir.bodies.len() {
+                let mut inner = RowSet::empty(false);
+                collect_expr_direct_effects(hir, hir.body(*body).root, &mut inner);
+                add_closure_effects(hir, expr_id, &inner, row);
+            }
         }
         HirExprKind::Binary { lhs, rhs, .. } | HirExprKind::Assign { lhs, rhs, .. } => {
             collect_expr_direct_effects(hir, *lhs, row);
@@ -2133,7 +2210,9 @@ fn collect_moved_locals(
             }
         }
         HirExprKind::CallValue { callee_expr, args } => {
-            collect_moved_locals(hir, *callee_expr, false, moved);
+            if !hir.callee_is_field_of_receiver(*callee_expr, args) {
+                collect_moved_locals(hir, *callee_expr, false, moved);
+            }
             for i in 0usize..args.len() {
                 let (ae, is_g) = args[i];
                 if !is_g {
@@ -2227,6 +2306,89 @@ fn collect_moved_locals(
 }
 
 /// Scans a body expression to seed direct effects, direct call edges, and implicit `T::Drop` sites.
+/// Whether item `idx` is itself generic: a generic free function, or a method of an `impl` whose
+/// `Self` has a type parameter as a proper part.
+fn item_keeps_types(hir: &HirArena, idx: usize) -> bool {
+    if idx >= hir.items.len() {
+        return false;
+    }
+    let id = hir.items[idx].id;
+    for i in 0usize..hir.compound_self_methods.len() {
+        if hir.compound_self_methods[i].index() == id.index() {
+            return true;
+        }
+    }
+    for i in 0usize..hir.method_impl_generics.len() {
+        if hir.method_impl_generics[i].0.index() == id.index() {
+            return false;
+        }
+    }
+    for gi in 0usize..hir.items[idx].generics.len() {
+        let g = hir.items[idx].generics[gi].index() as usize;
+        if g < hir.generics.len() {
+            if let HirGenericKind::Type { .. } = &hir.generics[g].kind {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Whether the direct call `expr` passes on only type parameters of its caller that a cycle
+/// through trait calls may: none that could give the callee a larger type on every round.
+fn passes_on_params(hir: &HirArena, expr: HirExprId) -> bool {
+    for i in 0usize..hir.param_calls.len() {
+        if hir.param_calls[i].index() == expr.index() {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether the call `expr` goes out of the unit and may come back into it.
+fn calls_back(hir: &HirArena, expr: HirExprId) -> bool {
+    for i in 0usize..hir.external_dispatch.len() {
+        if hir.external_dispatch[i].0.index() == expr.index() { return true; }
+    }
+    false
+}
+
+/// Whether the edge from `expr` to `callee` is only one of `hir.callbacks`.
+fn is_callback(hir: &HirArena, expr: HirExprId, callee: HirItemId) -> bool {
+    if (expr.index() as usize) < hir.exprs.len() {
+        if let HirExprKind::Call { callee: direct, .. } = &hir.expr(expr).kind {
+            if direct.index() == callee.index() {
+                return false;
+            }
+        }
+    }
+    for i in 0usize..hir.external_dispatch.len() {
+        // A callback of the callee's own name carries its whole row.
+        if hir.external_dispatch[i].0.index() == expr.index() && hir.external_dispatch[i].1.index() == callee.index() {
+            return false;
+        }
+    }
+    let at = expr.index();
+    if let Option::Some(back) = hir.callbacks.get(&at) {
+        for i in 0usize..back.len() {
+            if back[i].index() == callee.index() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// The entry of `hir.dispatch_calls` for the call `expr`, if it is a by-name dispatch.
+fn dispatch_call(hir: &HirArena, expr: HirExprId) -> Option<usize> {
+    for i in 0usize..hir.dispatch_calls.len() {
+        if hir.dispatch_calls[i].0.index() == expr.index() {
+            return Option::Some(i);
+        }
+    }
+    Option::None
+}
+
 fn scan_body_for_effects(
     hir: &HirArena,
     owner: HirItemId,
@@ -2242,6 +2404,21 @@ fn scan_body_for_effects(
         return;
     }
     let expr = hir.expr(expr_id);
+    insert_extern_effects(hir, expr_id, row);
+    let at = expr_id.index();
+    if let Option::Some(back) = hir.callbacks.get(&at) {
+        for i in 0usize..back.len() {
+            callees.push((back[i], expr_id));
+        }
+    }
+    // A function named as a value may be called anywhere: it is called here.
+    if let HirExprKind::ItemRef { item, ty_args: _ } = &expr.kind {
+        if expr.mode == HirMode::Exec && (item.index() as usize) < hir.items.len() {
+            if let HirItemKind::Fn { mode: HirMode::Exec, .. } = &hir.item(*item).kind {
+                callees.push((*item, expr_id));
+            }
+        }
+    }
     match &expr.kind {
         HirExprKind::Perform { effect_id, ty_args, op_index: _, args } => {
             for i in 0usize..args.len() {
@@ -2264,10 +2441,32 @@ fn scan_body_for_effects(
             }
         }
         HirExprKind::CallValue { callee_expr, args } => {
-            scan_body_for_effects(hir, owner, *callee_expr, fail_effect_id, moved_locals, row, callees, drops);
+            if !hir.callee_is_field_of_receiver(*callee_expr, args) {
+                scan_body_for_effects(hir, owner, *callee_expr, fail_effect_id, moved_locals, row, callees, drops);
+            }
             for i in 0usize..args.len() {
                 let (ae, _) = args[i];
                 scan_body_for_effects(hir, owner, ae, fail_effect_id, moved_locals, row, callees, drops);
+            }
+            for i in 0usize..hir.external_dispatch.len() {
+                if hir.external_dispatch[i].0.index() == expr_id.index() {
+                    callees.push((hir.external_dispatch[i].1, expr_id));
+                }
+            }
+            // A by-name call that may dispatch to a trait `impl`: it carries the trait's partiality
+            // and may reach every `impl` method of that name.
+            if let Option::Some(d) = dispatch_call(hir, expr_id) {
+                if hir.dispatch_calls[d].2 {
+                    let _ = row.insert(EffectAtom::Div);
+                }
+                if hir.dispatch_calls[d].3 {
+                    let _ = row.insert(EffectAtom::Trap);
+                }
+                for m in 0usize..hir.trait_impl_methods.len() {
+                    if hir.trait_impl_methods[m].1.as_str() == hir.dispatch_calls[d].1.as_str() {
+                        callees.push((hir.trait_impl_methods[m].0, expr_id));
+                    }
+                }
             }
         }
         HirExprKind::TryOp { expr: inner, lower } => {
@@ -2286,6 +2485,15 @@ fn scan_body_for_effects(
         }
         HirExprKind::Trap(_) => {
             let _ = row.insert(EffectAtom::Trap);
+        }
+        // A closure may be called while its maker runs, by a callee that says `effect E`.
+        HirExprKind::Closure { body, .. } => {
+            if expr.mode == HirMode::Exec && (body.index() as usize) < hir.bodies.len() {
+                let mut inner = RowSet::empty(false);
+                let mut inner_drops: Vec<ImplicitDropSite> = Vec::new();
+                scan_body_for_effects(hir, owner, hir.body(*body).root, fail_effect_id, moved_locals, &mut inner, callees, &mut inner_drops);
+                add_closure_effects(hir, expr_id, &inner, row);
+            }
         }
         HirExprKind::Unreachable | HirExprKind::Todo => {}
         HirExprKind::Loop { decreases, body, .. } => {
@@ -2312,6 +2520,7 @@ fn scan_body_for_effects(
             for hi in 0usize..handled_effects.len() {
                 sub_row.remove_effect(handled_effects[hi]);
             }
+            remove_handled_names(hir, expr_id, &mut sub_row);
             let _ = row.union_with(&sub_row);
             for ci in 0usize..sub_callees.len() {
                 let (c_id, c_ex) = sub_callees[ci];
@@ -2697,6 +2906,46 @@ fn item_has_decreases(hir: &HirArena, item_id: HirItemId) -> bool {
     false
 }
 
+/// Whether the calls within the component `comp` that are not by-name dispatches are acyclic.
+fn direct_calls_acyclic(
+    hir: &HirArena,
+    comp: &Vec<usize>,
+    call_edges: &Vec<Vec<(HirItemId, HirExprId)>>,
+) -> bool with Alloc + Steps + div {
+    // Drop members with no such call to a member still left, until none drops.
+    let mut left: Vec<bool> = Vec::filled(comp.len(), true);
+    let mut remaining = comp.len();
+    let mut dropped = true;
+    while dropped {
+        dropped = false;
+        for mi in 0usize..comp.len() {
+            Steps::tick(1u64);
+            if !left[mi] {
+                continue;
+            }
+            let u = comp[mi];
+            let mut calls = false;
+            for ei in 0usize..call_edges[u].len() {
+                let (callee, call_expr) = call_edges[u][ei];
+                if dispatch_call(hir, call_expr).is_some() {
+                    continue;
+                }
+                for mj in 0usize..comp.len() {
+                    if left[mj] && comp[mj] == callee.index() as usize {
+                        calls = true;
+                    }
+                }
+            }
+            if !calls {
+                left.update(mi, |b| { *b = false; });
+                remaining = remaining.saturating_sub(1usize);
+                dropped = true;
+            }
+        }
+    }
+    remaining == 0usize
+}
+
 /// Computes strongly connected components of `call_edges` / `callers` in O(V + E) via iterative
 /// Kosaraju's algorithm, returning `(scc_id_per_node, scc_members)`.
 fn compute_call_sccs(
@@ -2950,6 +3199,7 @@ pub fn infer_private_rows(
         }
     }
     let (scc_id, sccs) = compute_call_sccs(n, &call_edges, &callers);
+    let mut measured = Vec::<usize>::new();
     for cid in 0usize..sccs.len()
         invariant item_rows.len() == n
     {
@@ -2965,10 +3215,60 @@ pub fn infer_private_rows(
                 }
             }
         }
-        if is_cyclic && !scc_terminates_structurally(hir, comp, cid, &scc_id, &call_edges) {
+        if !is_cyclic {
+            continue;
+        }
+        // No measure obligation is stated at a by-name dispatch, so a cycle through one is
+        // unmeasured. It is well founded when its members are all generic, each dispatch in it is
+        // on a smaller type and no other calls close a cycle of their own: a concrete member
+        // would name its types afresh each time round.
+        let mut dispatched = false;
+        let mut shrinking = true;
+        for mi in 0usize..comp.len() {
+            let u = comp[mi];
+            if !item_keeps_types(hir, u) {
+                shrinking = false;
+            }
+            for ei in 0usize..call_edges[u].len() {
+                let (callee, call_expr) = call_edges[u][ei];
+                let v = callee.index() as usize;
+                if v < n && scc_id[v] == cid {
+                    // Nothing says on what the library calls an `impl` back.
+                    if is_callback(hir, call_expr, callee) {
+                        dispatched = true;
+                        shrinking = false;
+                        continue;
+                    }
+                    match dispatch_call(hir, call_expr) {
+                        Option::Some(d) => {
+                            dispatched = true;
+                            if !hir.dispatch_calls[d].4 {
+                                shrinking = false;
+                            }
+                        }
+                        Option::None => {
+                            if calls_back(hir, call_expr) {
+                                dispatched = true;
+                                shrinking = false;
+                            }
+                            if !passes_on_params(hir, call_expr) {
+                                shrinking = false;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let terminates = if dispatched {
+            shrinking && direct_calls_acyclic(hir, comp, &call_edges)
+        } else {
+            scc_terminates_structurally(hir, comp, cid, &scc_id, &call_edges)
+        };
+        if !dispatched { measured.push(cid); }
+        if !terminates {
             for mi in 0usize..comp.len() {
                 let u = comp[mi];
-                if !item_has_decreases(hir, hir.items[u].id) {
+                if dispatched || !item_has_decreases(hir, hir.items[u].id) {
                     item_rows.update(u, |r| {
                         let _ = r.insert(EffectAtom::Div);
                     });
@@ -3000,9 +3300,23 @@ pub fn infer_private_rows(
                     let (callee_id, call_expr) = call_edges[u][ei];
                     let v = callee_id.index() as usize;
                     if v < n && v != u {
+                        // Only partiality flows over a by-name dispatch, and no call site checks
+                        // it: the other effects of the reached `impl`s are not the caller's.
+                        if dispatch_call(hir, call_expr).is_some() || is_callback(hir, call_expr, callee_id) {
+                            if item_rows[v].has_div() && item_rows.update(u, |r| r.insert(EffectAtom::Div)) {
+                                grew = true;
+                            }
+                            if item_rows[v].has_trap() && item_rows.update(u, |r| r.insert(EffectAtom::Trap)) {
+                                grew = true;
+                            }
+                            continue;
+                        }
                         let callee_atoms = item_rows[v].clone();
                         for ai in 0usize..callee_atoms.atoms.len() {
                             let atom = &callee_atoms.atoms[ai];
+                            if handled_by_callee(hir, call_expr, atom) {
+                                continue;
+                            }
                             match atom {
                                 EffectAtom::RowVar(_) => {}
                                 EffectAtom::Trap => {
@@ -3127,6 +3441,24 @@ pub fn infer_private_rows(
         }
     }
 
+    // A cycle that its measures end, with no `div`, is checked by walking all its functions.
+    for k in 0usize..measured.len()
+        invariant item_rows.len() == n
+    {
+        let comp = &sccs[measured[k]];
+        let mut div = false;
+        let mut has_measure = false;
+        for mi in 0usize..comp.len() {
+            if item_rows[comp[mi]].has_div() { div = true; }
+            if item_has_decreases(hir, hir.items[comp[mi]].id) { has_measure = true; }
+        }
+        if !div && has_measure {
+            let mut cycle = Vec::<HirItemId>::with_capacity(comp.len());
+            for mi in 0usize..comp.len() { cycle.push(hir.items[comp[mi]].id); }
+            hir.measured_cycles.push(cycle);
+        }
+    }
+
     EffectsReport {
         item_rows,
         checked_trap_calls,
@@ -3234,6 +3566,132 @@ fn atom_allowed_in_main(hir: &HirArena, atom: &EffectAtom) -> bool {
     }
 }
 
+/// Adds the effects `inner` of a closure's body to its maker's `row`. `Fail` stays out, as
+/// `catch_fail` discharges it; so do drop effects, which closure bodies do not track.
+fn add_closure_effects(hir: &HirArena, closure: HirExprId, inner: &RowSet, row: &mut RowSet) with Alloc {
+    for i in 0usize..inner.atoms.len() {
+        if handled_by_callee(hir, closure, &inner.atoms[i]) {
+            continue;
+        }
+        let skip = match &inner.atoms[i] {
+            EffectAtom::DropOf(_) => true,
+            EffectAtom::Named { effect_id, args: _ } => (effect_id.index() as usize) < hir.items.len()
+                && name_last_segment_eq(&hir.item(*effect_id).name, "Fail"),
+            _ => false,
+        };
+        if !skip {
+            let _ = row.insert(inner.atoms[i].clone());
+        }
+    }
+}
+
+/// Whether the function that closure `closure` is passed to handles `atom` for it.
+fn handled_by_callee(hir: &HirArena, closure: HirExprId, atom: &EffectAtom) -> bool {
+    let EffectAtom::Named { effect_id, args: _ } = atom else { return false; };
+    if (effect_id.index() as usize) >= hir.items.len() {
+        return false;
+    }
+    for i in 0usize..hir.absorbed.len() {
+        if hir.absorbed[i].0.index() != closure.index() {
+            continue;
+        }
+        for k in 0usize..hir.absorbed[i].1.len() {
+            if name_last_segment_eq(&hir.item(*effect_id).name, hir.absorbed[i].1[k].as_str()) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_trait_member(hir: &HirArena, id: HirItemId) -> bool {
+    for i in 0usize..hir.items.len() {
+        if let HirItemKind::Trait { members, .. } = &hir.items[i].kind {
+            for m in 0usize..members.len() {
+                if members[m].index() == id.index() {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// `diff` without associated effects. A function with no type parameters has no `T::E` of its
+/// own: a generic callee's `E` reaches it only by calls, each of which names what its concrete
+/// types define `E` as.
+fn without_assoc(hir: &HirArena, diff: &Vec<EffectAtom>) -> Vec<EffectAtom> with Alloc {
+    let mut out: Vec<EffectAtom> = Vec::new();
+    for i in 0usize..diff.len() {
+        let mut assoc = false;
+        if let EffectAtom::Named { effect_id, args: _ } = &diff[i] {
+            if (effect_id.index() as usize) < hir.items.len() {
+                for k in 0usize..hir.assoc_names.len() {
+                    if name_last_segment_eq(&hir.item(*effect_id).name, hir.assoc_names[k].as_str()) {
+                        assoc = true;
+                    }
+                }
+            }
+        }
+        if !assoc {
+            out.push(diff[i].clone());
+        }
+    }
+    out
+}
+
+/// The atoms of `inferred` that `written` does not name. `T::Drop` names the parameter `T`, so
+/// it covers a `DropOf` of `T` whichever type node that carries.
+fn unwritten_atoms(hir: &HirArena, inferred: &RowSet, written: &RowSet) -> Vec<EffectAtom> with Alloc {
+    let diff = inferred.difference(written);
+    let mut out: Vec<EffectAtom> = Vec::new();
+    for i in 0usize..diff.len() {
+        if !drop_of_written(hir, written, &diff[i]) {
+            out.push(diff[i].clone());
+        }
+    }
+    out
+}
+
+fn drop_of_written(hir: &HirArena, written: &RowSet, atom: &EffectAtom) -> bool {
+    let EffectAtom::DropOf(t) = atom else { return false; };
+    let Option::Some(HirType::GenericParam(g)) = hir.get_ty(*t) else { return false; };
+    for i in 0usize..written.atoms.len() {
+        if let EffectAtom::DropOf(w) = &written.atoms[i] {
+            if let Option::Some(HirType::GenericParam(h)) = hir.get_ty(*w) {
+                if h.eq(g) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// The boundary diagnostic, naming the effects the row lacks.
+fn missing_effects(hir: &HirArena, diff: &Vec<EffectAtom>) -> String with Alloc {
+    let mut s = String::from_str("inferred effect row exceeds the declared `with` row by");
+    for i in 0usize..diff.len() {
+        s.push_str(" ");
+        match &diff[i] {
+            EffectAtom::Div => s.push_str("div"),
+            EffectAtom::Trap => s.push_str("trap"),
+            EffectAtom::Named { effect_id, args: _ } => {
+                if (effect_id.index() as usize) < hir.items.len() {
+                    let comps = hir.item(*effect_id).name.components();
+                    if comps.len() > 0usize {
+                        if let NameComponent::Str(n) = &comps[comps.len() - 1usize] {
+                            s.push_str(n.as_str());
+                        }
+                    }
+                }
+            }
+            _ => s.push_str("a row variable"),
+        }
+    }
+    s
+}
+
 /// Verifies explicit effect rows at every module boundary (`pub` and `pub(crate)` `fn`, `ghost fn`,
 /// `law`), trait `impl` narrowing rules, `law` row restrictions, `no-trap` pins, and `main`
 /// row constraints.
@@ -3258,7 +3716,7 @@ pub fn check_boundary_rows(
         Steps::tick(1u64);
         let it = &hir.items[i];
         match &it.kind {
-            HirItemKind::Fn { row, parent_impl, .. } => {
+            HirItemKind::Fn { row, .. } => {
                 if (row.index() as usize) < hir.rows.len() {
                     let written = RowSet::from_hir(hir, *row);
                     let hr = hir.row(*row);
@@ -3270,7 +3728,10 @@ pub fn check_boundary_rows(
                         || written.pinned_empty
                         || hr.written_span.is_some();
                     if must_check_boundary {
-                        let diff = report.item_rows[i].difference(&written);
+                        let mut diff = unwritten_atoms(hir, &report.item_rows[i], &written);
+                        if it.generics.len() == 0usize && !is_trait_member(hir, it.id) {
+                            diff = without_assoc(hir, &diff);
+                        }
                         if diff.len() > 0usize {
                             let mut has_undeclared_div = false;
                             for di in 0usize..diff.len() {
@@ -3288,10 +3749,11 @@ pub fn check_boundary_rows(
                                     Option::Some("add `div` to the `with` row or supply a `decreases` measure"),
                                 ));
                             } else {
+                                let why = missing_effects(hir, &diff);
                                 Diag::report(make_front_diag(
                                     FrontDiagCode::RowOutgrowsBoundary,
                                     DiagSeverity::Error,
-                                    "inferred effect row exceeds the declared `with` row",
+                                    why.as_str(),
                                     it.span.copy(),
                                     Option::Some("add the missing effects to the item's `with` clause"),
                                 ));
@@ -3300,58 +3762,30 @@ pub fn check_boundary_rows(
                         }
                     }
 
-                    // Trait `impl` narrowing check: impl method row must be a subset of trait method row.
-                    match parent_impl {
-                        Option::Some(impl_id) => {
-                            if (impl_id.index() as usize) < hir.items.len() {
-                                match &hir.item(*impl_id).kind {
-                                    HirItemKind::Impl { trait_item: Option::Some(tid), assoc_effect_bindings, .. } => {
-                                        if (tid.index() as usize) < hir.items.len() {
-                                            match &hir.item(*tid).kind {
-                                                HirItemKind::Trait { members, .. } => {
-                                                    for mi in 0usize..members.len() {
-                                                        let tmid = members[mi];
-                                                        if (tmid.index() as usize) < hir.items.len()
-                                                            && hir.item(tmid).name.eq(&it.name)
-                                                        {
-                                                            match &hir.item(tmid).kind {
-                                                                HirItemKind::Fn { row: trow, .. } => {
-                                                                    if (trow.index() as usize) < hir.rows.len() {
-                                                                        let mut allowed = RowSet::from_hir(hir, *trow);
-                                                                        // Expand any `effect E = Row;` bindings from the impl.
-                                                                        for bi in 0usize..assoc_effect_bindings.len() {
-                                                                            let (_, brow) = &assoc_effect_bindings[bi];
-                                                                            if (brow.index() as usize) < hir.rows.len() {
-                                                                                let br = RowSet::from_hir(hir, *brow);
-                                                                                let _ = allowed.union_with(&br);
-                                                                            }
-                                                                        }
-                                                                        if !written.is_subset_of(&allowed) {
-                                                                            Diag::report(make_front_diag(
-                                                                                FrontDiagCode::RowOutgrowsBoundary,
-                                                                                DiagSeverity::Error,
-                                                                                "trait `impl` method declares effects beyond the trait method's row",
-                                                                                it.span.copy(),
-                                                                                Option::Some("narrow the impl method's `with` row or bind the trait's associated `effect`"),
-                                                                            ));
-                                                                            report.error_count += 1usize;
-                                                                        }
-                                                                    }
-                                                                }
-                                                                _ => {}
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                                _ => {}
-                                            }
-                                        }
-                                    }
-                                    _ => {}
-                                }
+                    // Trait `impl` narrowing: `lower_hir`, which sees the trait's row, names the
+                    // methods that declare `div` or `trap` beyond it.
+                    let mut over = false;
+                    for oi in 0usize..hir.row_overreach.len() {
+                        if hir.row_overreach[oi].index() == it.id.index() {
+                            over = true;
+                        }
+                    }
+                    if hir.certifying {
+                        for oi in 0usize..hir.row_unseen.len() {
+                            if hir.row_unseen[oi].index() == it.id.index() {
+                                over = true;
                             }
                         }
-                        Option::None => {}
+                    }
+                    if over {
+                        Diag::report(make_front_diag(
+                            FrontDiagCode::RowOutgrowsBoundary,
+                            DiagSeverity::Error,
+                            "trait `impl` method declares effects beyond the trait method's row",
+                            it.span.copy(),
+                            Option::Some("declare `div` / `trap` on the trait method, or remove it here"),
+                        ));
+                        report.error_count += 1usize;
                     }
 
                     // `main` row validation: only `World`, `Alloc`, `div`, `trap` permitted.
@@ -3416,7 +3850,7 @@ pub fn check_boundary_rows(
                             break;
                         }
                     }
-                    if !law_bad && it.vis.is_module_visible() && !report.item_rows[i].is_subset_of(&written) {
+                    if !law_bad && it.vis.is_module_visible() && unwritten_atoms(hir, &report.item_rows[i], &written).len() > 0usize {
                         Diag::report(make_front_diag(
                             FrontDiagCode::RowOutgrowsBoundary,
                             DiagSeverity::Error,
@@ -3507,6 +3941,22 @@ pub fn check_crate_effects(
                 }
             }
             _ => {}
+        }
+    }
+
+    // A call whose callee row is not known may do anything, so a certified unit has none.
+    if hir.certifying && !hir.defer_unknown {
+        for i in 0usize..hir.unknown_callees.len() {
+            let call = hir.unknown_callees[i];
+            if (call.index() as usize) >= hir.exprs.len() { continue; }
+            Diag::report(make_front_diag(
+                FrontDiagCode::RowOutgrowsBoundary,
+                DiagSeverity::Error,
+                "the effects of a called function are not known here",
+                hir.expr(call).span.copy(),
+                Option::Some("call a function whose declaration and effect row the check can find"),
+            ));
+            pre_errors += 1usize;
         }
     }
 

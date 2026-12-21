@@ -1,0 +1,9 @@
+// x86_64 (fuzz-lang base): trapped (SIGILL) where the reference exits 0. Refused at x86-m1 818c770.
+use lang::int::{u8, i16};
+fn f(p: i16) -> i16 {
+    p
+}
+pub fn main() -> u8 {
+    if f((-32768i16)) != ((-32767i16) - 1i16) { return 1u8; }
+    0u8
+}

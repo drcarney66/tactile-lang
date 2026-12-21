@@ -25,7 +25,7 @@ use lang::int::{u16, u32, u64, usize};
 use lang::option::Option;
 use lang::reflect::law_ref;
 use lang::result::Result;
-use machine::mir::dialect::{MirD, MirOpX, MirRegTyX, MirValX};
+use machine::mir::dialect::{MirD, MirFunSpecX, MirOpX, MirRegTyX, MirValX};
 use pcb::corelang::ext::Exts;
 use pcb::corelang::trace::Oracle;
 use std::alloc::alloc::Alloc;
@@ -241,8 +241,9 @@ impl<Wo: Oracle, X: Exts> Pass<MirD<Wo, X>, MirD<Wo, X>> for Consts {
                 for ci in 0usize..blk_consts.len() {
                     let cw = blk_consts[ci].0;
                     let cval = blk_consts[ci].1;
-                    let mat_vreg = if out.spec.reg_tys.len() < (u32::MAX as usize) {
-                        out.spec.push_reg_ty(MirRegTyX::Word(cw))
+                    let spec: &mut MirFunSpecX = &mut out.spec;
+                    let mat_vreg = if spec.reg_tys.len() < (u32::MAX as usize) {
+                        spec.push_reg_ty(MirRegTyX::Word(cw))
                     } else {
                         u32::truncate(ci)
                     };

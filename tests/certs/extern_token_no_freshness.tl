@@ -75,7 +75,7 @@ pub fn build_unguarded_extern_prog() -> (prog: ProgArena<CoreDX>) with Alloc
     let mut spec = FunSpec::empty();
     let _ = spec.types.push(TyShape::Word(W::W64));
     let mut f = FunArena::<CoreDX>::new(0u32, 0u32, spec);
-    let blk0 = Block::new(Vec::new(), Vec::new(), Term::Return(Vec::new()));
+    let blk0: Block<CoreDX> = Block::new(Vec::new(), Vec::new(), Term::Return(Vec::new()));
     let _ = f.insert_block(0u32, blk0);
 
     let mut prog = ProgArena::<CoreDX>::new();

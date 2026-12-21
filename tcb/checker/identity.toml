@@ -136,7 +136,7 @@ binary_name = "tl-replay"
 lean_version = "4.35.0"
 lean_toolchain = "leanprover/lean4:v4.35.0"
 replay_source = "tcb/replay/Replay.lean"
-replay_source_sha256 = "fa08761738b90f167b46bd5d0d1d95d663baea4508ffba0f1136155fb2b305ed"
+replay_source_sha256 = "99a298839b4be819d4e3f4832b2eedd10c8e8a6516bb5005c00a7ebe4c48d148"
 rec_depth = 4096
 heartbeat_limit = 0
 # Uses `env.toKernelEnv.find?` so nested auxiliary recursors (`T.rec_1`) are compared.

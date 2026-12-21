@@ -4,6 +4,7 @@
 //! `tcb`, `crate::*` only). Deep `Level::Max`, `ForallE`, `Lam`, `LetE`, `App`, and `Nat.succ`
 //! chains are processed iteratively with O(1) call-stack depth and per-declaration closed caches.
 
+use tcb::spec::prims::Digest256;
 use crate::bignat::BigNat;
 use crate::expr::{
     ConstantInfo, ExprArena, ExprNode, NameArena, QuotKind, RecursorRule, ReducibilityHints,
@@ -24,7 +25,11 @@ use std::alloc::vec::Vec;
 use std::clone::Clone;
 use tcb::spec::prims::bytes_eq;
 
-const MAX_NAT_ACCEL_SHIFT: u64 = 1_048_576u64;
+/// Lean 4.35's default `LEAN_NAT_MAX_SIZE`: the kernel refuses `Nat` numerals above 128 MiB.
+const NAT_MAX_SIZE_BYTES: u64 = 134_217_728u64;
+/// Evaluation budget for `Nat.pow` with a base above `2`, on a lower bound of the result's bits (so
+/// a result below twice this is computed). Lean computes up to the size limit; our multiplication is
+/// schoolbook, and unfolding `Nat.pow` instead would exhaust memory, so a larger one is refused.
 const MAX_NAT_ACCEL_POW_BITS: u64 = 1_048_576u64;
 const TC_FVAR_BASE: u32 = 0x4000_0000u32;
 const SMALL_APP_CAP: usize = 16usize;
@@ -49,6 +54,38 @@ fn bignat_bit_len(n: &BigNat) -> u64 {
     let (mut top, mut bits) = (n.limbs[len - 1usize], 0u64);
     while top > 0u32 decreases top { top >>= 1u32; bits += 1u64; }
     ((len - 1usize) as u64) * 32u64 + bits
+}
+
+/// Lean's `nat_size_in_bytes`: whole 64-bit words, at least one.
+fn nat_size_bytes(n: &BigNat) -> u64 {
+    let len = n.limbs.len() as u64;
+    if len == 0u64 { return 8u64; }
+    ((len - 1u64) / 2u64 + 1u64).saturating_mul(8u64)
+}
+
+fn check_nat_size(bytes: u64) -> Result<(), String> with Alloc {
+    if bytes > NAT_MAX_SIZE_BYTES { return Result::Err(String::from_str("natSizeExceeded")); }
+    Result::Ok(())
+}
+
+/// Lean's `get_count_arg`: an exponent or shift amount must fit in `u32`.
+fn nat_count_arg(n: &BigNat) -> Result<u64, String> with Alloc {
+    if let Option::Some(v) = n.to_u64_opt() { if v <= 0xffff_ffffu64 { return Result::Ok(v); } }
+    Result::Err(String::from_str("natCountTooLarge"))
+}
+
+/// The errors by which the kernel refuses a `Nat` operation: Lean's two, and our `Nat.pow` budget.
+fn is_nat_refusal(err: &String) -> bool {
+    bytes_eq(err.as_bytes(), b"natSizeExceeded") || bytes_eq(err.as_bytes(), b"natCountTooLarge")
+        || bytes_eq(err.as_bytes(), b"natPowBudgetExceeded")
+}
+
+/// A `Nat` operation result under Lean's size limit. `None` from `BigNat` is over the limit.
+fn nat_within_limit(r: Option<BigNat>) -> Result<BigNat, String> with Alloc {
+    match r {
+        Option::Some(v) => { check_nat_size(nat_size_bytes(&v))?; Result::Ok(v) }
+        Option::None => Result::Err(String::from_str("natSizeExceeded")),
+    }
 }
 
 // ---- Section 1: `LocalEntry`, `WellKnownIds`, and `KernelEnv` ---------------------------------------
@@ -76,6 +113,7 @@ pub struct WellKnownIds {
     pub string_ty: u32, pub string_of_list: u32, pub string_mk: u32,
     pub char_ty: u32, pub char_of_nat: u32,
     pub list_ty: u32, pub list_nil: u32, pub list_cons: u32,
+    pub opt_param: u32, pub auto_param: u32, pub out_param: u32, pub semi_out_param: u32,
 }
 
 impl WellKnownIds {
@@ -99,6 +137,8 @@ impl WellKnownIds {
             string_mk: n.mk_path2("String", "mk"), char_ty: n.mk_path1("Char"),
             char_of_nat: n.mk_path2("Char", "ofNat"), list_ty: n.mk_path1("List"),
             list_nil: n.mk_path2("List", "nil"), list_cons: n.mk_path2("List", "cons"),
+            opt_param: n.mk_path1("optParam"), auto_param: n.mk_path1("autoParam"),
+            out_param: n.mk_path1("outParam"), semi_out_param: n.mk_path1("semiOutParam"),
         }
     }
 }
@@ -119,6 +159,11 @@ pub struct KernelEnv {
     tc_cache: Vec<TcCacheEntry>,
     def_eq_cache: HashMap<u64, u32>,
     const_ty_cache: HashMap<u32, u32>,
+    /// Bodies instantiated at a constant's levels, `(epoch << 32) | result`, keyed on the constant
+    /// node and the body: Lean's `instantiate_value_lparams` cache.
+    inst_cache: HashMap<u64, u64>,
+    /// Closure hashes of base constants, shared between the pinned dependency closures.
+    pub closure_hashes: HashMap<u32, Digest256>,
 }
 
 impl Drop for KernelEnv {
@@ -129,12 +174,12 @@ impl Drop for KernelEnv {
             unit_names, unit_order, base_decl_records: _, unit_decl_records: _,
             cur_lparams, lctx, next_fvar: _, infer_cache_closed, whnf_cache_closed,
             def_eq_cache_closed, cached_str_ty: _, cached_nat_ty: _, infer_unchecked_closed,
-            tc_locals, tc_epoch: _, tc_cache, def_eq_cache, const_ty_cache,
+            tc_locals, tc_epoch: _, tc_cache, def_eq_cache, const_ty_cache, inst_cache, closure_hashes,
         } = self;
         let _ = (
             names, lvls, exprs, decls, decl_order, base_names, base_order, unit_names, unit_order,
             cur_lparams, lctx, infer_cache_closed, whnf_cache_closed, def_eq_cache_closed,
-            infer_unchecked_closed, tc_locals, tc_cache, def_eq_cache, const_ty_cache,
+            infer_unchecked_closed, tc_locals, tc_cache, def_eq_cache, const_ty_cache, inst_cache, closure_hashes,
         );
     }
 }
@@ -158,7 +203,7 @@ impl KernelEnv {
             tc_epoch: 1u32,
             tc_cache: Vec::new(),
             def_eq_cache: HashMap::new(),
-            const_ty_cache: HashMap::new(),
+            closure_hashes: HashMap::new(), const_ty_cache: HashMap::new(), inst_cache: HashMap::new(),
         }
     }
 
@@ -169,6 +214,7 @@ impl KernelEnv {
             let empty = TcCacheEntry { infer_tag: 0u32, infer_val: 0u32, whnf_tag: 0u32, whnf_val: 0u32, is_prop_tag: 0u32 };
             for i in 0usize..self.tc_cache.len() { self.tc_cache[i] = empty; }
             self.def_eq_cache.clear();
+            self.inst_cache.clear();
             self.tc_epoch = 1u32;
         }
     }
@@ -180,11 +226,19 @@ impl KernelEnv {
         self.next_fvar = 0u32;
         self.tc_locals.clear();
         self.bump_tc_epoch();
+        if self.inst_cache.len() > 4096usize { self.inst_cache = HashMap::new(); }
         if self.def_eq_cache.capacity() > 4096usize {
             self.def_eq_cache = HashMap::new();
         } else if self.def_eq_cache.len() > 2048usize {
             self.def_eq_cache.clear();
         }
+    }
+
+    /// Removes a temporary constant, and every type remembered for it.
+    pub fn forget_const(&mut self, nid: u32) with Alloc {
+        let _ = self.decls.remove(&nid);
+        self.const_ty_cache.clear();
+        self.bump_tc_epoch();
     }
 
     pub fn rollback_unit(&mut self) with Alloc {
@@ -411,20 +465,24 @@ impl KernelEnv {
         Result::Ok(())
     }
 
-    pub fn is_nat_lit_or_zero_succ(&mut self, e: u32) -> Option<BigNat> with Alloc + div {
+    /// The value of `e` if its WHNF is a literal, `Nat.zero` or `Nat.succ` of such a value.
+    /// Errors (including an over-limit numeral) propagate: they must not pass as "not a literal".
+    pub fn is_nat_lit_or_zero_succ(&mut self, e: u32) -> Result<Option<BigNat>, String> with Alloc + div {
         let mut cur = e;
         let mut extra: u64 = 0u64;
         loop {
-            let w = match self.whnf(cur) { Result::Ok(v) => self.strip_mdata_fast(v), Result::Err(_) => return Option::None };
+            let cur_w = self.whnf(cur)?;
+            let w = self.strip_mdata_fast(cur_w);
             let (mut tag, mut av): (u8, u32) = (0u8, 0u32);
             match &self.exprs.nodes[w as usize] {
                 ExprNode::LitNat(bn) => {
-                    if extra == 0u64 { return Option::Some(bn.clone()); }
-                    return Option::Some(BigNat::add(bn, &BigNat::from_u64(extra)));
+                    if extra == 0u64 { return Result::Ok(Option::Some(bn.clone())); }
+                    let sum = nat_within_limit(Option::Some(BigNat::add(bn, &BigNat::from_u64(extra))))?;
+                    return Result::Ok(Option::Some(sum));
                 }
                 ExprNode::Const(nid, _) => {
-                    if *nid == self.wk.nat_zero { return Option::Some(BigNat::from_u64(extra)); }
-                    return Option::None;
+                    if *nid == self.wk.nat_zero { return Result::Ok(Option::Some(BigNat::from_u64(extra))); }
+                    return Result::Ok(Option::None);
                 }
                 ExprNode::App(f, a) => {
                     let f0 = self.strip_mdata_fast(*f);
@@ -432,24 +490,50 @@ impl KernelEnv {
                         if *nid == self.wk.nat_succ { tag = 1u8; av = *a; }
                     }
                 }
-                _ => return Option::None,
+                _ => return Result::Ok(Option::None),
             }
             if tag == 1u8 {
                 extra = extra.wrapping_add(1u64);
                 cur = av;
                 continue;
             }
-            return Option::None;
+            return Result::Ok(Option::None);
         }
     }
 
-    fn try_reduce_nat_app(&mut self, cur: u32, fn_e: u32, arity: usize) -> Option<u32> with Alloc + div {
-        if arity < 2usize { return Option::None; }
+    fn is_nat_succ_app(&self, e: u32) -> bool {
+        match &self.exprs.nodes[e as usize] {
+            ExprNode::App(f, _) => match &self.exprs.nodes[self.strip_mdata_fast(*f) as usize] { ExprNode::Const(n, _) => *n == self.wk.nat_succ, _ => false },
+            _ => false,
+        }
+    }
+
+    /// Lean's `reduce_nat` on a closed term inside `lazy_delta_reduction`: a binary operation, or
+    /// `Nat.succ`. Lean's `is_def_eq_offset` runs first and compares predecessors when `other` is
+    /// a successor or nonzero literal, so `Nat.succ` is not evaluated against those.
+    fn try_eval_closed_nat(&mut self, e: u32, other: u32) -> Result<Option<u32>, String> with Alloc + div {
+        if !self.is_nat_succ_app(e) {
+            let (f, arity) = self.get_app_fn_and_arity(e);
+            return self.try_reduce_nat_app(e, f, arity);
+        }
+        let other_is_succ = match &self.exprs.nodes[other as usize] {
+            ExprNode::LitNat(n) => !n.is_zero(),
+            _ => self.is_nat_succ_app(other),
+        };
+        if other_is_succ { return Result::Ok(Option::None); }
+        match self.is_nat_lit_or_zero_succ(e)? {
+            Option::Some(v) => Result::Ok(Option::Some(self.exprs.mk_lit_nat(v))),
+            Option::None => Result::Ok(Option::None),
+        }
+    }
+
+    fn try_reduce_nat_app(&mut self, cur: u32, fn_e: u32, arity: usize) -> Result<Option<u32>, String> with Alloc + div {
+        if arity < 2usize { return Result::Ok(Option::None); }
         let cnid = match &self.exprs.nodes[fn_e as usize] {
             ExprNode::Const(nid, _) => *nid,
-            _ => return Option::None,
+            _ => return Result::Ok(Option::None),
         };
-        if !self.is_nat_op_name(cnid) || cnid == self.wk.nat_succ { return Option::None; }
+        if !self.is_nat_op_name(cnid) || cnid == self.wk.nat_succ { return Result::Ok(Option::None); }
         if arity <= SMALL_APP_CAP {
             let mut buf: [u32; 16] = [0u32; 16];
             self.fill_app_args_small(cur, arity, &mut buf);
@@ -460,52 +544,61 @@ impl KernelEnv {
         }
     }
 
-    fn reduce_nat_op(&mut self, fn_nid: u32, args: &[u32]) -> Option<u32> with Alloc + div {
-        if fn_nid == self.wk.nat_succ {
-            if args.len() != 1usize || !self.has_decl(self.wk.nat_succ) { return Option::None; }
-            let n = match self.is_nat_lit_or_zero_succ(args[0usize]) { Option::Some(v) => v, Option::None => return Option::None };
-            return Option::Some(self.exprs.mk_lit_nat(n.succ()));
-        }
+    fn reduce_nat_op(&mut self, fn_nid: u32, args: &[u32]) -> Result<Option<u32>, String> with Alloc + div {
         let is_nat_bin = fn_nid == self.wk.nat_add || fn_nid == self.wk.nat_sub || fn_nid == self.wk.nat_mul
             || fn_nid == self.wk.nat_div || fn_nid == self.wk.nat_mod || fn_nid == self.wk.nat_pow
             || fn_nid == self.wk.nat_gcd || fn_nid == self.wk.nat_land || fn_nid == self.wk.nat_lor
             || fn_nid == self.wk.nat_xor || fn_nid == self.wk.nat_shl || fn_nid == self.wk.nat_shr;
         let is_bool_bin = fn_nid == self.wk.nat_beq || fn_nid == self.wk.nat_ble;
-        if (!is_nat_bin && !is_bool_bin) || args.len() < 2usize || !self.has_decl(fn_nid) { return Option::None; }
-        let a = match self.is_nat_lit_or_zero_succ(args[0usize]) { Option::Some(v) => v, Option::None => return Option::None };
-        let b = match self.is_nat_lit_or_zero_succ(args[1usize]) { Option::Some(v) => v, Option::None => return Option::None };
+        if (!is_nat_bin && !is_bool_bin) || args.len() < 2usize || !self.has_decl(fn_nid) { return Result::Ok(Option::None); }
+        let a = match self.is_nat_lit_or_zero_succ(args[0usize])? { Option::Some(v) => v, Option::None => return Result::Ok(Option::None) };
+        let b = match self.is_nat_lit_or_zero_succ(args[1usize])? { Option::Some(v) => v, Option::None => return Result::Ok(Option::None) };
         if is_bool_bin {
-            if !self.has_decl(self.wk.bool_true) || !self.has_decl(self.wk.bool_false) { return Option::None; }
+            if !self.has_decl(self.wk.bool_true) || !self.has_decl(self.wk.bool_false) { return Result::Ok(Option::None); }
             let ok = if fn_nid == self.wk.nat_beq { BigNat::eq_bn(&a, &b) } else { BigNat::le_bn(&a, &b) };
             let head = self.exprs.mk_const(&self.lvls, if ok { self.wk.bool_true } else { self.wk.bool_false }, Vec::new());
-            return Option::Some(self.mk_app_range(head, args, 2usize, args.len()));
+            return Result::Ok(Option::Some(self.mk_app_range(head, args, 2usize, args.len())));
         }
-        let res_bn = if fn_nid == self.wk.nat_add { BigNat::add(&a, &b) }
-            else if fn_nid == self.wk.nat_sub { BigNat::sub(&a, &b) }
-            else if fn_nid == self.wk.nat_mul { BigNat::mul(&a, &b) }
-            else if fn_nid == self.wk.nat_div { BigNat::div(&a, &b) }
-            else if fn_nid == self.wk.nat_mod { BigNat::rem(&a, &b) }
-            else if fn_nid == self.wk.nat_gcd { BigNat::gcd(&a, &b) }
-            else if fn_nid == self.wk.nat_land { BigNat::land(&a, &b) }
-            else if fn_nid == self.wk.nat_lor { BigNat::lor(&a, &b) }
-            else if fn_nid == self.wk.nat_xor { BigNat::lxor(&a, &b) }
-            else if fn_nid == self.wk.nat_shr { BigNat::shr(&a, &b) }
+        let res_bn = match self.eval_nat_bin(fn_nid, &a, &b)? { Option::Some(v) => v, Option::None => return Result::Ok(Option::None) };
+        let lit = self.exprs.mk_lit_nat(res_bn);
+        Result::Ok(Option::Some(self.mk_app_range(lit, args, 2usize, args.len())))
+    }
+
+    /// An accelerated `Nat` operation under Lean 4.35's size policy: `Err` where Lean refuses,
+    /// `None` for an operation the kernel does not compute.
+    fn eval_nat_bin(&self, fn_nid: u32, a: &BigNat, b: &BigNat) -> Result<Option<BigNat>, String> with Alloc + div {
+        let r = if fn_nid == self.wk.nat_add { nat_within_limit(Option::Some(BigNat::add(a, b)))? }
+            else if fn_nid == self.wk.nat_sub { BigNat::sub(a, b) }
+            else if fn_nid == self.wk.nat_mul { nat_within_limit(BigNat::mul(a, b))? }
+            else if fn_nid == self.wk.nat_div { nat_within_limit(BigNat::div(a, b))? }
+            else if fn_nid == self.wk.nat_mod { nat_within_limit(BigNat::rem(a, b))? }
+            else if fn_nid == self.wk.nat_gcd { nat_within_limit(BigNat::gcd(a, b))? }
+            else if fn_nid == self.wk.nat_land { BigNat::land(a, b) }
+            else if fn_nid == self.wk.nat_lor { BigNat::lor(a, b) }
+            else if fn_nid == self.wk.nat_xor { BigNat::lxor(a, b) }
+            else if fn_nid == self.wk.nat_shr { BigNat::shr(a, b) }
             else if fn_nid == self.wk.nat_shl {
                 if !a.is_zero() {
-                    match b.to_u64_opt() { Option::Some(v) => if v > MAX_NAT_ACCEL_SHIFT { return Option::None; } Option::None => return Option::None }
+                    let k = nat_count_arg(b)?;
+                    check_nat_size(nat_size_bytes(a) + k / 8u64 + 1u64)?;
                 }
-                BigNat::shl(&a, &b)
+                nat_within_limit(BigNat::shl(a, b))?
+            } else if fn_nid == self.wk.nat_pow {
+                let k = nat_count_arg(b)?;
+                let base_le_one = a.limbs.len() == 0usize || (a.limbs.len() == 1usize && a.limbs[0usize] <= 1u32);
+                if !base_le_one && k != 0u64 && nat_size_bytes(a) > NAT_MAX_SIZE_BYTES / k {
+                    return Result::Err(String::from_str("natSizeExceeded"));
+                }
+                // `2 ^ k` is a shift; other bases multiply, so they carry our own budget.
+                let base_is_two = a.limbs.len() == 1usize && a.limbs[0usize] == 2u32;
+                if !base_le_one && !base_is_two && (bignat_bit_len(a) - 1u64) * k >= MAX_NAT_ACCEL_POW_BITS {
+                    return Result::Err(String::from_str("natPowBudgetExceeded"));
+                }
+                nat_within_limit(BigNat::pow(a, b))?
             } else {
-                if !b.is_zero() && !a.is_zero() && !(a.limbs.len() == 1usize && a.limbs[0usize] == 1u32) {
-                    let exp_u = match b.to_u64_opt() { Option::Some(v) => v, Option::None => return Option::None };
-                    if a.limbs.len() == 1usize && a.limbs[0usize] == 2u32 {
-                        if exp_u > MAX_NAT_ACCEL_SHIFT { return Option::None; }
-                    } else if exp_u > MAX_NAT_ACCEL_POW_BITS || bignat_bit_len(&a) * exp_u > MAX_NAT_ACCEL_POW_BITS { return Option::None; }
-                }
-                BigNat::pow(&a, &b)
+                return Result::Ok(Option::None);
             };
-        let lit = self.exprs.mk_lit_nat(res_bn);
-        Option::Some(self.mk_app_range(lit, args, 2usize, args.len()))
+        Result::Ok(Option::Some(r))
     }
 
     pub fn expand_str_lit(&mut self, s: &str) -> u32 with Alloc {
@@ -546,20 +639,25 @@ impl KernelEnv {
 
     // ---- Section 3: Reduction (`whnf_core` & `whnf`) ------------------------------------------------
 
-    fn reduce_proj(&mut self, ty_nm: u32, idx: u32, struct_e: u32, cheap_proj: bool) -> Result<Option<u32>, String> with Alloc + div {
-        let mut s = self.exprs.strip_mdata(if cheap_proj { self.whnf_core(struct_e, true, true)? } else { self.whnf(struct_e)? });
+    fn reduce_proj(&mut self, ty_nm: u32, idx: u32, struct_e: u32, cheap_rec: bool, cheap_proj: bool) -> Result<Option<u32>, String> with Alloc + div {
+        let mut s = self.exprs.strip_mdata(if cheap_proj { self.whnf_core(struct_e, cheap_rec, true)? } else { self.whnf(struct_e)? });
         if let Option::Some(exp) = self.try_expand_str_lit(s) {
-            s = self.exprs.strip_mdata(if cheap_proj { self.whnf_core(exp, true, true)? } else { self.whnf(exp)? });
+            s = self.exprs.strip_mdata(if cheap_proj { self.whnf_core(exp, cheap_rec, true)? } else { self.whnf(exp)? });
         }
+        Result::Ok(self.ctor_field(ty_nm, idx, s))
+    }
+
+    /// Field `idx` of `s`, if `s` is a saturated enough constructor application of `ty_nm`.
+    fn ctor_field(&mut self, ty_nm: u32, idx: u32, s: u32) -> Option<u32> with Alloc + div {
         let (fn_e, args) = self.exprs.get_app_fn_args(s);
-        let ctor_nid = match &self.exprs.nodes[fn_e as usize] { ExprNode::Const(nid, _) => *nid, _ => return Result::Ok(Option::None) };
+        let ctor_nid = match &self.exprs.nodes[fn_e as usize] { ExprNode::Const(nid, _) => *nid, _ => return Option::None };
         let (induct, num_params, num_fields) = match self.decls.get(&ctor_nid) {
             Option::Some(ConstantInfo::Ctor(cv)) => (cv.induct, cv.num_params, cv.num_fields),
-            _ => return Result::Ok(Option::None),
+            _ => return Option::None,
         };
-        if induct != ty_nm || idx >= num_fields { return Result::Ok(Option::None); }
+        if induct != ty_nm || idx >= num_fields { return Option::None; }
         let pos = (num_params + idx) as usize;
-        Result::Ok(if pos < args.len() { Option::Some(args[pos]) } else { Option::None })
+        if pos < args.len() { Option::Some(args[pos]) } else { Option::None }
     }
 
     fn reduce_quot(&mut self, fn_nid: u32, args: &[u32]) -> Result<Option<u32>, String> with Alloc + div {
@@ -578,8 +676,20 @@ impl KernelEnv {
         Result::Ok(Option::Some(self.mk_app_range(applied, args, major_idx + 1usize, args.len())))
     }
 
+    /// `expr` with the level parameters of `decl_nid`, the constant `fn_e` names, replaced by the
+    /// levels of `fn_e`.
     fn inst_expr_with_const_levels(&mut self, expr: u32, decl_nid: u32, fn_e: u32) -> u32 with Alloc + div {
         if !self.exprs.meta[expr as usize].has_lvl_param { return expr; }
+        let (key, ep) = (pack_pair(fn_e, expr), self.tc_epoch as u64);
+        if let Option::Some(v) = self.inst_cache.get(&key) {
+            if (*v >> 32u32) == ep { return u32::truncate(*v); }
+        }
+        let res = self.instantiate_const_levels(expr, decl_nid, fn_e);
+        let _ = self.inst_cache.insert(key, (ep << 32u32) | (res as u64));
+        res
+    }
+
+    fn instantiate_const_levels(&mut self, expr: u32, decl_nid: u32, fn_e: u32) -> u32 with Alloc + div {
         let u_len = match &self.exprs.nodes[fn_e as usize] {
             ExprNode::Const(_, us) => us.len(),
             _ => return expr,
@@ -658,6 +768,10 @@ impl KernelEnv {
         let _ = is_k;
 
         let mut mw = self.strip_mdata_fast(if cheap_rec { self.whnf_core(major, true, true)? } else { self.whnf(major)? });
+        // Lean's `whnf` evaluates `Nat.succ` over a literal, refusing a result past the size limit.
+        if !cheap_rec && self.is_nat_succ_app(mw) {
+            if let Option::Some(v) = self.is_nat_lit_or_zero_succ(mw)? { mw = self.exprs.mk_lit_nat(v); }
+        }
         let mut lit_nat: Option<BigNat> = Option::None;
         if let ExprNode::LitNat(bn) = &self.exprs.nodes[mw as usize] { lit_nat = Option::Some(bn.clone()); }
         let (ctor_nid, major_args): (u32, Vec<u32>) = if let Option::Some(bn) = lit_nat {
@@ -668,8 +782,11 @@ impl KernelEnv {
                 (self.wk.nat_succ, v)
             }
         } else {
+            // Lean's order: a string literal expands; anything else may be structure-eta expanded.
             if let Option::Some(exp) = self.try_expand_str_lit(mw) {
                 mw = self.strip_mdata_fast(if cheap_rec { self.whnf_core(exp, true, true)? } else { self.whnf(exp)? });
+            } else if let Option::Some(induct) = self.rec_major_induct(rec_nid, major_idx) {
+                if let Option::Some(x) = self.to_ctor_when_structure(induct, mw, cheap_rec)? { mw = x; }
             }
             let (m_fn, m_args) = self.exprs.get_app_fn_args(mw);
             match &self.exprs.nodes[m_fn as usize] { ExprNode::Const(nid, _) => (*nid, m_args), _ => return Result::Ok(Option::None) }
@@ -687,10 +804,55 @@ impl KernelEnv {
         Result::Ok(Option::Some(self.mk_app_range(r2, args, major_idx + 1usize, args.len())))
     }
 
+    /// Lean's `get_major_induct`: the head of the major premise's domain in the recursor type.
+    /// For nested and mutual recursors this is not `all[0]`.
+    fn rec_major_induct(&self, rec_nid: u32, major_idx: usize) -> Option<u32> {
+        let mut t = match self.decls.get(&rec_nid) { Option::Some(ConstantInfo::Rec(rv)) => rv.ty, _ => return Option::None };
+        for _ in 0usize..major_idx {
+            match &self.exprs.nodes[self.strip_mdata_fast(t) as usize] { ExprNode::ForallE(_, _, b, _) => t = *b, _ => return Option::None }
+        }
+        let dom = match &self.exprs.nodes[self.strip_mdata_fast(t) as usize] { ExprNode::ForallE(_, d, _, _) => *d, _ => return Option::None };
+        match &self.exprs.nodes[self.get_app_fn(dom) as usize] { ExprNode::Const(n, _) => Option::Some(*n), _ => Option::None }
+    }
+
+    /// Lean's `to_cnstr_when_structure`: a major premise `e` that is not a constructor application,
+    /// of a non-recursive structure outside `Prop`, reduces as `mk params e.0 .. e.(n-1)`.
+    fn to_ctor_when_structure(&mut self, ind_nid: u32, e: u32, cheap_rec: bool) -> Result<Option<u32>, String> with Alloc + div {
+        let ctor_nid = match self.decls.get(&ind_nid) {
+            Option::Some(ConstantInfo::Induct(iv)) => if iv.ctors.len() == 1usize && iv.num_indices == 0u32 && !iv.is_rec { iv.ctors[0usize] } else { return Result::Ok(Option::None) },
+            _ => return Result::Ok(Option::None),
+        };
+        let head = self.get_app_fn(e);
+        if let ExprNode::Const(n, _) = &self.exprs.nodes[head as usize] {
+            if let Option::Some(ConstantInfo::Ctor(_)) = self.decls.get(n) { return Result::Ok(Option::None); }
+        }
+        let (num_params, num_fields) = match self.decls.get(&ctor_nid) {
+            Option::Some(ConstantInfo::Ctor(cv)) => (cv.num_params as usize, cv.num_fields),
+            _ => return Result::Ok(Option::None),
+        };
+        let ty = self.infer_type(e, false)?;
+        let ty_w = self.strip_mdata_fast(if cheap_rec { self.whnf_core(ty, true, true)? } else { self.whnf(ty)? });
+        let (ty_fn, ty_args) = self.exprs.get_app_fn_args(ty_w);
+        let lvls = match &self.exprs.nodes[ty_fn as usize] {
+            ExprNode::Const(n, us) => if *n == ind_nid { us.clone() } else { return Result::Ok(Option::None) },
+            _ => return Result::Ok(Option::None),
+        };
+        if ty_args.len() < num_params || self.is_prop(ty_w)? { return Result::Ok(Option::None); }
+        let ctor_head = self.exprs.mk_const(&self.lvls, ctor_nid, lvls);
+        let mut app = self.mk_app_range(ctor_head, ty_args.as_slice(), 0usize, num_params);
+        for k in 0u32..num_fields {
+            let field = self.exprs.mk_proj(ind_nid, k, e);
+            app = self.exprs.mk_app(app, field);
+        }
+        Result::Ok(Option::Some(app))
+    }
+
+    /// Unfolds a definition or, as Lean's `has_value`, a theorem.
     fn try_unfold_defn(&mut self, fn_e: u32) -> Option<u32> with Alloc + div {
         let (nid, u_len) = match &self.exprs.nodes[fn_e as usize] { ExprNode::Const(n, us) => (*n, us.len()), _ => return Option::None };
         let val = match self.decls.get(&nid) {
             Option::Some(ConstantInfo::Defn(dv)) => if u_len == dv.level_params.len() { dv.value } else { return Option::None },
+            Option::Some(ConstantInfo::Thm(tv)) => if u_len == tv.level_params.len() { tv.value } else { return Option::None },
             _ => return Option::None,
         };
         if u_len == 0usize || !self.exprs.meta[val as usize].has_lvl_param {
@@ -748,7 +910,7 @@ impl KernelEnv {
                 cur = self.exprs.instantiate_rev(&self.lvls, cur, subst.as_slice());
                 continue;
             } else if tag == 3u8 {
-                match self.reduce_proj(a, b, c, cheap_proj)? { Option::Some(r) => { cur = r; continue; } Option::None => return Result::Ok(cur) }
+                match self.reduce_proj(a, b, c, cheap_rec, cheap_proj)? { Option::Some(r) => { cur = r; continue; } Option::None => return Result::Ok(cur) }
             } else {
                 let (fn_e, arity) = self.get_app_fn_and_arity(cur);
                 let (mut hk, mut cnid, mut fvid): (u8, u32, u32) = (0u8, 0u32, 0u32);
@@ -839,7 +1001,7 @@ impl KernelEnv {
             }
             ExprNode::Const(nid, _) => {
                 match self.decls.get(nid) {
-                    Option::Some(ConstantInfo::Defn(_)) => {}
+                    Option::Some(ConstantInfo::Defn(_)) | Option::Some(ConstantInfo::Thm(_)) => {}
                     _ => return Result::Ok(cur0),
                 }
             }
@@ -858,7 +1020,7 @@ impl KernelEnv {
         loop {
             cur = self.whnf_core(cur, false, false)?;
             let (fn_e, arity) = self.get_app_fn_and_arity(cur);
-            if let Option::Some(r) = self.try_reduce_nat_app(cur, fn_e, arity) {
+            if let Option::Some(r) = self.try_reduce_nat_app(cur, fn_e, arity)? {
                 cur = r;
                 continue;
             }
@@ -895,6 +1057,8 @@ impl KernelEnv {
         match &self.exprs.nodes[cur as usize] {
             ExprNode::Const(nid, us) => match self.decls.get(nid) {
                 Option::Some(ConstantInfo::Defn(dv)) => if us.len() == dv.level_params.len() { Option::Some((*nid, hint_rank(dv.hints))) } else { Option::None },
+                // Lean gives a theorem the opaque hint: it unfolds after any definition.
+                Option::Some(ConstantInfo::Thm(tv)) => if us.len() == tv.level_params.len() { Option::Some((*nid, 0u64)) } else { Option::None },
                 _ => Option::None,
             },
             _ => Option::None,
@@ -903,8 +1067,8 @@ impl KernelEnv {
 
     fn unfold_and_whnf_core(&mut self, e: u32) -> Result<u32, String> with Alloc + div {
         let (fn_e, arity) = self.get_app_fn_and_arity(e);
-        if let Option::Some(r) = self.try_reduce_nat_app(e, fn_e, arity) {
-            return self.whnf_core(r, false, false);
+        if let Option::Some(r) = self.try_reduce_nat_app(e, fn_e, arity)? {
+            return self.whnf_core(r, false, true);
         }
         match self.try_unfold_defn(fn_e) {
             Option::Some(unfolded) => {
@@ -918,7 +1082,7 @@ impl KernelEnv {
                     let (_, args) = self.exprs.get_app_fn_args(e);
                     self.exprs.mk_app_n(unfolded, args.as_slice())
                 };
-                self.whnf_core(app, false, false)
+                self.whnf_core(app, false, true)
             }
             Option::None => Result::Ok(e),
         }
@@ -1072,7 +1236,7 @@ impl KernelEnv {
         Option::Some(self.levels_eq(u1.as_slice(), u2.as_slice()))
     }
 
-    fn is_def_eq_app(&mut self, t: u32, s: u32) -> Result<bool, String> with Alloc + div {
+    fn is_def_eq_app(&mut self, t: u32, s: u32, last_first: bool) -> Result<bool, String> with Alloc + div {
         let ((f1, n1), (f2, n2)) = (self.get_app_fn_and_arity(t), self.get_app_fn_and_arity(s));
         if n1 != n2 { return Result::Ok(false); }
         let head_eq = match self.is_def_eq_const_heads(f1, f2) { Option::Some(b) => b, Option::None => self.is_def_eq(f1, f2)? };
@@ -1081,12 +1245,63 @@ impl KernelEnv {
             let (mut b1, mut b2): ([u32; 16], [u32; 16]) = ([0u32; 16], [0u32; 16]);
             self.fill_app_args_small(t, n1, &mut b1);
             self.fill_app_args_small(s, n2, &mut b2);
-            for i in 0usize..n1 { if !self.is_def_eq(b1[i], b2[i])? { return Result::Ok(false); } }
+            for i in 0usize..n1 {
+                let j = if last_first { n1 - 1usize - i } else { i };
+                if !self.is_def_eq(b1[j], b2[j])? { return Result::Ok(false); }
+            }
             return Result::Ok(true);
         }
         let ((_, a1), (_, a2)) = (self.exprs.get_app_fn_args(t), self.exprs.get_app_fn_args(s));
-        for i in 0usize..a1.len() { if !self.is_def_eq(a1[i], a2[i])? { return Result::Ok(false); } }
+        for i in 0usize..a1.len() {
+            let j = if last_first { a1.len() - 1usize - i } else { i };
+            if !self.is_def_eq(a1[j], a2[j])? { return Result::Ok(false); }
+        }
         Result::Ok(true)
+    }
+
+    /// Lean's argument shortcut in `lazy_delta_reduction_step` for two applications of one
+    /// regular definition: the levels, then the arguments from the last one back. The order matters:
+    /// the first pair to differ ends the comparison, and another pair may be one Lean refuses.
+    fn try_same_head_args(&mut self, t: u32, s: u32) -> Result<bool, String> with Alloc + div {
+        let ((f1, n1), (f2, n2)) = (self.get_app_fn_and_arity(t), self.get_app_fn_and_arity(s));
+        if n1 == 0usize || n2 == 0usize { return Result::Ok(false); }
+        let heads = match self.is_def_eq_const_heads(f1, f2) { Option::Some(b) => b, Option::None => false };
+        if !heads { return Result::Ok(false); }
+        let ((_, a1), (_, a2)) = (self.exprs.get_app_fn_args(t), self.exprs.get_app_fn_args(s));
+        let mut k = 0usize;
+        while k < n1 && k < n2 decreases n1 - k {
+            if !self.is_def_eq(a1[n1 - 1usize - k], a2[n2 - 1usize - k])? { return Result::Ok(false); }
+            k += 1usize;
+        }
+        Result::Ok(n1 == n2)
+    }
+
+    /// The `reduce_nat` step of Lean's `lazy_delta_reduction` on closed `t` and `s`. Lean has
+    /// compared them structurally by then, so equal terms are equal whatever they would evaluate to.
+    fn def_eq_closed_nat(&mut self, t: u32, s: u32) -> Result<Option<bool>, String> with Alloc + div {
+        let err = match self.try_eval_closed_nat(t, s) {
+            Result::Ok(Option::Some(v)) => return Result::Ok(Option::Some(self.is_def_eq(v, s)?)),
+            Result::Ok(Option::None) => match self.try_eval_closed_nat(s, t) {
+                Result::Ok(Option::Some(v)) => return Result::Ok(Option::Some(self.is_def_eq(t, v)?)),
+                Result::Ok(Option::None) => return Result::Ok(Option::None),
+                Result::Err(err) => err,
+            },
+            Result::Err(err) => err,
+        };
+        if is_nat_refusal(&err) && self.exprs.expr_eqv(&mut self.lvls, t, s) { return Result::Ok(Option::Some(true)); }
+        Result::Err(err)
+    }
+
+    /// Lean's `try_eta_expansion_core`: `lam` against `fun y => other y`, only where `other` is a
+    /// function, over the domain of `other`'s type.
+    fn try_eta_expansion(&mut self, lam: u32, other: u32) -> Result<bool, String> with Alloc + div {
+        let ty = self.infer_type(other, false)?;
+        let w = self.strip_mdata_fast(self.whnf(ty)?);
+        let (nm, dom, bi) = match &self.exprs.nodes[w as usize] { ExprNode::ForallE(nm, d, _, bi) => (*nm, *d, *bi), _ => return Result::Ok(false) };
+        let b0 = self.exprs.mk_bvar(0u32);
+        let body = self.exprs.mk_app(other, b0);
+        let expanded = self.exprs.mk_lam(nm, dom, body, bi);
+        self.is_def_eq(lam, expanded)
     }
 
     fn is_def_eq_struct_eta(&mut self, t: u32, s: u32) -> Result<bool, String> with Alloc + div {
@@ -1134,6 +1349,73 @@ impl KernelEnv {
         Result::Ok(Option::None)
     }
 
+    /// `whnf_core` of a projection, applied or not, if that makes progress.
+    fn unfold_proj_app(&mut self, e: u32) -> Result<Option<u32>, String> with Alloc + div {
+        let f = self.get_app_fn(e);
+        let is_proj = match &self.exprs.nodes[f as usize] { ExprNode::Proj(_, _, _) => true, _ => false };
+        if !is_proj { return Result::Ok(Option::None); }
+        let r = self.whnf_core(e, false, false)?;
+        Result::Ok(if r == e { Option::None } else { Option::Some(r) })
+    }
+
+    /// Lean's `lazy_delta_reduction_step`: 0 when neither side unfolds, 1 when the results are
+    /// equal, 2 when they differ, 3 to go on.
+    fn lazy_delta_step(&mut self, tn: &mut u32, sn: &mut u32) -> Result<u8, String> with Alloc + div {
+        match (self.is_delta(*tn), self.is_delta(*sn)) {
+            (Option::None, Option::None) => return Result::Ok(0u8),
+            (Option::Some((tid, _)), Option::None) => {
+                let lit = if tid == self.wk.string_of_list || tid == self.wk.string_mk { self.try_expand_str_lit(*sn) } else { Option::None };
+                match lit {
+                    Option::Some(exp) => { *sn = exp; }
+                    Option::None => match self.unfold_proj_app(*sn)? {
+                        Option::Some(r) => { *sn = r; }
+                        Option::None => { *tn = self.unfold_and_whnf_core(*tn)?; }
+                    },
+                }
+            }
+            (Option::None, Option::Some((sid, _))) => {
+                let lit = if sid == self.wk.string_of_list || sid == self.wk.string_mk { self.try_expand_str_lit(*tn) } else { Option::None };
+                match lit {
+                    Option::Some(exp) => { *tn = exp; }
+                    Option::None => match self.unfold_proj_app(*tn)? {
+                        Option::Some(r) => { *tn = r; }
+                        Option::None => { *sn = self.unfold_and_whnf_core(*sn)?; }
+                    },
+                }
+            }
+            (Option::Some((tid, th)), Option::Some((sid, sh))) => {
+                if tid == sid {
+                    // Only a regular definition: an abbreviation or an opaque one unfolds at once.
+                    let regular = th != 0u64 && th != 0xffff_ffff_ffff_ffffu64;
+                    if regular && self.try_same_head_args(*tn, *sn)? { return Result::Ok(1u8); }
+                    *tn = self.unfold_and_whnf_core(*tn)?; *sn = self.unfold_and_whnf_core(*sn)?;
+                } else if th > sh { *tn = self.unfold_and_whnf_core(*tn)?; }
+                else if sh > th { *sn = self.unfold_and_whnf_core(*sn)?; }
+                else { *tn = self.unfold_and_whnf_core(*tn)?; *sn = self.unfold_and_whnf_core(*sn)?; }
+            }
+        }
+        *tn = self.strip_mdata_fast(*tn); *sn = self.strip_mdata_fast(*sn);
+        if *tn == *sn { return Result::Ok(1u8); }
+        Result::Ok(match self.try_quick_same_atom(*tn, *sn) { Option::Some(b) => if b { 1u8 } else { 2u8 }, Option::None => 3u8 })
+    }
+
+    /// Lean's `lazy_delta_proj_reduction`: two projections of one field compare their structures,
+    /// arguments before unfolding, and only then the fields.
+    fn lazy_delta_proj(&mut self, ty_nm: u32, idx: u32, t: u32, s: u32) -> Result<bool, String> with Alloc + div {
+        let (mut tn, mut sn) = (t, s);
+        loop {
+            match self.lazy_delta_step(&mut tn, &mut sn)? {
+                1u8 => return Result::Ok(true),
+                3u8 => {}
+                _ => break,
+            }
+        }
+        if let Option::Some(a) = self.ctor_field(ty_nm, idx, tn) {
+            if let Option::Some(b) = self.ctor_field(ty_nm, idx, sn) { return self.is_def_eq_core(a, b); }
+        }
+        self.is_def_eq_core(tn, sn)
+    }
+
     fn is_def_eq_core(&mut self, t: u32, s: u32) -> Result<bool, String> with Alloc + div {
         if let Option::Some(r) = self.try_quick_same_atom(t, s) { return Result::Ok(r); }
         match (&self.exprs.nodes[t as usize], &self.exprs.nodes[s as usize]) {
@@ -1149,61 +1431,49 @@ impl KernelEnv {
             if self.is_prop(ty_t)? { let ty_s = self.infer_type(s, false)?; return self.is_def_eq(ty_t, ty_s); }
         }
 
-        let (mut tn, mut sn) = (self.whnf_core(t, false, false)?, self.whnf_core(s, false, false)?);
+        let (mut tn, mut sn) = (self.whnf_core(t, false, true)?, self.whnf_core(s, false, true)?);
         loop {
             tn = self.strip_mdata_fast(tn); sn = self.strip_mdata_fast(sn);
             if tn == sn { return Result::Ok(true); }
             if let Option::Some(r) = self.try_quick_same_atom(tn, sn) { return Result::Ok(r); }
-            match (self.is_delta(tn), self.is_delta(sn)) {
-                (Option::None, Option::None) => break,
-                (Option::Some((tid, _)), Option::None) => {
-                    if (tid == self.wk.string_of_list || tid == self.wk.string_mk) {
-                        if let Option::Some(exp) = self.try_expand_str_lit(sn) { sn = exp; continue; }
-                    }
-                    tn = self.unfold_and_whnf_core(tn)?;
-                }
-                (Option::None, Option::Some((sid, _))) => {
-                    if (sid == self.wk.string_of_list || sid == self.wk.string_mk) {
-                        if let Option::Some(exp) = self.try_expand_str_lit(tn) { tn = exp; continue; }
-                    }
-                    sn = self.unfold_and_whnf_core(sn)?;
-                }
-                (Option::Some((tid, th)), Option::Some((sid, sh))) => {
-                    if tid == sid {
-                        if self.is_def_eq_app(tn, sn)? { return Result::Ok(true); }
-                        tn = self.unfold_and_whnf_core(tn)?; sn = self.unfold_and_whnf_core(sn)?;
-                    } else if th > sh { tn = self.unfold_and_whnf_core(tn)?; }
-                    else if sh > th { sn = self.unfold_and_whnf_core(sn)?; }
-                    else { tn = self.unfold_and_whnf_core(tn)?; sn = self.unfold_and_whnf_core(sn)?; }
-                }
+            // As Lean's `lazy_delta_reduction`: closed `Nat` operations evaluate before any
+            // congruence shortcut, so an over-limit operation is refused here too.
+            if !self.exprs.meta[tn as usize].has_fvar && !self.exprs.meta[sn as usize].has_fvar {
+                if let Option::Some(r) = self.def_eq_closed_nat(tn, sn)? { return Result::Ok(r); }
+            }
+            match self.lazy_delta_step(&mut tn, &mut sn)? {
+                0u8 => break,
+                1u8 => return Result::Ok(true),
+                _ => {}
             }
         }
 
         if tn == sn { return Result::Ok(true); }
         if let Option::Some(r) = self.try_quick_same_atom(tn, sn) { return Result::Ok(r); }
-        let (mut kp, mut p1, mut p2, mut p3) = (0u8, 0u32, 0u32, 0u32);
+        let (mut same_field, mut ty_nm, mut idx, mut s1, mut s2) = (false, 0u32, 0u32, 0u32, 0u32);
+        if let ExprNode::Proj(t1, i1, x1) = &self.exprs.nodes[tn as usize] {
+            if let ExprNode::Proj(t2, i2, x2) = &self.exprs.nodes[sn as usize] {
+                if *t1 == *t2 && *i1 == *i2 { same_field = true; ty_nm = *t1; idx = *i1; s1 = *x1; s2 = *x2; }
+            }
+        }
+        if same_field && self.lazy_delta_proj(ty_nm, idx, s1, s2)? { return Result::Ok(true); }
+        let (tnn, snn) = (self.whnf_core(tn, false, false)?, self.whnf_core(sn, false, false)?);
+        if tnn != tn || snn != sn { return self.is_def_eq_core(tnn, snn); }
+        let (mut kp, mut p1, mut p3) = (0u8, 0u32, 0u32);
         match (&self.exprs.nodes[tn as usize], &self.exprs.nodes[sn as usize]) {
             (ExprNode::ForallE(_, _, _, _), ExprNode::ForallE(_, _, _, _)) => kp = 1u8,
             (ExprNode::Lam(_, _, _, _), ExprNode::Lam(_, _, _, _)) => kp = 2u8,
             (ExprNode::Const(_, _), ExprNode::Const(_, _)) => kp = 3u8,
             (ExprNode::App(_, _), ExprNode::App(_, _)) => kp = 4u8,
-            (ExprNode::Proj(t1, i1, s1), ExprNode::Proj(t2, i2, s2)) => if *t1 == *t2 && *i1 == *i2 { kp = 5u8; p1 = *s1; p2 = *s2; },
-            (ExprNode::Lam(_, dom, body, _), _) => { kp = 6u8; p1 = *dom; p2 = *body; p3 = sn; }
-            (_, ExprNode::Lam(_, dom, body, _)) => { kp = 6u8; p1 = *dom; p2 = *body; p3 = tn; }
+            (ExprNode::Lam(_, _, _, _), _) => { kp = 6u8; p1 = tn; p3 = sn; }
+            (_, ExprNode::Lam(_, _, _, _)) => { kp = 6u8; p1 = sn; p3 = tn; }
             _ => {}
         }
         if kp == 1u8 { return self.is_def_eq_binding(tn, sn, true); }
         if kp == 2u8 { return self.is_def_eq_binding(tn, sn, false); }
         if kp == 3u8 { if let Option::Some(true) = self.is_def_eq_const_heads(tn, sn) { return Result::Ok(true); } }
-        else if kp == 4u8 { if self.is_def_eq_app(tn, sn)? { return Result::Ok(true); } }
-        else if kp == 5u8 { if self.is_def_eq(p1, p2)? { return Result::Ok(true); } }
-        else if kp == 6u8 {
-            let (fv, fid) = self.push_tc_local(p1, Option::None);
-            let (lhs, rhs) = (self.exprs.instantiate1(&self.lvls, p2, fv), self.exprs.mk_app(p3, fv));
-            let r = self.is_def_eq(lhs, rhs);
-            self.pop_tc_local(fid);
-            return r;
-        }
+        else if kp == 4u8 { if self.is_def_eq_app(tn, sn, false)? { return Result::Ok(true); } }
+        else if kp == 6u8 { if self.try_eta_expansion(p1, p3)? { return Result::Ok(true); } }
         if let Option::Some(r) = self.is_def_eq_nat_lit_ctor(tn, sn)? { return Result::Ok(r); }
         if let Option::Some(r) = self.is_def_eq_nat_lit_ctor(sn, tn)? { return Result::Ok(r); }
         if let Option::Some(exp) = self.try_expand_str_lit(tn) { return self.is_def_eq(exp, sn); }
@@ -1405,7 +1675,9 @@ impl KernelEnv {
         if ind_nid != ty_nm { return Result::Err(String::from_str("invalidProj")); }
         let (num_params, ctor_nid) = match self.decls.get(&ty_nm) {
             Option::Some(ConstantInfo::Induct(iv)) => {
-                if iv.ctors.len() != 1usize || iv.num_indices != 0u32 || iv.is_rec || args.len() != (iv.num_params as usize) {
+                // Lean's `infer_proj` asks for one constructor and a fully applied type. Recursion
+                // and indices rule out structure eta, not projections.
+                if iv.ctors.len() != 1usize || args.len() != (iv.num_params as usize) + (iv.num_indices as usize) {
                     return Result::Err(String::from_str("invalidProj"));
                 }
                 (iv.num_params, iv.ctors[0usize])

@@ -208,9 +208,13 @@ pub fn min_by_key<T, K: Ord, effect E, F: Fn(&T) -> K with E>(
     }
     exits f.exits(&a) || f.exits(&b)
 {
-    let ka = f(&a);
-    let kb = f(&b);
-    if ka <= kb { a } else { b }
+    // The keys, which may borrow `a` and `b`, are dropped before either is moved out.
+    let first = {
+        let ka = f(&a);
+        let kb = f(&b);
+        ka <= kb
+    };
+    if first { a } else { b }
 }
 
 /// Returns the element of `(a, b)` with the larger extracted key `f(&x)`.
@@ -226,9 +230,13 @@ pub fn max_by_key<T, K: Ord, effect E, F: Fn(&T) -> K with E>(
     }
     exits f.exits(&a) || f.exits(&b)
 {
-    let ka = f(&a);
-    let kb = f(&b);
-    if ka <= kb { b } else { a }
+    // The keys, which may borrow `a` and `b`, are dropped before either is moved out.
+    let second = {
+        let ka = f(&a);
+        let kb = f(&b);
+        ka <= kb
+    };
+    if second { b } else { a }
 }
 
 // ---- Total-order and min/max/clamp laws -------------------------------------------------------------

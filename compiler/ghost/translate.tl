@@ -934,7 +934,7 @@ fn collect_pat_locals(hir: &HirArena, pat_id: HirPatId, out: &mut Vec<HirLocalId
         HirPatKind::Wild
         | HirPatKind::LitInt { .. }
         | HirPatKind::LitBool(_)
-        | HirPatKind::LitChar(_)
+        | HirPatKind::LitChar(_) | HirPatKind::Range { .. }
         | HirPatKind::Error => {}
     }
 }

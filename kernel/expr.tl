@@ -7,6 +7,9 @@
 
 use crate::bignat::BigNat;
 use crate::level::{LVL_ZERO, LevelArena, LevelNode};
+use crate::pins::{
+    kernel_name_len, kernel_name_seg_is_num, kernel_name_seg_is_str, pin_def_hash, pin_kernel_name,
+};
 use lang::bool::bool;
 use lang::char::char;
 use lang::copy::Copy;
@@ -26,7 +29,7 @@ use std::cmp::View;
 use std::str::validate_utf8;
 use tcb::checker::precheck::sha256_bytes;
 use tcb::spec::prims::{
-    Digest256, KernelName, NameSeg, WELL_KNOWN_COUNT, bytes_eq, digest256_eq, well_known_at,
+    Digest256, KernelName, WELL_KNOWN_COUNT, bytes_eq, digest256_eq, well_known_at,
     well_known_entry,
 };
 
@@ -122,15 +125,15 @@ impl NameArena {
         ensures r <==> (id == nid_propext || id == nid_quot_sound)
     { if id == nid_propext || id == nid_quot_sound { true } else { false } }
     pub fn matches_kernel_name(&self, id: u32, target: &KernelName) -> bool {
-        let (mut rem, mut cur) = (target.len as usize, id);
+        let (mut rem, mut cur) = (kernel_name_len(target) as usize, id);
         if rem == 0usize || rem > 4usize || (cur as usize) >= self.nodes.len() { return false; }
         while rem > 0usize decreases rem {
             if cur == NAME_ANON || (cur as usize) >= self.nodes.len() { return false; }
             rem -= 1usize;
-            let (ok, pre) = match (&self.nodes[cur as usize], &target.segs[rem]) {
-                (NameNode::Str(p, s), NameSeg::Str(w)) => (bytes_eq(s.as_bytes(), *w), *p),
-                (NameNode::Num(p, n), NameSeg::Num(w)) => (*n == *w, *p),
-                _ => (false, NAME_ANON),
+            let (ok, pre) = match &self.nodes[cur as usize] {
+                NameNode::Str(p, s) => (kernel_name_seg_is_str(target, rem, s.as_bytes()), *p),
+                NameNode::Num(p, n) => (kernel_name_seg_is_num(target, rem, *n), *p),
+                NameNode::Anon => (false, NAME_ANON),
             };
             if !ok { return false; }
             cur = pre;
@@ -180,11 +183,72 @@ impl Drop for ExprNode {
 
 pub struct ExprMeta { pub loose_bvar_range: u32, pub has_fvar: bool, pub has_lvl_param: bool }
 impl Copy for ExprMeta { fn copy(&self) -> ExprMeta { ExprMeta { loose_bvar_range: self.loose_bvar_range, has_fvar: self.has_fvar, has_lvl_param: self.has_lvl_param } } }
-impl Clone for ExprMeta { fn clone(&self) -> ExprMeta { self.copy() } }
+impl Clone for ExprMeta { fn clone(&self) -> (c: ExprMeta) ensures c == *self { *self } }
 
 struct WorkFrame { e: u32, off: u32, post: bool }
 impl Copy for WorkFrame { fn copy(&self) -> WorkFrame { WorkFrame { e: self.e, off: self.off, post: self.post } } }
-impl Clone for WorkFrame { fn clone(&self) -> WorkFrame { self.copy() } }
+impl Clone for WorkFrame { fn clone(&self) -> (c: WorkFrame) ensures c == *self { *self } }
+
+/// SplitMix64's finalizer.
+fn mix_u64(x: u64) -> u64 {
+    let mut z = x.wrapping_add(0x9e37_79b9_7f4a_7c15u64);
+    z = (z ^ (z >> 30u32)).wrapping_mul(0xbf58_476d_1ce4_e5b9u64);
+    z = (z ^ (z >> 27u32)).wrapping_mul(0x94d0_49bb_1331_11ebu64);
+    z ^ (z >> 31u32)
+}
+fn hash_pair(h: u64, a: u32, b: u32) -> u64 { mix_u64(h ^ (((a as u64) << 32u32) | (b as u64))) }
+
+/// Hash of a node over every field, its children by id.
+fn node_hash(n: &ExprNode) -> u64 {
+    match n {
+        ExprNode::BVar(i) => hash_pair(1u64, *i, 0u32),
+        ExprNode::FVar(i) => hash_pair(2u64, *i, 0u32),
+        ExprNode::Sort(l) => hash_pair(3u64, *l, 0u32),
+        ExprNode::Const(c, us) => {
+            let mut h = hash_pair(4u64, *c, u32::truncate(us.len()));
+            for i in 0usize..us.len() { h = hash_pair(h, us[i], 0u32); }
+            h
+        }
+        ExprNode::App(f, a) => hash_pair(5u64, *f, *a),
+        ExprNode::Lam(nm, t, b, bi) => hash_pair(hash_pair(6u64, *nm, *bi as u32), *t, *b),
+        ExprNode::ForallE(nm, t, b, bi) => hash_pair(hash_pair(7u64, *nm, *bi as u32), *t, *b),
+        ExprNode::LetE(nm, t, v, b, nd) => hash_pair(hash_pair(hash_pair(8u64, *nm, if *nd { 1u32 } else { 0u32 }), *t, *v), *b, 0u32),
+        ExprNode::LitNat(v) => {
+            let mut h = mix_u64(9u64);
+            for i in 0usize..v.limbs.len() { h = hash_pair(h, v.limbs[i], 0u32); }
+            h
+        }
+        ExprNode::LitStr(s) => {
+            let (bs, mut h) = (s.as_bytes(), mix_u64(10u64));
+            for i in 0usize..bs.len() { h = mix_u64(h ^ (bs[i] as u64)); }
+            h
+        }
+        ExprNode::MData(i) => hash_pair(11u64, *i, 0u32),
+        ExprNode::Proj(t, i, s) => hash_pair(hash_pair(12u64, *t, *i), *s, 0u32),
+    }
+}
+
+/// Whether two nodes agree in every field: binder names and infos, levels as written and children
+/// by id, so that one may stand for the other wherever it occurs.
+fn node_same(x: &ExprNode, y: &ExprNode) -> bool {
+    match (x, y) {
+        (ExprNode::BVar(i), ExprNode::BVar(j)) | (ExprNode::FVar(i), ExprNode::FVar(j))
+        | (ExprNode::Sort(i), ExprNode::Sort(j)) | (ExprNode::MData(i), ExprNode::MData(j)) => *i == *j,
+        (ExprNode::Const(c1, u1), ExprNode::Const(c2, u2)) => {
+            if *c1 != *c2 || u1.len() != u2.len() { return false; }
+            for i in 0usize..u1.len() { if u1[i] != u2[i] { return false; } }
+            true
+        }
+        (ExprNode::App(f1, a1), ExprNode::App(f2, a2)) => *f1 == *f2 && *a1 == *a2,
+        (ExprNode::Lam(n1, t1, b1, i1), ExprNode::Lam(n2, t2, b2, i2))
+        | (ExprNode::ForallE(n1, t1, b1, i1), ExprNode::ForallE(n2, t2, b2, i2)) => *n1 == *n2 && *t1 == *t2 && *b1 == *b2 && *i1 == *i2,
+        (ExprNode::LetE(n1, t1, v1, b1, d1), ExprNode::LetE(n2, t2, v2, b2, d2)) => *n1 == *n2 && *t1 == *t2 && *v1 == *v2 && *b1 == *b2 && *d1 == *d2,
+        (ExprNode::LitNat(v1), ExprNode::LitNat(v2)) => BigNat::eq_bn(v1, v2),
+        (ExprNode::LitStr(s1), ExprNode::LitStr(s2)) => bytes_eq(s1.as_bytes(), s2.as_bytes()),
+        (ExprNode::Proj(t1, i1, s1), ExprNode::Proj(t2, i2, s2)) => *t1 == *t2 && *i1 == *i2 && *s1 == *s2,
+        _ => false,
+    }
+}
 
 pub struct ExprArena {
     pub nodes: Vec<ExprNode>,
@@ -193,12 +257,16 @@ pub struct ExprArena {
     memo0: Vec<(u32, u32)>,
     memo_epoch: u32,
     memo_off: HashMap<u64, u64>,
+    /// The hash-consing table of a `sharing` arena: `(hash << 32) | (id + 1)`, zero when empty.
+    shared: Vec<u64>,
+    shared_len: usize,
+    sharing: bool,
 }
 impl Drop for ExprArena {
     effect E = Alloc;
     fn drop(self) with Alloc {
-        let ExprArena { nodes, meta, work_stack, memo0, memo_epoch: _, memo_off } = self;
-        let _ = (nodes, meta, work_stack, memo0, memo_off);
+        let ExprArena { nodes, meta, work_stack, memo0, memo_epoch: _, memo_off, shared, shared_len: _, sharing: _ } = self;
+        let _ = (nodes, meta, work_stack, memo0, memo_off, shared);
     }
 }
 
@@ -211,10 +279,51 @@ impl ExprArena {
             memo0: Vec::new(),
             memo_epoch: 1u32,
             memo_off: HashMap::new(),
+            shared: Vec::new(),
+            shared_len: 0usize,
+            sharing: false,
         }
     }
+    /// From here on a node equal to one already built is not added again, so equal expressions have
+    /// one id and are found equal, and found in every cache keyed on ids, without traversal.
+    pub fn enable_sharing(&mut self) { self.sharing = true; }
+
+    fn grow_shared(&mut self) with Alloc {
+        let cap = if self.shared.len() == 0usize { 1024usize } else { self.shared.len() * 2usize };
+        let mut next: Vec<u64> = Vec::with_capacity(cap);
+        for _ in 0usize..cap { next.push(0u64); }
+        let mask = cap - 1usize;
+        for i in 0usize..self.shared.len() {
+            let s = self.shared[i];
+            if s == 0u64 { continue; }
+            let mut at = ((s >> 32u32) as usize) & mask;
+            for _ in 0usize..cap {
+                if next[at] == 0u64 { next[at] = s; break; }
+                at = (at + 1usize) & mask;
+            }
+        }
+        self.shared = next;
+    }
+
     fn push_node(&mut self, node: ExprNode, m: ExprMeta) -> u32 with Alloc {
-        let id = u32::truncate(self.nodes.len()); self.nodes.push(node); self.meta.push(m); id
+        let id = u32::truncate(self.nodes.len());
+        if !self.sharing { self.nodes.push(node); self.meta.push(m); return id; }
+        if self.shared_len * 2usize >= self.shared.len() { self.grow_shared(); }
+        let h = node_hash(&node) >> 32u32;
+        let mask = self.shared.len() - 1usize;
+        let mut at = (h as usize) & mask;
+        for _ in 0usize..self.shared.len() {
+            let s = self.shared[at];
+            if s == 0u64 { break; }
+            if (s >> 32u32) == h {
+                let old = u32::truncate(s) - 1u32;
+                if node_same(&self.nodes[old as usize], &node) { return old; }
+            }
+            at = (at + 1usize) & mask;
+        }
+        self.shared[at] = (h << 32u32) | ((id as u64) + 1u64);
+        self.shared_len += 1usize;
+        self.nodes.push(node); self.meta.push(m); id
     }
     pub fn mk_bvar(&mut self, idx: u32) -> u32 with Alloc {
         let lbr = if idx < BVAR_MAX_EXCLUSIVE { idx + 1u32 } else { BVAR_MAX_EXCLUSIVE };
@@ -345,8 +454,10 @@ impl ExprArena {
         }
         if self.memo0.len() < orig_len {
             self.memo0.reserve(orig_len - self.memo0.len());
-            while self.memo0.len() < orig_len decreases orig_len - self.memo0.len() {
+            let mut n = self.memo0.len();
+            while n < orig_len decreases orig_len - n {
                 self.memo0.push((0u32, 0u32));
+                n += 1usize;
             }
         }
         self.memo_epoch
@@ -527,7 +638,7 @@ impl ExprArena {
 
     pub fn lift_loose_bvars(&mut self, root: u32, start: u32, delta: u32) -> u32 with Alloc + div {
         if delta == 0u32 || self.meta[root as usize].loose_bvar_range <= start { return root; }
-        let (mut memo, mut stack): (HashMap<u64, u32>, Vec<WorkFrame>) = (HashMap::new(), Vec::with_capacity(16usize));
+        let mut memo: HashMap<u64, u32> = HashMap::new(); let mut stack: Vec<WorkFrame> = Vec::with_capacity(16usize);
         stack.push(WorkFrame { e: root, off: start, post: false });
         loop {
             let fr = match stack.pop() { Option::Some(v) => v, Option::None => break };
@@ -651,8 +762,9 @@ impl ExprArena {
         if subst.is_empty() || self.meta[root as usize].loose_bvar_range == 0u32 { return root; }
         let (n, n_u32) = (subst.len(), u32::truncate(subst.len()));
         if let ExprNode::BVar(idx) = &self.nodes[root as usize] {
-            let k = *idx as usize;
-            return if k < n { subst[n - 1usize - k] } else { self.mk_bvar(*idx - n_u32) };
+            let idx = *idx;
+            let k = idx as usize;
+            return if k < n { subst[n - 1usize - k] } else { self.mk_bvar(idx - n_u32) };
         }
         let orig_len = self.nodes.len();
         let ep = self.begin_memo(orig_len);
@@ -903,7 +1015,7 @@ impl ExprArena {
     }
 
     pub fn expr_eqv(&self, lvls: &mut LevelArena, a: u32, b: u32) -> bool with Alloc + div {
-        let (mut visited, mut stack): (HashMap<u64, bool>, Vec<(u32, u32)>) = (HashMap::new(), Vec::with_capacity(64usize));
+        let mut visited: HashMap<u64, bool> = HashMap::new(); let mut stack: Vec<(u32, u32)> = Vec::with_capacity(64usize);
         stack.push((a, b));
         loop {
             let (x0, y0) = match stack.pop() { Option::Some(p) => p, Option::None => return true };
@@ -924,7 +1036,38 @@ impl ExprArena {
                 (ExprNode::App(f1, a1), ExprNode::App(f2, a2)) => { stack.push((*a1, *a2)); stack.push((*f1, *f2)); }
                 (ExprNode::Lam(_, t1, b1, _), ExprNode::Lam(_, t2, b2, _))
                 | (ExprNode::ForallE(_, t1, b1, _), ExprNode::ForallE(_, t2, b2, _)) => { stack.push((*b1, *b2)); stack.push((*t1, *t2)); }
-                (ExprNode::LetE(_, t1, v1, b1, _), ExprNode::LetE(_, t2, v2, b2, _)) => { stack.push((*b1, *b2)); stack.push((*v1, *v2)); stack.push((*t1, *t2)); }
+                (ExprNode::LetE(_, t1, v1, b1, n1), ExprNode::LetE(_, t2, v2, b2, n2)) => { if *n1 != *n2 { return false; } stack.push((*b1, *b2)); stack.push((*v1, *v2)); stack.push((*t1, *t2)); }
+                (ExprNode::LitNat(n1), ExprNode::LitNat(n2)) => { if !BigNat::eq_bn(n1, n2) { return false; } }
+                (ExprNode::LitStr(s1), ExprNode::LitStr(s2)) => { if !bytes_eq(s1.as_bytes(), s2.as_bytes()) { return false; } }
+                (ExprNode::Proj(tn1, i1, s1), ExprNode::Proj(tn2, i2, s2)) => { if *tn1 != *tn2 || *i1 != *i2 { return false; } stack.push((*s1, *s2)); }
+                _ => return false,
+            }
+        }
+    }
+
+    /// Structural equality as Lean's `Expr.eqv`: binder names and infos aside, a `let`'s
+    /// `nondep` flag and levels as written. Levels are interned, so one id is one spelling.
+    pub fn expr_same(&self, a: u32, b: u32) -> bool with Alloc + div {
+        let mut visited: HashMap<u64, bool> = HashMap::new(); let mut stack: Vec<(u32, u32)> = Vec::with_capacity(32usize);
+        stack.push((a, b));
+        loop {
+            let (x0, y0) = match stack.pop() { Option::Some(p) => p, Option::None => return true };
+            let (x, y) = (self.strip_mdata(x0), self.strip_mdata(y0));
+            if x == y { continue; }
+            let key = pack_u32_pair(x, y);
+            if visited.contains_key(&key) { continue; }
+            let _ = visited.insert(key, true);
+            match (&self.nodes[x as usize], &self.nodes[y as usize]) {
+                (ExprNode::BVar(i), ExprNode::BVar(j)) | (ExprNode::FVar(i), ExprNode::FVar(j)) => { if *i != *j { return false; } }
+                (ExprNode::Sort(l1), ExprNode::Sort(l2)) => { if *l1 != *l2 { return false; } }
+                (ExprNode::Const(n1, u1), ExprNode::Const(n2, u2)) => {
+                    if *n1 != *n2 || u1.len() != u2.len() { return false; }
+                    for k in 0usize..u1.len() { if u1[k] != u2[k] { return false; } }
+                }
+                (ExprNode::App(f1, a1), ExprNode::App(f2, a2)) => { stack.push((*a1, *a2)); stack.push((*f1, *f2)); }
+                (ExprNode::Lam(_, t1, b1, _), ExprNode::Lam(_, t2, b2, _))
+                | (ExprNode::ForallE(_, t1, b1, _), ExprNode::ForallE(_, t2, b2, _)) => { stack.push((*b1, *b2)); stack.push((*t1, *t2)); }
+                (ExprNode::LetE(_, t1, v1, b1, n1), ExprNode::LetE(_, t2, v2, b2, n2)) => { if *n1 != *n2 { return false; } stack.push((*b1, *b2)); stack.push((*v1, *v2)); stack.push((*t1, *t2)); }
                 (ExprNode::LitNat(n1), ExprNode::LitNat(n2)) => { if !BigNat::eq_bn(n1, n2) { return false; } }
                 (ExprNode::LitStr(s1), ExprNode::LitStr(s2)) => { if !bytes_eq(s1.as_bytes(), s2.as_bytes()) { return false; } }
                 (ExprNode::Proj(tn1, i1, s1), ExprNode::Proj(tn2, i2, s2)) => { if *tn1 != *tn2 || *i1 != *i2 { return false; } stack.push((*s1, *s2)); }
@@ -940,7 +1083,7 @@ impl ExprArena {
             ExprNode::BVar(_) | ExprNode::FVar(_) | ExprNode::Sort(_) | ExprNode::LitNat(_) | ExprNode::LitStr(_) => return,
             _ => {}
         }
-        let (mut visited, mut stack): (HashMap<u32, bool>, Vec<u32>) = (HashMap::new(), Vec::with_capacity(32usize));
+        let mut visited: HashMap<u32, bool> = HashMap::new(); let mut stack: Vec<u32> = Vec::with_capacity(32usize);
         stack.push(root);
         loop {
             let cur = match stack.pop() { Option::Some(v) => v, Option::None => break };
@@ -976,15 +1119,15 @@ impl ExprArena {
 
 pub enum ReducibilityHints { Opaque, Abbrev, Regular(u32) }
 impl Copy for ReducibilityHints { fn copy(&self) -> ReducibilityHints { match self { ReducibilityHints::Opaque => ReducibilityHints::Opaque, ReducibilityHints::Abbrev => ReducibilityHints::Abbrev, ReducibilityHints::Regular(h) => ReducibilityHints::Regular(*h) } } }
-impl Clone for ReducibilityHints { fn clone(&self) -> ReducibilityHints { self.copy() } }
+impl Clone for ReducibilityHints { fn clone(&self) -> (c: ReducibilityHints) ensures c == *self { *self } }
 
 pub enum DefSafety { Unsafe, Safe, Partial }
 impl Copy for DefSafety { fn copy(&self) -> DefSafety { match self { DefSafety::Unsafe => DefSafety::Unsafe, DefSafety::Safe => DefSafety::Safe, DefSafety::Partial => DefSafety::Partial } } }
-impl Clone for DefSafety { fn clone(&self) -> DefSafety { self.copy() } }
+impl Clone for DefSafety { fn clone(&self) -> (c: DefSafety) ensures c == *self { *self } }
 
 pub enum QuotKind { Type, Ctor, Lift, Ind }
 impl Copy for QuotKind { fn copy(&self) -> QuotKind { match self { QuotKind::Type => QuotKind::Type, QuotKind::Ctor => QuotKind::Ctor, QuotKind::Lift => QuotKind::Lift, QuotKind::Ind => QuotKind::Ind } } }
-impl Clone for QuotKind { fn clone(&self) -> QuotKind { self.copy() } }
+impl Clone for QuotKind { fn clone(&self) -> (c: QuotKind) ensures c == *self { *self } }
 
 pub struct AxiomVal { pub name: u32, pub level_params: Vec<u32>, pub ty: u32, pub is_unsafe: bool }
 impl Drop for AxiomVal { effect E = Alloc; fn drop(self) with Alloc { let AxiomVal { name: _, level_params, ty: _, is_unsafe: _ } = self; let _ = level_params; } }
@@ -1009,7 +1152,7 @@ impl Drop for ConstructorVal { effect E = Alloc; fn drop(self) with Alloc { let 
 
 pub struct RecursorRule { pub ctor: u32, pub nfields: u32, pub rhs: u32 }
 impl Copy for RecursorRule { fn copy(&self) -> RecursorRule { RecursorRule { ctor: self.ctor, nfields: self.nfields, rhs: self.rhs } } }
-impl Clone for RecursorRule { fn clone(&self) -> RecursorRule { self.copy() } }
+impl Clone for RecursorRule { fn clone(&self) -> (c: RecursorRule) ensures c == *self { *self } }
 
 pub struct RecursorVal { pub name: u32, pub level_params: Vec<u32>, pub ty: u32, pub all: Vec<u32>, pub num_params: u32, pub num_indices: u32, pub num_motives: u32, pub num_minors: u32, pub rules: Vec<RecursorRule>, pub k: bool, pub is_unsafe: bool }
 impl Drop for RecursorVal { effect E = Alloc; fn drop(self) with Alloc { let RecursorVal { name: _, level_params, ty: _, all, num_params: _, num_indices: _, num_motives: _, num_minors: _, rules, k: _, is_unsafe: _ } = self; let _ = (level_params, all, rules); } }
@@ -1087,6 +1230,15 @@ fn enc_expr_pin(names: &NameArena, lvls: &LevelArena, exprs: &ExprArena, ps: &[u
 
 /// Exact `Replay.lean` `encodeConstantInfo` SHA-256 definition hash.
 pub fn constant_def_hash(names: &NameArena, lvls: &LevelArena, exprs: &ExprArena, ci: &ConstantInfo) -> Digest256 with Alloc + div {
+    constant_hash(names, lvls, exprs, ci, true)
+}
+
+/// As `constant_def_hash`, without a theorem's proof: what a pinned dependency closure holds fixed.
+pub fn constant_closure_hash(names: &NameArena, lvls: &LevelArena, exprs: &ExprArena, ci: &ConstantInfo) -> Digest256 with Alloc + div {
+    constant_hash(names, lvls, exprs, ci, false)
+}
+
+fn constant_hash(names: &NameArena, lvls: &LevelArena, exprs: &ExprArena, ci: &ConstantInfo, with_proof: bool) -> Digest256 with Alloc + div {
     let ps = ci.level_params();
     let mut buf: Vec<u8> = Vec::with_capacity(256usize);
     names.encode_name_pin(ci.name(), &mut buf);
@@ -1099,7 +1251,7 @@ pub fn constant_def_hash(names: &NameArena, lvls: &LevelArena, exprs: &ExprArena
             match v.hints { ReducibilityHints::Opaque => buf.push(0x00u8), ReducibilityHints::Abbrev => buf.push(0x01u8), ReducibilityHints::Regular(h) => { buf.push(0x02u8); push_u32_le(&mut buf, h); } }
             match v.safety { DefSafety::Unsafe => buf.push(0x00u8), DefSafety::Safe => buf.push(0x01u8), DefSafety::Partial => buf.push(0x02u8) }
         }
-        ConstantInfo::Thm(v) => { buf.push(0x12u8); enc_expr_pin(names, lvls, exprs, ps, v.value, &mut buf); }
+        ConstantInfo::Thm(v) => { buf.push(0x12u8); if with_proof { enc_expr_pin(names, lvls, exprs, ps, v.value, &mut buf); } }
         ConstantInfo::Opaque(v) => { buf.push(0x13u8); enc_expr_pin(names, lvls, exprs, ps, v.value, &mut buf); enc_bool_pin(&mut buf, v.is_unsafe); }
         ConstantInfo::Quot(v) => { buf.push(0x14u8); match v.kind { QuotKind::Type => buf.push(0x00u8), QuotKind::Ctor => buf.push(0x01u8), QuotKind::Lift => buf.push(0x02u8), QuotKind::Ind => buf.push(0x03u8) } }
         ConstantInfo::Induct(v) => {
@@ -1128,9 +1280,9 @@ pub fn verify_pin_hash_if_well_known(names: &NameArena, lvls: &LevelArena, exprs
     for idx in 0usize..WELL_KNOWN_COUNT {
         let wk = well_known_at(idx);
         let entry = well_known_entry(&wk);
-        if names.matches_kernel_name(nid, &entry.kernel_name) {
+        if names.matches_kernel_name(nid, pin_kernel_name(&entry)) {
             let actual = constant_def_hash(names, lvls, exprs, ci);
-            if !digest256_eq(&actual, &entry.def_hash) {
+            if !digest256_eq(&actual, pin_def_hash(&entry)) {
                 let mut msg = String::from_str("well-known definition-hash mismatch for `");
                 let nm = names.format_name(nid); msg.push_str(nm.as_str()); msg.push_str("`");
                 return Result::Err(msg);
@@ -1145,7 +1297,12 @@ pub fn verify_pin_hash_if_well_known(names: &NameArena, lvls: &LevelArena, exprs
 
 struct Cur { hi: usize, pos: usize, ok: bool }
 impl Copy for Cur { fn copy(&self) -> Cur { Cur { hi: self.hi, pos: self.pos, ok: self.ok } } }
-impl Clone for Cur { fn clone(&self) -> Cur { self.copy() } }
+impl Clone for Cur { fn clone(&self) -> (c: Cur) ensures c == *self { *self } }
+
+/// `src[lo..hi]`, or empty when that is not a range of `src`: slicing itself does not check.
+fn span_of(src: &[u8], lo: usize, hi: usize) -> &[u8] {
+    if lo <= hi && hi <= src.len() { &src[lo..hi] } else { &src[0usize..0usize] }
+}
 
 fn skip_ws(src: &[u8], c: &mut Cur) { while c.pos < c.hi && (src[c.pos] == b' ' || src[c.pos] == b'\t' || src[c.pos] == b'\r') decreases c.hi - c.pos { c.pos += 1usize; } }
 fn peek_b(src: &[u8], c: &mut Cur) -> u8 {
@@ -1187,12 +1344,12 @@ fn push_utf8_cp(out: &mut Vec<u8>, cp: u32) with Alloc {
 }
 fn read_str_span(src: &[u8], c: &mut Cur) -> (usize, usize) {
     expect_b(src, c, b'"'); if !c.ok { return (0usize, 0usize); }
-    let start = c.pos;
-    while c.pos < c.hi && src[c.pos] != b'"' decreases c.hi - c.pos {
-        let b = src[c.pos];
+    let (start, lim) = (c.pos, c.hi);
+    while c.pos < lim && src[c.pos] != b'"' decreases lim - c.pos {
+        let (before, b) = (c.pos, src[c.pos]);
         if b == b'\\' { c.pos += 1usize; if c.pos >= c.hi { c.ok = false; return (0usize, 0usize); } }
         else if b < 0x20u8 { c.ok = false; return (0usize, 0usize); }
-        c.pos += 1usize;
+        c.pos += 1usize; if c.pos <= before || c.pos > lim { c.ok = false; break; }
     }
     let end = c.pos; expect_b(src, c, b'"'); (start, end)
 }
@@ -1201,7 +1358,7 @@ fn decode_json_str(src: &[u8], c: &mut Cur, line: u64) -> Result<String, String>
     if !c.ok || lo > hi || hi > src.len() { return Result::Err(err_line(line, "malformed JSON string")); }
     let (mut out, mut i): (Vec<u8>, usize) = (Vec::with_capacity(hi - lo), lo);
     while i < hi decreases hi - i {
-        let b = src[i]; i += 1usize;
+        let (before, b) = (i, src[i]); i += 1usize;
         if b != b'\\' { out.push(b); } else if i >= hi { return Result::Err(err_line(line, "unterminated JSON escape")); } else {
             let esc = src[i]; i += 1usize;
             if esc == b'"' || esc == b'\\' || esc == b'/' { out.push(esc); }
@@ -1219,6 +1376,7 @@ fn decode_json_str(src: &[u8], c: &mut Cur, line: u64) -> Result<String, String>
                 push_utf8_cp(&mut out, cp);
             } else { return Result::Err(err_line(line, "invalid JSON escape")); }
         }
+        if i <= before || i > hi { return Result::Err(err_line(line, "malformed JSON string")); }
     }
     match String::from_utf8(out) { Result::Ok(s) => Result::Ok(s), Result::Err(e) => { let _ = e; Result::Err(err_line(line, "invalid UTF-8 in JSON string")) } }
 }
@@ -1239,8 +1397,8 @@ fn read_u64_j(src: &[u8], c: &mut Cur) -> u64 {
 fn read_u32_j(src: &[u8], c: &mut Cur) -> u32 { let v = read_u64_j(src, c); if v > 0xffff_ffffu64 { c.ok = false; 0u32 } else { u32::truncate(v) } }
 fn read_bool_j(src: &[u8], c: &mut Cur) -> bool {
     skip_ws(src, c);
-    if c.hi - c.pos >= 4usize && bytes_eq(&src[c.pos..c.pos + 4usize], b"true") { c.pos += 4usize; true }
-    else if c.hi - c.pos >= 5usize && bytes_eq(&src[c.pos..c.pos + 5usize], b"false") { c.pos += 5usize; false }
+    if c.hi - c.pos >= 4usize && bytes_eq(span_of(src, c.pos, c.pos + 4usize), b"true") { c.pos += 4usize; true }
+    else if c.hi - c.pos >= 5usize && bytes_eq(span_of(src, c.pos, c.pos + 5usize), b"false") { c.pos += 5usize; false }
     else { c.ok = false; false }
 }
 fn skip_jval(src: &[u8], c: &mut Cur, rem: usize) decreases rem {
@@ -1249,14 +1407,16 @@ fn skip_jval(src: &[u8], c: &mut Cur, rem: usize) decreases rem {
     if b == b'"' { let _ = read_str_span(src, c); }
     else if b == b'{' || b == b'[' {
         let (close, mut first) = (if b == b'{' { b'}' } else { b']' }, true); expect_b(src, c, b);
-        while c.ok && c.pos < c.hi && peek_b(src, c) != close decreases c.hi - c.pos {
-            let before = c.pos; if !first { expect_b(src, c, b','); } first = false;
+        let lim = c.hi;
+        while c.ok && c.pos < lim decreases lim - c.pos {
+            let before = c.pos; if peek_b(src, c) == close { break; }
+            if !first { expect_b(src, c, b','); } first = false;
             if b == b'{' { let _ = read_str_span(src, c); expect_b(src, c, b':'); }
-            skip_jval(src, c, rem - 1usize); if c.pos <= before { c.ok = false; break; }
+            skip_jval(src, c, rem - 1usize); if c.pos <= before || c.pos > lim { c.ok = false; break; }
         }
         expect_b(src, c, close);
     } else if b == b't' || b == b'f' { let _ = read_bool_j(src, c); }
-    else if b == b'n' && c.hi - c.pos >= 4usize && bytes_eq(&src[c.pos..c.pos + 4usize], b"null") { c.pos += 4usize; }
+    else if b == b'n' && c.hi - c.pos >= 4usize && bytes_eq(span_of(src, c.pos, c.pos + 4usize), b"null") { c.pos += 4usize; }
     else { let _ = read_u64_j(src, c); }
 }
 fn next_key(src: &[u8], c: &mut Cur, first: &mut bool, line: u64) -> Result<(usize, usize), String> with Alloc {
@@ -1279,9 +1439,11 @@ fn read_ref(src: &[u8], c: &mut Cur, tab: &[u32], kind: &str, line: u64) -> Resu
 fn read_ref_vec(src: &[u8], c: &mut Cur, tab: &[u32], kind: &str, line: u64) -> Result<Vec<u32>, String> with Alloc {
     expect_b(src, c, b'[');
     let (mut out, mut first): (Vec<u32>, bool) = (Vec::new(), true);
-    while c.ok && c.pos < c.hi && peek_b(src, c) != b']' decreases c.hi - c.pos {
-        let before = c.pos; if !first { expect_b(src, c, b','); } first = false;
-        out.push(read_ref(src, c, tab, kind, line)?); if c.pos <= before { c.ok = false; break; }
+    let lim = c.hi;
+    while c.ok && c.pos < lim decreases lim - c.pos {
+        let before = c.pos; if peek_b(src, c) == b']' { break; }
+        if !first { expect_b(src, c, b','); } first = false;
+        out.push(read_ref(src, c, tab, kind, line)?); if c.pos <= before || c.pos > lim { c.ok = false; break; }
     }
     expect_b(src, c, b']'); if !c.ok { Result::Err(err_line(line, "malformed ID array")) } else { Result::Ok(out) }
 }
@@ -1295,45 +1457,52 @@ fn read_lps(src: &[u8], c: &mut Cur, nt: &[u32], line: u64) -> Result<Vec<u32>, 
 }
 fn expect_two_str_obj(src: &[u8], c: &mut Cur, k1: &[u8], k2: &[u8]) -> Result<(), String> with Alloc {
     expect_b(src, c, b'{'); let (mut seen, mut first) = (0u32, true);
-    while c.ok && c.pos < c.hi && peek_b(src, c) != b'}' decreases c.hi - c.pos {
-        let before = c.pos; let (lo, hi) = next_key(src, c, &mut first, 1u64)?; let k = &src[lo..hi];
+    let lim = c.hi;
+    while c.ok && c.pos < lim decreases lim - c.pos {
+        let before = c.pos; if peek_b(src, c) == b'}' { break; }
+        let (lo, hi) = next_key(src, c, &mut first, 1u64)?; let k = span_of(src, lo, hi);
         if (bytes_eq(k, k1) && mark_bit(&mut seen, 1u32)) || (bytes_eq(k, k2) && mark_bit(&mut seen, 2u32)) { let _ = decode_json_str(src, c, 1u64)?; } else { c.ok = false; break; }
-        if c.pos <= before { c.ok = false; break; }
+        if c.pos <= before || c.pos > lim { c.ok = false; break; }
     }
     expect_b(src, c, b'}'); if !c.ok || seen != 3u32 { Result::Err(String::from_str("line 1: missing or invalid meta header")) } else { Result::Ok(()) }
 }
 fn parse_meta_header(src: &[u8], c: &mut Cur) -> Result<(), String> with Alloc {
     expect_b(src, c, b'{'); let (mut seen, mut first) = (0u32, true);
-    while c.ok && c.pos < c.hi && peek_b(src, c) != b'}' decreases c.hi - c.pos {
-        let before = c.pos; let (k_lo, k_hi) = next_key(src, c, &mut first, 1u64)?; let k = &src[k_lo..k_hi];
+    let lim = c.hi;
+    while c.ok && c.pos < lim decreases lim - c.pos {
+        let before = c.pos; if peek_b(src, c) == b'}' { break; }
+        let (k_lo, k_hi) = next_key(src, c, &mut first, 1u64)?; let k = span_of(src, k_lo, k_hi);
         if bytes_eq(k, b"format") && mark_bit(&mut seen, 1u32) {
             expect_b(src, c, b'{'); let mut ff = true; let (fl, fh) = next_key(src, c, &mut ff, 1u64)?;
             let ver = decode_json_str(src, c, 1u64)?; expect_b(src, c, b'}');
-            if !c.ok || !bytes_eq(&src[fl..fh], b"version") || !bytes_eq(ver.as_bytes(), b"3.1.0") {
+            if !c.ok || !bytes_eq(span_of(src, fl, fh), b"version") || !bytes_eq(ver.as_bytes(), b"3.1.0") {
                 return Result::Err(String::from_str("line 1: missing or invalid meta header: unsupported format version"));
             }
         } else if bytes_eq(k, b"exporter") && mark_bit(&mut seen, 2u32) { expect_two_str_obj(src, c, b"name", b"version")?; }
         else if bytes_eq(k, b"lean") && mark_bit(&mut seen, 4u32) { expect_two_str_obj(src, c, b"githash", b"version")?; }
         else { return Result::Err(String::from_str("line 1: missing or invalid meta header")); }
-        if c.pos <= before { c.ok = false; break; }
+        if c.pos <= before || c.pos > lim { c.ok = false; break; }
     }
     expect_b(src, c, b'}'); if !c.ok || seen != 7u32 { Result::Err(String::from_str("line 1: missing or invalid meta header")) } else { Result::Ok(()) }
 }
 
 fn parse_rules(src: &[u8], c: &mut Cur, nt: &[u32], et: &[u32], line: u64) -> Result<Vec<RecursorRule>, String> with Alloc {
     expect_b(src, c, b'['); let (mut out, mut first): (Vec<RecursorRule>, bool) = (Vec::new(), true);
-    while c.ok && c.pos < c.hi && peek_b(src, c) != b']' decreases c.hi - c.pos {
-        let before = c.pos; if !first { expect_b(src, c, b','); } first = false; expect_b(src, c, b'{');
+    let lim = c.hi;
+    while c.ok && c.pos < lim decreases lim - c.pos {
+        let before = c.pos; if peek_b(src, c) == b']' { break; }
+        if !first { expect_b(src, c, b','); } first = false; expect_b(src, c, b'{');
         let (mut ctor, mut nf, mut rhs, mut seen, mut rf) = (0u32, 0u32, 0u32, 0u32, true);
-        while c.ok && c.pos < c.hi && peek_b(src, c) != b'}' decreases c.hi - c.pos {
-            let rb = c.pos; let (kl, kh) = next_key(src, c, &mut rf, line)?; let k = &src[kl..kh];
+        while c.ok && c.pos < lim decreases lim - c.pos {
+            let rb = c.pos; if peek_b(src, c) == b'}' { break; }
+            let (kl, kh) = next_key(src, c, &mut rf, line)?; let k = span_of(src, kl, kh);
             if bytes_eq(k, b"ctor") && mark_bit(&mut seen, 1u32) { ctor = read_ref(src, c, nt, "NameId", line)?; }
             else if bytes_eq(k, b"nfields") && mark_bit(&mut seen, 2u32) { nf = read_u32_j(src, c); }
             else if bytes_eq(k, b"rhs") && mark_bit(&mut seen, 4u32) { rhs = read_ref(src, c, et, "ExprId", line)?; }
             else { c.ok = false; break; }
-            if c.pos <= rb { c.ok = false; break; }
+            if c.pos <= rb || c.pos > lim { c.ok = false; break; }
         }
-        expect_b(src, c, b'}'); if !c.ok || seen != 7u32 || c.pos <= before { return Result::Err(err_line(line, "malformed recursor rule")); }
+        expect_b(src, c, b'}'); if !c.ok || seen != 7u32 || c.pos <= before || c.pos > lim { return Result::Err(err_line(line, "malformed recursor rule")); }
         out.push(RecursorRule { ctor, nfields: nf, rhs });
     }
     expect_b(src, c, b']'); if !c.ok { Result::Err(err_line(line, "malformed recursor rules")) } else { Result::Ok(out) }
@@ -1344,8 +1513,10 @@ fn parse_ind_val(src: &[u8], c: &mut Cur, nt: &[u32], et: &[u32], line: u64) -> 
     let (mut name, mut ty, mut np, mut ni, mut nn, mut seen) = (0u32, 0u32, 0u32, 0u32, 0u32, 0u32);
     let (mut is_rec, mut is_unsafe, mut is_reflexive, mut first) = (false, false, false, true);
     let (mut lps, mut all, mut ctors): (Vec<u32>, Vec<u32>, Vec<u32>) = (Vec::new(), Vec::new(), Vec::new());
-    while c.ok && c.pos < c.hi && peek_b(src, c) != b'}' decreases c.hi - c.pos {
-        let before = c.pos; let (kl, kh) = next_key(src, c, &mut first, line)?; let k = &src[kl..kh];
+    let lim = c.hi;
+    while c.ok && c.pos < lim decreases lim - c.pos {
+        let before = c.pos; if peek_b(src, c) == b'}' { break; }
+        let (kl, kh) = next_key(src, c, &mut first, line)?; let k = span_of(src, kl, kh);
         if bytes_eq(k, b"name") && mark_bit(&mut seen, 1u32) { name = read_ref(src, c, nt, "NameId", line)?; }
         else if bytes_eq(k, b"levelParams") && mark_bit(&mut seen, 2u32) { lps = read_lps(src, c, nt, line)?; }
         else if bytes_eq(k, b"type") && mark_bit(&mut seen, 4u32) { ty = read_ref(src, c, et, "ExprId", line)?; }
@@ -1358,7 +1529,7 @@ fn parse_ind_val(src: &[u8], c: &mut Cur, nt: &[u32], et: &[u32], line: u64) -> 
         else if bytes_eq(k, b"isUnsafe") && mark_bit(&mut seen, 512u32) { is_unsafe = read_bool_j(src, c); }
         else if bytes_eq(k, b"isReflexive") && mark_bit(&mut seen, 1024u32) { is_reflexive = read_bool_j(src, c); }
         else { c.ok = false; break; }
-        if c.pos <= before { c.ok = false; break; }
+        if c.pos <= before || c.pos > lim { c.ok = false; break; }
     }
     expect_b(src, c, b'}'); if !c.ok || seen != 2047u32 { return Result::Err(err_line(line, "malformed inductive entry")); }
     Result::Ok(InductiveVal { name, level_params: lps, ty, num_params: np, num_indices: ni, all, ctors, num_nested: nn, is_rec, is_unsafe, is_reflexive })
@@ -1368,8 +1539,10 @@ fn parse_ctor_val(src: &[u8], c: &mut Cur, nt: &[u32], et: &[u32], line: u64) ->
     expect_b(src, c, b'{');
     let (mut name, mut ty, mut induct, mut cidx, mut np, mut nf, mut seen) = (0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32);
     let (mut is_unsafe, mut first, mut lps): (bool, bool, Vec<u32>) = (false, true, Vec::new());
-    while c.ok && c.pos < c.hi && peek_b(src, c) != b'}' decreases c.hi - c.pos {
-        let before = c.pos; let (kl, kh) = next_key(src, c, &mut first, line)?; let k = &src[kl..kh];
+    let lim = c.hi;
+    while c.ok && c.pos < lim decreases lim - c.pos {
+        let before = c.pos; if peek_b(src, c) == b'}' { break; }
+        let (kl, kh) = next_key(src, c, &mut first, line)?; let k = span_of(src, kl, kh);
         if bytes_eq(k, b"name") && mark_bit(&mut seen, 1u32) { name = read_ref(src, c, nt, "NameId", line)?; }
         else if bytes_eq(k, b"levelParams") && mark_bit(&mut seen, 2u32) { lps = read_lps(src, c, nt, line)?; }
         else if bytes_eq(k, b"type") && mark_bit(&mut seen, 4u32) { ty = read_ref(src, c, et, "ExprId", line)?; }
@@ -1379,7 +1552,7 @@ fn parse_ctor_val(src: &[u8], c: &mut Cur, nt: &[u32], et: &[u32], line: u64) ->
         else if bytes_eq(k, b"numFields") && mark_bit(&mut seen, 64u32) { nf = read_u32_j(src, c); }
         else if bytes_eq(k, b"isUnsafe") && mark_bit(&mut seen, 128u32) { is_unsafe = read_bool_j(src, c); }
         else { c.ok = false; break; }
-        if c.pos <= before { c.ok = false; break; }
+        if c.pos <= before || c.pos > lim { c.ok = false; break; }
     }
     expect_b(src, c, b'}'); if !c.ok || seen != 255u32 { return Result::Err(err_line(line, "malformed constructor entry")); }
     Result::Ok(ConstructorVal { name, level_params: lps, ty, induct, cidx, num_params: np, num_fields: nf, is_unsafe })
@@ -1390,8 +1563,10 @@ fn parse_rec_val(src: &[u8], c: &mut Cur, nt: &[u32], et: &[u32], line: u64) -> 
     let (mut name, mut ty, mut np, mut ni, mut nmot, mut nmin, mut seen) = (0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32);
     let (mut kv, mut is_unsafe, mut first) = (false, false, true);
     let (mut lps, mut all, mut rules): (Vec<u32>, Vec<u32>, Vec<RecursorRule>) = (Vec::new(), Vec::new(), Vec::new());
-    while c.ok && c.pos < c.hi && peek_b(src, c) != b'}' decreases c.hi - c.pos {
-        let before = c.pos; let (kl, kh) = next_key(src, c, &mut first, line)?; let k = &src[kl..kh];
+    let lim = c.hi;
+    while c.ok && c.pos < lim decreases lim - c.pos {
+        let before = c.pos; if peek_b(src, c) == b'}' { break; }
+        let (kl, kh) = next_key(src, c, &mut first, line)?; let k = span_of(src, kl, kh);
         if bytes_eq(k, b"name") && mark_bit(&mut seen, 1u32) { name = read_ref(src, c, nt, "NameId", line)?; }
         else if bytes_eq(k, b"levelParams") && mark_bit(&mut seen, 2u32) { lps = read_lps(src, c, nt, line)?; }
         else if bytes_eq(k, b"type") && mark_bit(&mut seen, 4u32) { ty = read_ref(src, c, et, "ExprId", line)?; }
@@ -1404,7 +1579,7 @@ fn parse_rec_val(src: &[u8], c: &mut Cur, nt: &[u32], et: &[u32], line: u64) -> 
         else if bytes_eq(k, b"k") && mark_bit(&mut seen, 512u32) { kv = read_bool_j(src, c); }
         else if bytes_eq(k, b"isUnsafe") && mark_bit(&mut seen, 1024u32) { is_unsafe = read_bool_j(src, c); }
         else { c.ok = false; break; }
-        if c.pos <= before { c.ok = false; break; }
+        if c.pos <= before || c.pos > lim { c.ok = false; break; }
     }
     expect_b(src, c, b'}'); if !c.ok || seen != 2047u32 { return Result::Err(err_line(line, "malformed recursor entry")); }
     Result::Ok(RecursorVal { name, level_params: lps, ty, all, num_params: np, num_indices: ni, num_motives: nmot, num_minors: nmin, rules, k: kv, is_unsafe })
@@ -1414,16 +1589,19 @@ fn parse_decl_line(src: &[u8], c: &mut Cur, tag: &[u8], nt: &[u32], et: &[u32], 
     if bytes_eq(tag, b"inductive") {
         expect_b(src, c, b'{'); let (mut seen, mut first) = (0u32, true);
         let (mut tys, mut cts, mut rcs): (Vec<InductiveVal>, Vec<ConstructorVal>, Vec<RecursorVal>) = (Vec::new(), Vec::new(), Vec::new());
-        while c.ok && c.pos < c.hi && peek_b(src, c) != b'}' decreases c.hi - c.pos {
-            let before = c.pos; let (kl, kh) = next_key(src, c, &mut first, line)?; let k = &src[kl..kh];
+        let lim = c.hi;
+        while c.ok && c.pos < lim decreases lim - c.pos {
+            let before = c.pos; if peek_b(src, c) == b'}' { break; }
+            let (kl, kh) = next_key(src, c, &mut first, line)?; let k = span_of(src, kl, kh);
             let kd: u8 = if bytes_eq(k, b"types") && mark_bit(&mut seen, 1u32) { 0u8 } else if bytes_eq(k, b"ctors") && mark_bit(&mut seen, 2u32) { 1u8 } else if bytes_eq(k, b"recs") && mark_bit(&mut seen, 4u32) { 2u8 } else { return Result::Err(err_line(line, "malformed inductive block")); };
             expect_b(src, c, b'['); let mut item_f = true;
-            while c.ok && c.pos < c.hi && peek_b(src, c) != b']' decreases c.hi - c.pos {
-                let ib = c.pos; if !item_f { expect_b(src, c, b','); } item_f = false;
+            while c.ok && c.pos < lim decreases lim - c.pos {
+                let ib = c.pos; if peek_b(src, c) == b']' { break; }
+                if !item_f { expect_b(src, c, b','); } item_f = false;
                 if kd == 0u8 { tys.push(parse_ind_val(src, c, nt, et, line)?); } else if kd == 1u8 { cts.push(parse_ctor_val(src, c, nt, et, line)?); } else { rcs.push(parse_rec_val(src, c, nt, et, line)?); }
-                if c.pos <= ib { c.ok = false; break; }
+                if c.pos <= ib || c.pos > lim { c.ok = false; break; }
             }
-            expect_b(src, c, b']'); if c.pos <= before { c.ok = false; break; }
+            expect_b(src, c, b']'); if c.pos <= before || c.pos > lim { c.ok = false; break; }
         }
         expect_b(src, c, b'}'); if !c.ok || seen != 7u32 { return Result::Err(err_line(line, "malformed inductive block")); }
         return Result::Ok(ParsedDecl::InductBlock(tys, cts, rcs));
@@ -1433,8 +1611,10 @@ fn parse_decl_line(src: &[u8], c: &mut Cur, tag: &[u8], nt: &[u32], et: &[u32], 
     expect_b(src, c, b'{');
     let (mut name, mut ty, mut val, mut seen, mut is_unsafe, mut first) = (0u32, 0u32, 0u32, 0u32, false, true);
     let (mut lps, mut all, mut hints, mut safety, mut qkind): (Vec<u32>, Vec<u32>, ReducibilityHints, DefSafety, QuotKind) = (Vec::new(), Vec::new(), ReducibilityHints::Opaque, DefSafety::Safe, QuotKind::Type);
-    while c.ok && c.pos < c.hi && peek_b(src, c) != b'}' decreases c.hi - c.pos {
-        let before = c.pos; let (kl, kh) = next_key(src, c, &mut first, line)?; let k = &src[kl..kh];
+    let lim = c.hi;
+    while c.ok && c.pos < lim decreases lim - c.pos {
+        let before = c.pos; if peek_b(src, c) == b'}' { break; }
+        let (kl, kh) = next_key(src, c, &mut first, line)?; let k = span_of(src, kl, kh);
         if bytes_eq(k, b"name") && mark_bit(&mut seen, 1u32) { name = read_ref(src, c, nt, "NameId", line)?; }
         else if bytes_eq(k, b"levelParams") && mark_bit(&mut seen, 2u32) { lps = read_lps(src, c, nt, line)?; }
         else if bytes_eq(k, b"type") && mark_bit(&mut seen, 4u32) { ty = read_ref(src, c, et, "ExprId", line)?; }
@@ -1448,7 +1628,7 @@ fn parse_decl_line(src: &[u8], c: &mut Cur, tag: &[u8], nt: &[u32], et: &[u32], 
                 if bytes_eq(s.as_bytes(), b"opaque") { hints = ReducibilityHints::Opaque; } else if bytes_eq(s.as_bytes(), b"abbrev") { hints = ReducibilityHints::Abbrev; } else { return Result::Err(err_line(line, "invalid hints")); }
             } else {
                 expect_b(src, c, b'{'); let mut hf = true; let (hl, hh) = next_key(src, c, &mut hf, line)?;
-                if !bytes_eq(&src[hl..hh], b"regular") { return Result::Err(err_line(line, "invalid hints")); }
+                if !bytes_eq(span_of(src, hl, hh), b"regular") { return Result::Err(err_line(line, "invalid hints")); }
                 hints = ReducibilityHints::Regular(read_u32_j(src, c)); expect_b(src, c, b'}');
             }
         } else if dk == 1u8 && bytes_eq(k, b"safety") && mark_bit(&mut seen, 64u32) {
@@ -1458,7 +1638,7 @@ fn parse_decl_line(src: &[u8], c: &mut Cur, tag: &[u8], nt: &[u32], et: &[u32], 
             let s = decode_json_str(src, c, line)?;
             if bytes_eq(s.as_bytes(), b"type") { qkind = QuotKind::Type; } else if bytes_eq(s.as_bytes(), b"ctor") { qkind = QuotKind::Ctor; } else if bytes_eq(s.as_bytes(), b"lift") { qkind = QuotKind::Lift; } else if bytes_eq(s.as_bytes(), b"ind") { qkind = QuotKind::Ind; } else { return Result::Err(err_line(line, "invalid quot kind")); }
         } else { c.ok = false; break; }
-        if c.pos <= before { c.ok = false; break; }
+        if c.pos <= before || c.pos > lim { c.ok = false; break; }
     }
     expect_b(src, c, b'}'); if !c.ok || seen != want { return Result::Err(err_line(line, "malformed declaration object")); }
     if dk == 0u8 { Result::Ok(ParsedDecl::AxiomD(AxiomVal { name, level_params: lps, ty, is_unsafe })) }
@@ -1500,8 +1680,10 @@ fn parse_ie_entry(
     let (mut a, mut b, mut cv, mut dv, mut seen, mut bi, mut nd, mut first) = (0u32, 0u32, 0u32, 0u32, 0u32, BI_DEFAULT, false, true);
     let (mut raw_fn, mut raw_arg): (u64, u64) = (0u64, 0u64);
     let mut us: Vec<u32> = Vec::new();
-    while c.ok && c.pos < c.hi && peek_b(src, c) != b'}' decreases c.hi - c.pos {
-        let before = c.pos; let (kl, kh) = next_key(src, c, &mut first, line)?; let k = &src[kl..kh];
+    let lim = c.hi;
+    while c.ok && c.pos < lim decreases lim - c.pos {
+        let before = c.pos; if peek_b(src, c) == b'}' { break; }
+        let (kl, kh) = next_key(src, c, &mut first, line)?; let k = span_of(src, kl, kh);
         if ek == 1u8 && bytes_eq(k, b"fn") && mark_bit(&mut seen, 1u32) { raw_fn = read_u64_j(src, c); }
         else if ek == 1u8 && bytes_eq(k, b"arg") && mark_bit(&mut seen, 2u32) { raw_arg = read_u64_j(src, c); }
         else if ek == 2u8 && bytes_eq(k, b"name") && mark_bit(&mut seen, 1u32) { a = read_ref(src, c, nt, "NameId", line)?; }
@@ -1520,12 +1702,45 @@ fn parse_ie_entry(
             let pi = read_u64_j(src, c); if c.ok && pi >= (BVAR_MAX_EXCLUSIVE as u64) { return Result::Err(err_line_id(line, "proj index ", pi, " >= 2^32 - 1")); } b = u32::truncate(pi);
         } else if ek == 6u8 && bytes_eq(k, b"struct") && mark_bit(&mut seen, 4u32) { cv = read_ref(src, c, et, "ExprId", line)?; }
         else { c.ok = false; break; }
-        if c.pos <= before { c.ok = false; break; }
+        if c.pos <= before || c.pos > lim { c.ok = false; break; }
     }
     expect_b(src, c, b'}'); if !c.ok || seen != want { return Result::Err(err_line(line, "malformed expr object")); }
     if ek == 1u8 { a = resolve_ref(raw_fn, et, "ExprId", line)?; b = resolve_ref(raw_arg, et, "ExprId", line)?; Result::Ok(exprs.mk_app(a, b)) } else if ek == 2u8 { Result::Ok(exprs.mk_const(lvls, a, us)) }
     else if ek == 3u8 { Result::Ok(exprs.mk_lam(a, b, cv, bi)) } else if ek == 4u8 { Result::Ok(exprs.mk_forall(a, b, cv, bi)) }
     else if ek == 5u8 { Result::Ok(exprs.mk_let(a, b, cv, dv, nd)) } else { Result::Ok(exprs.mk_proj(a, b, cv)) }
+}
+
+/// The value of an `in` record, as the name it adds.
+fn parse_name_body(src: &[u8], c: &mut Cur, vtag: &[u8], nt: &[u32], names: &mut NameArena, line: u64) -> Result<u32, String> with Alloc + div {
+    // Two lets, not a tuple: the operand-order check refuses two calls into another file there.
+    let is_str = bytes_eq(vtag, b"str");
+    let is_num = bytes_eq(vtag, b"num");
+    if !is_str && !is_num { return Result::Err(err_line(line, "unknown name variant")); }
+    expect_b(src, c, b'{');
+    let (mut pre, mut num_v, mut seen, mut nf, mut sv) = (NAME_ANON, 0u64, 0u32, true, String::new());
+    let lim = c.hi;
+    while c.ok && c.pos < lim decreases lim - c.pos {
+        let nb = c.pos; if peek_b(src, c) == b'}' { break; }
+        let (fl, fh) = next_key(src, c, &mut nf, line)?; let fk = span_of(src, fl, fh);
+        if bytes_eq(fk, b"pre") && mark_bit(&mut seen, 1u32) { pre = read_ref(src, c, nt, "NameId", line)?; }
+        else if is_str && bytes_eq(fk, b"str") && mark_bit(&mut seen, 2u32) { sv = decode_json_str(src, c, line)?; }
+        else if is_num && bytes_eq(fk, b"i") && mark_bit(&mut seen, 2u32) { num_v = read_u64_j(src, c); }
+        else { c.ok = false; break; }
+        if c.pos <= nb || c.pos > lim { c.ok = false; break; }
+    }
+    expect_b(src, c, b'}'); if !c.ok || seen != 3u32 { return Result::Err(err_line(line, "malformed name entry")); }
+    Result::Ok(if is_str { names.mk_str(pre, sv.as_str()) } else { names.mk_num(pre, num_v) })
+}
+
+/// The value of an `il` record, as the level it adds.
+fn parse_level_body(src: &[u8], c: &mut Cur, vtag: &[u8], nt: &[u32], lt: &[u32], lvls: &mut LevelArena, line: u64) -> Result<u32, String> with Alloc + div {
+    if bytes_eq(vtag, b"succ") { Result::Ok(lvls.mk_succ(read_ref(src, c, lt, "LevelId", line)?)) }
+    else if bytes_eq(vtag, b"param") { Result::Ok(lvls.mk_param(read_ref(src, c, nt, "NameId", line)?)) }
+    else if bytes_eq(vtag, b"max") || bytes_eq(vtag, b"imax") {
+        let pair = read_ref_vec(src, c, lt, "LevelId", line)?;
+        if pair.len() != 2usize { return Result::Err(err_line(line, "max/imax expects 2 levels")); }
+        Result::Ok(if bytes_eq(vtag, b"max") { lvls.mk_max(pair[0usize], pair[1usize]) } else { lvls.mk_imax(pair[0usize], pair[1usize]) })
+    } else { Result::Err(err_line(line, "unknown level variant")) }
 }
 
 /// Strict fast zero-copy `lean4export 3.1.0` NDJSON stream parser matching `Replay.lean`.
@@ -1544,11 +1759,12 @@ pub fn parse_ndjson_stream(src: &[u8], names: &mut NameArena, lvls: &mut LevelAr
     let (mut saw_nat_lit, mut saw_str_lit, mut last_was_decl, mut pos, mut line_no) = (false, false, false, 0usize, 0u64);
     while pos < src.len() decreases src.len() - pos {
         let lo = pos;
-        while pos < src.len() && src[pos] != b'\n' decreases src.len() - pos { pos += 1usize; }
+        while pos < src.len() && src[pos] != b'\n' invariant lo <= pos decreases src.len() - pos { pos += 1usize; }
         let hi = pos; if pos < src.len() { pos += 1usize; } line_no += 1u64;
+        if pos <= lo || pos > src.len() { return Result::Err(err_line(line_no, "no progress in NDJSON stream")); }
         if lo == hi { return Result::Err(err_line(line_no, "empty line in NDJSON stream")); }
         let (mut c, mut top_f) = (Cur { hi, pos: lo, ok: true }, true); expect_b(src, &mut c, b'{');
-        let (k0_lo, k0_hi) = next_key(src, &mut c, &mut top_f, line_no)?; let k0 = &src[k0_lo..k0_hi];
+        let (k0_lo, k0_hi) = next_key(src, &mut c, &mut top_f, line_no)?; let k0 = span_of(src, k0_lo, k0_hi);
         if line_no == 1u64 {
             if !bytes_eq(k0, b"meta") { return Result::Err(String::from_str("line 1: missing or invalid meta header")); }
             parse_meta_header(src, &mut c)?;
@@ -1557,7 +1773,7 @@ pub fn parse_ndjson_stream(src: &[u8], names: &mut NameArena, lvls: &mut LevelAr
             let exp_id = expr_tab.len() as u64;
             if got_id != exp_id || exp_id >= (BVAR_MAX_EXCLUSIVE as u64) { return Result::Err(err_line_id(line_no, "non-dense or invalid table ID ", got_id, "")); }
             let (vl, vh) = next_key(src, &mut c, &mut top_f, line_no)?;
-            let vtag = &src[vl..vh];
+            let vtag = span_of(src, vl, vh);
             expr_tab.push(parse_ie_entry(src, &mut c, vtag, name_tab.as_slice(), lvl_tab.as_slice(), expr_tab.as_slice(), lvls, exprs, &mut saw_nat_lit, &mut saw_str_lit, line_no)?);
             last_was_decl = false;
         } else if bytes_eq(k0, b"meta") { return Result::Err(err_line(line_no, "unexpected duplicate meta header after line 1")); }
@@ -1572,32 +1788,14 @@ pub fn parse_ndjson_stream(src: &[u8], names: &mut NameArena, lvls: &mut LevelAr
                 let exp_id: u64 = if bytes_eq(k0, b"in") { name_tab.len() as u64 } else if bytes_eq(k0, b"il") { lvl_tab.len() as u64 } else { expr_tab.len() as u64 };
                 if got_id != exp_id || exp_id >= (BVAR_MAX_EXCLUSIVE as u64) { return Result::Err(err_line_id(line_no, "non-dense or invalid table ID ", got_id, "")); }
                 let (vl, vh) = next_key(src, &mut c, &mut top_f, line_no)?;
-                let vtag = &src[vl..vh];
+                let vtag = span_of(src, vl, vh);
                 if bytes_eq(k0, b"ie") {
                     expr_tab.push(parse_ie_entry(src, &mut c, vtag, name_tab.as_slice(), lvl_tab.as_slice(), expr_tab.as_slice(), lvls, exprs, &mut saw_nat_lit, &mut saw_str_lit, line_no)?);
                 } else if bytes_eq(k0, b"in") {
-                    let (is_str, is_num) = (bytes_eq(vtag, b"str"), bytes_eq(vtag, b"num"));
-                    if !is_str && !is_num { return Result::Err(err_line(line_no, "unknown name variant")); }
-                    expect_b(src, &mut c, b'{');
-                    let (mut pre, mut num_v, mut seen, mut nf, mut sv) = (NAME_ANON, 0u64, 0u32, true, String::new());
-                    while c.ok && c.pos < c.hi && peek_b(src, &mut c) != b'}' decreases c.hi - c.pos {
-                        let nb = c.pos; let (fl, fh) = next_key(src, &mut c, &mut nf, line_no)?; let fk = &src[fl..fh];
-                        if bytes_eq(fk, b"pre") && mark_bit(&mut seen, 1u32) { pre = read_ref(src, &mut c, name_tab.as_slice(), "NameId", line_no)?; }
-                        else if is_str && bytes_eq(fk, b"str") && mark_bit(&mut seen, 2u32) { sv = decode_json_str(src, &mut c, line_no)?; }
-                        else if is_num && bytes_eq(fk, b"i") && mark_bit(&mut seen, 2u32) { num_v = read_u64_j(src, &mut c); }
-                        else { c.ok = false; break; }
-                        if c.pos <= nb { c.ok = false; break; }
-                    }
-                    expect_b(src, &mut c, b'}'); if !c.ok || seen != 3u32 { return Result::Err(err_line(line_no, "malformed name entry")); }
-                    name_tab.push(if is_str { names.mk_str(pre, sv.as_str()) } else { names.mk_num(pre, num_v) });
+                    let nid = parse_name_body(src, &mut c, vtag, name_tab.as_slice(), names, line_no)?;
+                    name_tab.push(nid);
                 } else {
-                    let lid = if bytes_eq(vtag, b"succ") { lvls.mk_succ(read_ref(src, &mut c, lvl_tab.as_slice(), "LevelId", line_no)?) }
-                    else if bytes_eq(vtag, b"param") { lvls.mk_param(read_ref(src, &mut c, name_tab.as_slice(), "NameId", line_no)?) }
-                    else if bytes_eq(vtag, b"max") || bytes_eq(vtag, b"imax") {
-                        let pair = read_ref_vec(src, &mut c, lvl_tab.as_slice(), "LevelId", line_no)?;
-                        if pair.len() != 2usize { return Result::Err(err_line(line_no, "max/imax expects 2 levels")); }
-                        if bytes_eq(vtag, b"max") { lvls.mk_max(pair[0usize], pair[1usize]) } else { lvls.mk_imax(pair[0usize], pair[1usize]) }
-                    } else { return Result::Err(err_line(line_no, "unknown level variant")); };
+                    let lid = parse_level_body(src, &mut c, vtag, name_tab.as_slice(), lvl_tab.as_slice(), lvls, line_no)?;
                     lvl_tab.push(lid);
                 }
                 last_was_decl = false;
@@ -1606,33 +1804,15 @@ pub fn parse_ndjson_stream(src: &[u8], names: &mut NameArena, lvls: &mut LevelAr
                 if !c.ok { return Result::Err(err_line(line_no, "malformed table value")); }
                 let (tl, th) = next_key(src, &mut c, &mut top_f, line_no)?;
                 let got_id = read_u64_j(src, &mut c);
-                let (tk, vtag) = (&src[tl..th], &src[k0_lo..k0_hi]);
+                let (tk, vtag) = (span_of(src, tl, th), span_of(src, k0_lo, k0_hi));
                 let exp_id: u64 = if bytes_eq(tk, b"in") { name_tab.len() as u64 } else if bytes_eq(tk, b"il") { lvl_tab.len() as u64 } else if bytes_eq(tk, b"ie") { expr_tab.len() as u64 } else { return Result::Err(err_line(line_no, "unknown top-level record tag")); };
                 if !c.ok || got_id != exp_id || exp_id >= (BVAR_MAX_EXCLUSIVE as u64) { return Result::Err(err_line_id(line_no, "non-dense or invalid table ID ", got_id, "")); }
                 let mut vc = Cur { hi: ph, pos: pl, ok: true };
                 if bytes_eq(tk, b"in") {
-                    let (is_str, is_num) = (bytes_eq(vtag, b"str"), bytes_eq(vtag, b"num"));
-                    if !is_str && !is_num { return Result::Err(err_line(line_no, "unknown name variant")); }
-                    expect_b(src, &mut vc, b'{');
-                    let (mut pre, mut num_v, mut seen, mut nf, mut sv) = (NAME_ANON, 0u64, 0u32, true, String::new());
-                    while vc.ok && vc.pos < vc.hi && peek_b(src, &mut vc) != b'}' decreases vc.hi - vc.pos {
-                        let nb = vc.pos; let (fl, fh) = next_key(src, &mut vc, &mut nf, line_no)?; let fk = &src[fl..fh];
-                        if bytes_eq(fk, b"pre") && mark_bit(&mut seen, 1u32) { pre = read_ref(src, &mut vc, name_tab.as_slice(), "NameId", line_no)?; }
-                        else if is_str && bytes_eq(fk, b"str") && mark_bit(&mut seen, 2u32) { sv = decode_json_str(src, &mut vc, line_no)?; }
-                        else if is_num && bytes_eq(fk, b"i") && mark_bit(&mut seen, 2u32) { num_v = read_u64_j(src, &mut vc); }
-                        else { vc.ok = false; break; }
-                        if vc.pos <= nb { vc.ok = false; break; }
-                    }
-                    expect_b(src, &mut vc, b'}'); if !vc.ok || seen != 3u32 { return Result::Err(err_line(line_no, "malformed name entry")); }
-                    name_tab.push(if is_str { names.mk_str(pre, sv.as_str()) } else { names.mk_num(pre, num_v) });
+                    let nid = parse_name_body(src, &mut vc, vtag, name_tab.as_slice(), names, line_no)?;
+                    name_tab.push(nid);
                 } else if bytes_eq(tk, b"il") {
-                    let lid = if bytes_eq(vtag, b"succ") { lvls.mk_succ(read_ref(src, &mut vc, lvl_tab.as_slice(), "LevelId", line_no)?) }
-                    else if bytes_eq(vtag, b"param") { lvls.mk_param(read_ref(src, &mut vc, name_tab.as_slice(), "NameId", line_no)?) }
-                    else if bytes_eq(vtag, b"max") || bytes_eq(vtag, b"imax") {
-                        let pair = read_ref_vec(src, &mut vc, lvl_tab.as_slice(), "LevelId", line_no)?;
-                        if pair.len() != 2usize { return Result::Err(err_line(line_no, "max/imax expects 2 levels")); }
-                        if bytes_eq(vtag, b"max") { lvls.mk_max(pair[0usize], pair[1usize]) } else { lvls.mk_imax(pair[0usize], pair[1usize]) }
-                    } else { return Result::Err(err_line(line_no, "unknown level variant")); };
+                    let lid = parse_level_body(src, &mut vc, vtag, name_tab.as_slice(), lvl_tab.as_slice(), lvls, line_no)?;
                     lvl_tab.push(lid);
                 } else {
                     expr_tab.push(parse_ie_entry(src, &mut vc, vtag, name_tab.as_slice(), lvl_tab.as_slice(), expr_tab.as_slice(), lvls, exprs, &mut saw_nat_lit, &mut saw_str_lit, line_no)?);

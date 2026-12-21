@@ -25,13 +25,16 @@ typedef void (*tl_fn_ptr)(void);
 extern void *memcpy(void *, const void *, tl_usize);
 extern void *memmove(void *, const void *, tl_usize);
 extern void *memset(void *, int, tl_usize);
+extern void tl_a64_trap(u64);
 static void tl_memcpy(void *d, const void *s, tl_usize n){if(n>0UL)memcpy(d,s,n);}
 static void tl_memmove(void *d, const void *s, tl_usize n){if(n>0UL)memmove(d,s,n);}
 static u8 *tl_ptr_add(u8 *p, u64 b){return (u8 *)((tl_usize)p+(tl_usize)b);}
 static u32 tl_ld_u32(const u8 *p){u32 v;memcpy(&v,p,4);return v;}
+static u64 tl_ld_u64(const u8 *p){u64 v;memcpy(&v,p,8);return v;}
 static u8 *tl_ld_ptr(const u8 *p){u8 *v;memcpy(&v,p,sizeof(u8 *));return v;}
 static void tl_st_u32(u8 *p, u32 v){memcpy(p,&v,4);}
-static u32 tl_add_u32(u32 a,u32 b){return a+b;}
+static u32 tl_add_u32(u32 a,u32 b){u32 r=a+b;if(r<a){tl_a64_trap(5UL);}return r;}
+static void tl_bounds(u64 i,u64 n){if(i>=n){tl_a64_trap(6UL);}}
 extern void tl_compiler_front_lex__from_raw__d0c610a1(u8 *__ret, u32 p0);
 extern u32 tl_lang_int__narrow__01afc019(u64 p0);
 extern u64 tl_std_alloc_hashmap__len__ed86fca8(u8 *p0);
@@ -181,8 +184,8 @@ void tl_std_alloc_arena__alloc__a0742ac9(u8 *__ret, u8 *p0, const u8 *p1){
 void tl_std_alloc_arena__alloc__a745f5f9(u8 *__ret, u8 *p0, const u8 *p1){
  u32 v7=0;
  u64 v5=0;
- u64 v1[68],v11[1];
- tl_memcpy(v1,p1,544u);
+ u64 v1[69],v11[1];
+ tl_memcpy(v1,p1,552u);
  v5=tl_std_alloc_hashmap__len__ed86fca8(p0);
  v7=tl_lang_int__narrow__01afc019(v5);
  tl_std_alloc_vec__push__4176e1c2(p0,(u8*)v1);
@@ -337,31 +340,37 @@ void tl_std_alloc_arena__get__e3dd3d72(u8 *__ret, u8 *p0, const u8 *p1){
 /* <std::alloc::arena::Arena<compiler::front::parse::Block> as Index>::index<compiler::front::parse::Block> */
 u8 * tl_std_alloc_arena__index__10d5c268(u8 *p0, const u8 *p1){
  u64 v4=0;
- u8 *v5=0;
+ u8 *v3=0,*v5=0;
  u64 v1[1];
  tl_memcpy(v1,p1,4u);
+ v3=p0;
  v4=tl_std_alloc_arena__as_usize__03f0529e((u8*)v1);
- v5=tl_ld_ptr(tl_ptr_add(p0,0UL));
+ v5=tl_ld_ptr(tl_ptr_add(v3,0UL));
+ tl_bounds((u64)(v4),tl_ld_u64(tl_ptr_add(v3,16UL)));
  return tl_ptr_add(v5,(u64)(v4)*28UL);
 }
 /* <std::alloc::arena::Arena<compiler::front::parse::Pat> as Index>::index<compiler::front::parse::Pat> */
 u8 * tl_std_alloc_arena__index__61eea520(u8 *p0, const u8 *p1){
  u64 v4=0;
- u8 *v5=0;
+ u8 *v3=0,*v5=0;
  u64 v1[1];
  tl_memcpy(v1,p1,4u);
+ v3=p0;
  v4=tl_std_alloc_arena__as_usize__03f0529e((u8*)v1);
- v5=tl_ld_ptr(tl_ptr_add(p0,0UL));
+ v5=tl_ld_ptr(tl_ptr_add(v3,0UL));
+ tl_bounds((u64)(v4),tl_ld_u64(tl_ptr_add(v3,16UL)));
  return tl_ptr_add(v5,(u64)(v4)*256UL);
 }
 /* <std::alloc::arena::Arena<compiler::front::parse::Expr> as Index>::index<compiler::front::parse::Expr> */
 u8 * tl_std_alloc_arena__index__773653ac(u8 *p0, const u8 *p1){
  u64 v4=0;
- u8 *v5=0;
+ u8 *v3=0,*v5=0;
  u64 v1[1];
  tl_memcpy(v1,p1,4u);
+ v3=p0;
  v4=tl_std_alloc_arena__as_usize__03f0529e((u8*)v1);
- v5=tl_ld_ptr(tl_ptr_add(p0,0UL));
+ v5=tl_ld_ptr(tl_ptr_add(v3,0UL));
+ tl_bounds((u64)(v4),tl_ld_u64(tl_ptr_add(v3,16UL)));
  return tl_ptr_add(v5,(u64)(v4)*176UL);
 }
 /* <std::alloc::arena::Id<compiler::front::parse::Item>>::index<compiler::front::parse::Item> */
@@ -373,11 +382,13 @@ u32 tl_std_alloc_arena__index__9834287c(const u8 *p0){
 /* <std::alloc::arena::Arena<compiler::front::parse::TypeAst> as Index>::index<compiler::front::parse::TypeAst> */
 u8 * tl_std_alloc_arena__index__ce7b77bf(u8 *p0, const u8 *p1){
  u64 v4=0;
- u8 *v5=0;
+ u8 *v3=0,*v5=0;
  u64 v1[1];
  tl_memcpy(v1,p1,4u);
+ v3=p0;
  v4=tl_std_alloc_arena__as_usize__03f0529e((u8*)v1);
- v5=tl_ld_ptr(tl_ptr_add(p0,0UL));
+ v5=tl_ld_ptr(tl_ptr_add(v3,0UL));
+ tl_bounds((u64)(v4),tl_ld_u64(tl_ptr_add(v3,16UL)));
  return tl_ptr_add(v5,(u64)(v4)*120UL);
 }
 /* <std::alloc::arena::IdRange<compiler::front::parse::AttrAst>>::len<compiler::front::parse::AttrAst> */

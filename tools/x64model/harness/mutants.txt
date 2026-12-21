@@ -1,0 +1,20 @@
+# file~sed expression~what it breaks. Every mutant must be caught by the differential test.
+Basic.lean~s/(some (Nat.ble s.mod (a + b)))/(some (Nat.blt s.mod (a + b)))/~add: carry boundary
+Basic.lean~s/(some ((msb s a != msb s b) && (msb s r != msb s a))))/(some ((msb s a == msb s b) \&\& (msb s r != msb s a))))/~sub: overflow rule
+Basic.lean~s/let v := Nat.xor v (Nat.shiftRight v 4)/let v := v/~parity folds 4 bits instead of 8
+Basic.lean~s/(bif Nat.beq c 1 then some (msb s a) else none))/(bif Nat.beq c 1 then some false else none))/~shr: OF for count 1
+Basic.lean~s/Nat.shiftRight a c + (s.mod - Nat.shiftLeft 1 (s.bits - c))/Nat.shiftRight a c/~sar: no sign fill
+Basic.lean~s/else some (bif qneg then negS s q else q, bif nneg then negS s r else r)/else some (bif qneg then negS s q else q, bif qneg then negS s r else r)/~idiv: remainder sign
+Basic.lean~s/0x82F63B78/0xEDB88320/~crc32: wrong polynomial
+Basic.lean~s/let ovf := bif neg then Nat.blt s.half p else Nat.ble s.half p/let ovf := Nat.ble s.half p/~imul: overflow at most negative
+Basic.lean~s/| n + 1 => bif Nat.beq (x % 2) 0 then tzcntAux (x \/ 2) n + 1 else 0/| n + 1 => bif Nat.beq (x % 2) 0 then tzcntAux (x \/ 2) n else 0/~tzcnt: miscounts
+Machine.lean~s/| .s32 => v % two32$/| .s32 => old - old % two32 + v % two32/~32-bit write keeps upper half
+Machine.lean~s/let c := cnt % (match w with | .s64 => 64 | _ => 32)/let c := cnt % 64/~shift count mask
+Machine.lean~s/pf := some false, zf := some (Nat.beq x 0),/pf := some true, zf := some (Nat.beq x 0),/~popcnt: PF
+Machine.lean~s/(bif msb w (s.reg 0) then w.mod - 1 else 0)/(bif msb .s32 (s.reg 0) then w.mod - 1 else 0)/~cqo reads bit 31
+Machine.lean~s/| .movzxB dst src => adv next (s.setW .s32 dst (s.reg src % 256))/| .movzxB dst src => adv next (s.setW .s8 dst (s.reg src % 256))/~movzx: no zero extension
+Machine.lean~s/adv next ((s.setReg 4 ((a + 8) % two64)).setReg r v)/adv next ((s.setReg r v).setReg 4 ((a + 8) % two64))/~pop rsp order
+Machine.lean~s/| some c => adv next (s.setW w dst (bif c then s.reg src else s.reg dst))/| some c => adv next (bif c then s.setW w dst (s.reg src) else s)/~cmov32 keeps upper half when false
+Decode.lean~s/| 5 => some .shr$/| 5 => some .sar/;s/| 7 => some .sar$/| 7 => some .shr/~shr/sar swapped
+Decode.lean~s/some (m \/ 8 % 8 + 8 \* rexR rex, m % 8 + 8 \* rexB rex)/some (m \/ 8 % 8 + 8 * rexR rex, m % 8)/~REX.B ignored
+Decode.lean~s/bif Nat.beq d 0 && !Nat.beq rm 5 then none else some (imm8s d, 1)/bif Nat.beq d 0 \&\& !Nat.beq rm 5 then none else some (d, 1)/~disp8 not sign-extended

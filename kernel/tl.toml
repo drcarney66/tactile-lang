@@ -5,6 +5,7 @@
 name = "kernel"
 version = "0.1.0"
 kind = "lib"
+entry = "lib.tl"
 
 [dependencies]
 door = { path = "../door" }

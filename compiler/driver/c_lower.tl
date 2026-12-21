@@ -5,19 +5,20 @@
 //! alongside `std/os/rt/tl_rt_posix.c` with zero `-I` flags, zero C23/GNU extensions, zero `'a`
 //! lifetimes, and zero duplicate frontend or monomorphizer logic (reuses `crate::a64_mono` directly).
 
+use crate::mono_text::mono_join_three;
 use crate::a64_mono::{
     MonoProgram, MonoTy, MonoTyArena, MonoWorklist, ResolvedCall, ResolvedMethod, TY_BOOL, TY_CHAR,
     TY_I8, TY_I16, TY_I32, TY_I64, TY_ISIZE, TY_NEVER, TY_STR, TY_U8, TY_U16, TY_U32, TY_U64,
-    TY_UNIT, TY_USIZE, eval_const_expr, load_mono_program, load_mono_program_with_extra,
+    TY_UNIT, TY_USIZE, eval_const_expr, eval_const_expr_at, eval_const_item_value, impl_self_type_key, load_mono_program, load_mono_program_with_extra, Checked,
     mono_align_up, mono_decl_ident, mono_path_seg_str, mono_push_u32_dec, mono_push_u64_dec,
-    mono_span_ident, resolve_default_entry_path, resolve_type_ast, unify_type_ast_with_mono,
+    mono_span_ident, named_prim, resolve_default_entry_path, resolve_type_ast, unify_type_ast_with_mono,
 };
 use compiler::front::lex::{IntSuffix, Span};
 use compiler::front::parse::{
     ArgAst, ArmBody, AssignOp, AstArena, AttrArgAst, AttrAst, BinOp, BlockId, ClosureBody, ExprId,
     ExprKind, ExprPathOrQual, FieldInitAst, FieldPatAst, FnItem, GenericArgAst, GenericParamAst,
     HandlerArm, ImplMemberKind, ItemId, ItemKind, LitAst, MatchArm, PatElem, PatId, PatKind,
-    RangeEndAst, StmtKind, TypeId, TypePathAst, UnOp,
+    PathSegKind, RangeEndAst, StmtKind, TypeId, TypePathAst, UnOp,
 };
 use lang::bool::bool;
 use lang::char::char;
@@ -761,6 +762,18 @@ fn parse_prim_split(tag: &str) -> (String, String) with Alloc {
     (String::from_str(tag), String::new())
 }
 
+/// The primitive an `as` target names itself, by any path or `use` name. An alias is not read
+/// through: the cast is refused rather than skipped.
+fn c_cast_target(prog: &MonoProgram, file_idx: usize, target: &Vec<PathSegKind>) -> Option<u32> with Alloc {
+    let src = prog.file_src(file_idx);
+    let mut segs: Vec<String> = Vec::with_capacity(target.len());
+    for i in 0usize..target.len() {
+        segs.push(mono_path_seg_str(src, target[i]));
+    }
+    let to = named_prim(prog, file_idx, &segs);
+    if to == TY_UNIT { Option::None } else { Option::Some(to) }
+}
+
 fn prim_prefix_to_ty(prefix: &str) -> Option<u32> {
     if prefix == "u8" {
         Option::Some(TY_U8)
@@ -1043,11 +1056,54 @@ fn c_scalar_cast_expr(tys: &MonoTyArena, from_ty: u32, to_ty: u32, expr: &str) -
     out
 }
 
-/// Emits a strict UB-free C99 scalar binary expression matching AArch64 wrapping/two's-complement semantics.
+/// Width in bits of an integer-like scalar (`bool` and `char` count as unsigned).
+fn c_int_bits(tys: &MonoTyArena, ty_id: u32) -> u32 {
+    match tys.get(ty_id) {
+        MonoTy::Bool => 1u32,
+        MonoTy::U8 | MonoTy::I8 => 8u32,
+        MonoTy::U16 | MonoTy::I16 => 16u32,
+        MonoTy::U32 | MonoTy::I32 | MonoTy::Char => 32u32,
+        _ => 64u32,
+    }
+}
+
+/// The C condition under which `T::narrow(p0)` stops, empty when every source value fits.
+fn c_narrow_fails(tys: &MonoTyArena, from_ty: u32, to_ty: u32) -> String with Alloc {
+    let from_signed = tys.is_signed(from_ty);
+    let to_signed = tys.is_signed(to_ty);
+    // Magnitude bits on each side.
+    let from_bits = c_int_bits(tys, from_ty) - if from_signed { 1u32 } else { 0u32 };
+    let to_bits = c_int_bits(tys, to_ty) - if to_signed { 1u32 } else { 0u32 };
+    let mut cond = String::new();
+    if from_signed && !to_signed {
+        cond.push_str("p0<0");
+    }
+    if from_bits > to_bits {
+        if !cond.is_empty() { cond.push_str("||"); }
+        let max: u64 = (1u64 << to_bits) - 1u64;
+        if from_signed && to_signed {
+            cond.push_str("(i64)p0<-");
+            mono_push_u64_dec(&mut cond, max);
+            cond.push_str("L-1L||(i64)p0>");
+            mono_push_u64_dec(&mut cond, max);
+            cond.push_str("L");
+        } else {
+            cond.push_str("(u64)p0>");
+            mono_push_u64_dec(&mut cond, max);
+            cond.push_str("UL");
+        }
+    }
+    cond
+}
+
+/// Emits a strict UB-free C99 scalar binary expression. Operators stop where the Core0 checked
+/// ops do (overflow, a zero divisor, `MIN / -1`, a shift by the width or more); `wraps` selects
+/// the `wrapping_*` forms, of which only a zero divisor stops.
 fn c_scalar_binop_expr(
     tys: &MonoTyArena,
     ty_id: u32,
     op: BinOp,
+    wraps: bool,
     lhs: &str,
     rhs: &str,
 ) -> String with Alloc {
@@ -1087,16 +1143,16 @@ fn c_scalar_binop_expr(
 
     let suf = c_scalar_helper_suf(tys, ty_id);
     let helper_prefix: &str = match op {
-        BinOp::Add => "tl_add_",
-        BinOp::Sub => "tl_sub_",
-        BinOp::Mul => "tl_mul_",
-        BinOp::Div => "tl_div_",
-        BinOp::Rem => "tl_rem_",
+        BinOp::Add => if wraps { "tl_wadd_" } else { "tl_add_" },
+        BinOp::Sub => if wraps { "tl_wsub_" } else { "tl_sub_" },
+        BinOp::Mul => if wraps { "tl_wmul_" } else { "tl_mul_" },
+        BinOp::Div => if wraps && tys.is_signed(ty_id) { "tl_wdiv_" } else { "tl_div_" },
+        BinOp::Rem => if wraps && tys.is_signed(ty_id) { "tl_wrem_" } else { "tl_rem_" },
         BinOp::BitAnd => "tl_and_",
         BinOp::BitOr => "tl_or_",
         BinOp::BitXor => "tl_xor_",
-        BinOp::Shl => "tl_shl_",
-        BinOp::Shr => "tl_shr_",
+        BinOp::Shl => if wraps { "tl_wshl_" } else { "tl_shl_" },
+        BinOp::Shr => if wraps { "tl_wshr_" } else { "tl_shr_" },
         _ => "tl_add_",
     };
     out.push_str(helper_prefix);
@@ -1106,7 +1162,7 @@ fn c_scalar_binop_expr(
     out.push_str(", ");
     match op {
         BinOp::Shl | BinOp::Shr => {
-            out.push_str("(u32)(");
+            out.push_str("(u64)(");
             out.push_str(rhs);
             out.push(')');
         }
@@ -1274,6 +1330,12 @@ struct CModule {
     pub entry_inst_idx: usize,
     pub entry_sym_name: String,
     pub first_err: String,
+    /// Instances whose symbol emitted code uses, in first-use order: exactly these are lowered.
+    /// Guessing a type also instantiates, often with unresolved generics, and calls nothing.
+    pub used: Vec<usize>,
+    pub is_used: Vec<bool>,
+    /// Comparison helper symbol per `(type << 1) | is_order`.
+    pub cmp_helpers: HashMap<u64, String>,
 }
 
 impl Drop for CModule {
@@ -1297,8 +1359,14 @@ impl Drop for CModule {
             entry_inst_idx: _,
             entry_sym_name,
             first_err,
+            cmp_helpers,
+            used,
+            is_used,
         } = self;
         let _ = (
+            used,
+            is_used,
+            cmp_helpers,
             wl,
             rodata_items,
             rodata_key_to_sym,
@@ -1380,6 +1448,9 @@ impl CModule {
             entry_inst_idx: 0usize,
             entry_sym_name: String::from_str(entry_sym_name),
             first_err: String::new(),
+            cmp_helpers: HashMap::new(),
+            used: Vec::with_capacity(512usize),
+            is_used: Vec::with_capacity(512usize),
         }
     }
 
@@ -1595,6 +1666,15 @@ impl CModule {
 
     fn c_sym_for_inst(&mut self, prog: &MonoProgram, inst_idx: usize) -> String with Alloc + div {
         self.ensure_inst_sym_and_desc(prog, inst_idx);
+        while self.is_used.len() <= inst_idx
+            decreases inst_idx + 1usize - self.is_used.len()
+        {
+            self.is_used.push(false);
+        }
+        if !self.is_used[inst_idx] {
+            self.is_used.update(inst_idx, |u| { *u = true; });
+            self.used.push(inst_idx);
+        }
         self.inst_c_syms[inst_idx].clone()
     }
 
@@ -1735,43 +1815,34 @@ fn emit_c99_used_externs_and_helpers(out: &mut String, refs: &mut HashMap<String
         c_refs_add(refs, "tl_ld_ptr");
         c_refs_add(refs, "tl_memcmp");
     }
-    let signed_u8_ops: [&str; 10] = [
-        "tl_add_i8", "tl_sub_i8", "tl_mul_i8", "tl_and_i8", "tl_or_i8",
-        "tl_xor_i8", "tl_shl_i8", "tl_shr_i8", "tl_neg_i8", "tl_bnot_i8",
+    // A signed helper that reinterprets unsigned bits needs the matching converter.
+    let bit_ops: [&str; 12] = [
+        "tl_and_", "tl_or_", "tl_xor_", "tl_shl_", "tl_shr_", "tl_bnot_",
+        "tl_wadd_", "tl_wsub_", "tl_wmul_", "tl_wshl_", "tl_wshr_", "tl_wneg_",
     ];
-    for i in 0usize..signed_u8_ops.len() {
-        if c_refs_has(refs, signed_u8_ops[i]) { c_refs_add(refs, "tl_u8_to_i8"); break; }
+    let signed_tys: [&str; 4] = ["i8", "i16", "i32", "i64"];
+    let signed_convs: [&str; 4] = ["tl_u8_to_i8", "tl_u16_to_i16", "tl_u32_to_i32", "tl_u64_to_i64"];
+    for t in 0usize..signed_tys.len() {
+        for i in 0usize..bit_ops.len() {
+            let mut name = String::from_str(bit_ops[i]);
+            name.push_str(signed_tys[t]);
+            if c_refs_has(refs, name.as_str()) { c_refs_add(refs, signed_convs[t]); break; }
+        }
     }
-    let signed_u16_ops: [&str; 10] = [
-        "tl_add_i16", "tl_sub_i16", "tl_mul_i16", "tl_and_i16", "tl_or_i16",
-        "tl_xor_i16", "tl_shl_i16", "tl_shr_i16", "tl_neg_i16", "tl_bnot_i16",
+    // Every checked helper, and every division, stops through `tl_a64_trap`.
+    let checked_ops: [&str; 10] = [
+        "tl_add_", "tl_sub_", "tl_mul_", "tl_div_", "tl_rem_", "tl_shl_", "tl_shr_", "tl_neg_",
+        "tl_wdiv_", "tl_wrem_",
     ];
-    for i in 0usize..signed_u16_ops.len() {
-        if c_refs_has(refs, signed_u16_ops[i]) { c_refs_add(refs, "tl_u16_to_i16"); break; }
+    let int_tys: [&str; 8] = ["u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64"];
+    for t in 0usize..int_tys.len() {
+        for i in 0usize..checked_ops.len() {
+            let mut name = String::from_str(checked_ops[i]);
+            name.push_str(int_tys[t]);
+            if c_refs_has(refs, name.as_str()) { c_refs_add(refs, "tl_a64_trap"); }
+        }
     }
-    let signed_u32_ops: [&str; 10] = [
-        "tl_add_i32", "tl_sub_i32", "tl_mul_i32", "tl_and_i32", "tl_or_i32",
-        "tl_xor_i32", "tl_shl_i32", "tl_shr_i32", "tl_neg_i32", "tl_bnot_i32",
-    ];
-    for i in 0usize..signed_u32_ops.len() {
-        if c_refs_has(refs, signed_u32_ops[i]) { c_refs_add(refs, "tl_u32_to_i32"); break; }
-    }
-    let signed_u64_ops: [&str; 10] = [
-        "tl_add_i64", "tl_sub_i64", "tl_mul_i64", "tl_and_i64", "tl_or_i64",
-        "tl_xor_i64", "tl_shl_i64", "tl_shr_i64", "tl_neg_i64", "tl_bnot_i64",
-    ];
-    for i in 0usize..signed_u64_ops.len() {
-        if c_refs_has(refs, signed_u64_ops[i]) { c_refs_add(refs, "tl_u64_to_i64"); break; }
-    }
-    let div_ops: [&str; 16] = [
-        "tl_div_u8", "tl_rem_u8", "tl_div_i8", "tl_rem_i8",
-        "tl_div_u16", "tl_rem_u16", "tl_div_i16", "tl_rem_i16",
-        "tl_div_u32", "tl_rem_u32", "tl_div_i32", "tl_rem_i32",
-        "tl_div_u64", "tl_rem_u64", "tl_div_i64", "tl_rem_i64",
-    ];
-    for i in 0usize..div_ops.len() {
-        if c_refs_has(refs, div_ops[i]) { c_refs_add(refs, "tl_a64_trap"); break; }
-    }
+    if c_refs_has(refs, "tl_bounds") || c_refs_has(refs, "tl_bounds_range") { c_refs_add(refs, "tl_a64_trap"); }
     let memcpy_users: [&str; 25] = [
         "tl_memcpy",
         "tl_ld_u8", "tl_ld_i8", "tl_ld_u16", "tl_ld_i16", "tl_ld_u32", "tl_ld_i32",
@@ -1860,109 +1931,160 @@ fn emit_c99_used_externs_and_helpers(out: &mut String, refs: &mut HashMap<String
     if c_refs_has(refs, "tl_u32_to_i32") { out.push_str("static i32 tl_u32_to_i32(u32 u){i32 r;memcpy(&r,&u,4);return r;}\n"); }
     if c_refs_has(refs, "tl_u64_to_i64") { out.push_str("static i64 tl_u64_to_i64(u64 u){i64 r;memcpy(&r,&u,8);return r;}\n"); }
 
-    if c_refs_has(refs, "tl_add_u8") { out.push_str("static u8 tl_add_u8(u8 a,u8 b){return (u8)((u32)a+(u32)b);}\n"); }
-    if c_refs_has(refs, "tl_sub_u8") { out.push_str("static u8 tl_sub_u8(u8 a,u8 b){return (u8)((u32)a-(u32)b);}\n"); }
-    if c_refs_has(refs, "tl_mul_u8") { out.push_str("static u8 tl_mul_u8(u8 a,u8 b){return (u8)((u32)a*(u32)b);}\n"); }
+    if c_refs_has(refs, "tl_add_u8") { out.push_str("static u8 tl_add_u8(u8 a,u8 b){u32 r=(u32)a+(u32)b;if(r>255u){tl_a64_trap(5UL);}return (u8)r;}\n"); }
+    if c_refs_has(refs, "tl_sub_u8") { out.push_str("static u8 tl_sub_u8(u8 a,u8 b){if(a<b){tl_a64_trap(5UL);}return (u8)((u32)a-(u32)b);}\n"); }
+    if c_refs_has(refs, "tl_mul_u8") { out.push_str("static u8 tl_mul_u8(u8 a,u8 b){u32 r=(u32)a*(u32)b;if(r>255u){tl_a64_trap(5UL);}return (u8)r;}\n"); }
     if c_refs_has(refs, "tl_div_u8") { out.push_str("static u8 tl_div_u8(u8 a,u8 b){if(b==0u){tl_a64_trap(4UL);return 0u;}return (u8)(a/b);}\n"); }
     if c_refs_has(refs, "tl_rem_u8") { out.push_str("static u8 tl_rem_u8(u8 a,u8 b){if(b==0u){tl_a64_trap(4UL);return 0u;}return (u8)(a%b);}\n"); }
     if c_refs_has(refs, "tl_and_u8") { out.push_str("static u8 tl_and_u8(u8 a,u8 b){return (u8)(a&b);}\n"); }
     if c_refs_has(refs, "tl_or_u8") { out.push_str("static u8 tl_or_u8(u8 a,u8 b){return (u8)(a|b);}\n"); }
     if c_refs_has(refs, "tl_xor_u8") { out.push_str("static u8 tl_xor_u8(u8 a,u8 b){return (u8)(a^b);}\n"); }
-    if c_refs_has(refs, "tl_shl_u8") { out.push_str("static u8 tl_shl_u8(u8 a,u32 s){return (u8)((u32)a<<(s&7u));}\n"); }
-    if c_refs_has(refs, "tl_shr_u8") { out.push_str("static u8 tl_shr_u8(u8 a,u32 s){return (u8)((u32)a>>(s&7u));}\n"); }
-    if c_refs_has(refs, "tl_neg_u8") { out.push_str("static u8 tl_neg_u8(u8 a){return (u8)(0u-(u32)a);}\n"); }
+    if c_refs_has(refs, "tl_shl_u8") { out.push_str("static u8 tl_shl_u8(u8 a,u64 s){if(s>=8UL){tl_a64_trap(5UL);}return (u8)((u32)a<<(s&7UL));}\n"); }
+    if c_refs_has(refs, "tl_wshl_u8") { out.push_str("static u8 tl_wshl_u8(u8 a,u64 s){return (u8)((u32)a<<(s&7UL));}\n"); }
+    if c_refs_has(refs, "tl_shr_u8") { out.push_str("static u8 tl_shr_u8(u8 a,u64 s){if(s>=8UL){tl_a64_trap(5UL);}return (u8)((u32)a>>(s&7UL));}\n"); }
+    if c_refs_has(refs, "tl_wshr_u8") { out.push_str("static u8 tl_wshr_u8(u8 a,u64 s){return (u8)((u32)a>>(s&7UL));}\n"); }
+    if c_refs_has(refs, "tl_neg_u8") { out.push_str("static u8 tl_neg_u8(u8 a){if(a!=0u){tl_a64_trap(5UL);}return 0u;}\n"); }
+    if c_refs_has(refs, "tl_wneg_u8") { out.push_str("static u8 tl_wneg_u8(u8 a){return (u8)(0u-(u32)a);}\n"); }
     if c_refs_has(refs, "tl_bnot_u8") { out.push_str("static u8 tl_bnot_u8(u8 a){return (u8)(~(u32)a);}\n"); }
-
-    if c_refs_has(refs, "tl_add_i8") { out.push_str("static i8 tl_add_i8(i8 a,i8 b){return tl_u8_to_i8((u8)((u32)(u8)a+(u32)(u8)b));}\n"); }
-    if c_refs_has(refs, "tl_sub_i8") { out.push_str("static i8 tl_sub_i8(i8 a,i8 b){return tl_u8_to_i8((u8)((u32)(u8)a-(u32)(u8)b));}\n"); }
-    if c_refs_has(refs, "tl_mul_i8") { out.push_str("static i8 tl_mul_i8(i8 a,i8 b){return tl_u8_to_i8((u8)((u32)(u8)a*(u32)(u8)b));}\n"); }
-    if c_refs_has(refs, "tl_div_i8") { out.push_str("static i8 tl_div_i8(i8 a,i8 b){if(b==0){tl_a64_trap(4UL);return 0;}if(a==-128&&b==-1)return a;return (i8)((i32)a/(i32)b);}\n"); }
-    if c_refs_has(refs, "tl_rem_i8") { out.push_str("static i8 tl_rem_i8(i8 a,i8 b){if(b==0){tl_a64_trap(4UL);return 0;}if(a==-128&&b==-1)return 0;return (i8)((i32)a%(i32)b);}\n"); }
+    if c_refs_has(refs, "tl_wadd_u8") { out.push_str("static u8 tl_wadd_u8(u8 a,u8 b){return (u8)((u32)a+(u32)b);}\n"); }
+    if c_refs_has(refs, "tl_wsub_u8") { out.push_str("static u8 tl_wsub_u8(u8 a,u8 b){return (u8)((u32)a-(u32)b);}\n"); }
+    if c_refs_has(refs, "tl_wmul_u8") { out.push_str("static u8 tl_wmul_u8(u8 a,u8 b){return (u8)((u32)a*(u32)b);}\n"); }
+    if c_refs_has(refs, "tl_add_i8") { out.push_str("static i8 tl_add_i8(i8 a,i8 b){i32 r=(i32)a+(i32)b;if(r<-128||r>127){tl_a64_trap(5UL);return 0;}return (i8)r;}\n"); }
+    if c_refs_has(refs, "tl_sub_i8") { out.push_str("static i8 tl_sub_i8(i8 a,i8 b){i32 r=(i32)a-(i32)b;if(r<-128||r>127){tl_a64_trap(5UL);return 0;}return (i8)r;}\n"); }
+    if c_refs_has(refs, "tl_mul_i8") { out.push_str("static i8 tl_mul_i8(i8 a,i8 b){i32 r=(i32)a*(i32)b;if(r<-128||r>127){tl_a64_trap(5UL);return 0;}return (i8)r;}\n"); }
+    if c_refs_has(refs, "tl_div_i8") { out.push_str("static i8 tl_div_i8(i8 a,i8 b){if(b==0){tl_a64_trap(4UL);return 0;}if(a==-128&&b==-1){tl_a64_trap(5UL);return 0;}return (i8)((i32)a/(i32)b);}\n"); }
+    if c_refs_has(refs, "tl_rem_i8") { out.push_str("static i8 tl_rem_i8(i8 a,i8 b){if(b==0){tl_a64_trap(4UL);return 0;}if(a==-128&&b==-1){tl_a64_trap(5UL);return 0;}return (i8)((i32)a%(i32)b);}\n"); }
+    if c_refs_has(refs, "tl_wdiv_i8") { out.push_str("static i8 tl_wdiv_i8(i8 a,i8 b){if(b==0){tl_a64_trap(4UL);return 0;}if(a==-128&&b==-1)return a;return (i8)((i32)a/(i32)b);}\n"); }
+    if c_refs_has(refs, "tl_wrem_i8") { out.push_str("static i8 tl_wrem_i8(i8 a,i8 b){if(b==0){tl_a64_trap(4UL);return 0;}if(a==-128&&b==-1)return 0;return (i8)((i32)a%(i32)b);}\n"); }
     if c_refs_has(refs, "tl_and_i8") { out.push_str("static i8 tl_and_i8(i8 a,i8 b){return tl_u8_to_i8((u8)((u8)a&(u8)b));}\n"); }
     if c_refs_has(refs, "tl_or_i8") { out.push_str("static i8 tl_or_i8(i8 a,i8 b){return tl_u8_to_i8((u8)((u8)a|(u8)b));}\n"); }
     if c_refs_has(refs, "tl_xor_i8") { out.push_str("static i8 tl_xor_i8(i8 a,i8 b){return tl_u8_to_i8((u8)((u8)a^(u8)b));}\n"); }
-    if c_refs_has(refs, "tl_shl_i8") { out.push_str("static i8 tl_shl_i8(i8 a,u32 s){return tl_u8_to_i8((u8)((u32)(u8)a<<(s&7u)));}\n"); }
-    if c_refs_has(refs, "tl_shr_i8") { out.push_str("static i8 tl_shr_i8(i8 a,u32 s){u32 sh=s&7u;if(sh==0u)return a;u8 r=(u8)((u8)a>>sh);if(a<0)r=(u8)(r|(u8)(~0u<<(8u-sh)));return tl_u8_to_i8(r);}\n"); }
-    if c_refs_has(refs, "tl_neg_i8") { out.push_str("static i8 tl_neg_i8(i8 a){return tl_u8_to_i8((u8)(0u-(u32)(u8)a));}\n"); }
+    if c_refs_has(refs, "tl_shl_i8") { out.push_str("static i8 tl_shl_i8(i8 a,u64 s){if(s>=8UL){tl_a64_trap(5UL);}return tl_u8_to_i8((u8)((u32)(u8)a<<(s&7UL)));}\n"); }
+    if c_refs_has(refs, "tl_wshl_i8") { out.push_str("static i8 tl_wshl_i8(i8 a,u64 s){return tl_u8_to_i8((u8)((u32)(u8)a<<(s&7UL)));}\n"); }
+    if c_refs_has(refs, "tl_shr_i8") { out.push_str("static i8 tl_shr_i8(i8 a,u64 s){if(s>=8UL){tl_a64_trap(5UL);}{u32 sh=(u32)(s&7UL);if(sh==0u)return a;u8 r=(u8)((u8)a>>sh);if(a<0)r=(u8)(r|(u8)(~0u<<(8u-sh)));return tl_u8_to_i8(r);}}\n"); }
+    if c_refs_has(refs, "tl_wshr_i8") { out.push_str("static i8 tl_wshr_i8(i8 a,u64 s){u32 sh=(u32)(s&7UL);if(sh==0u)return a;u8 r=(u8)((u8)a>>sh);if(a<0)r=(u8)(r|(u8)(~0u<<(8u-sh)));return tl_u8_to_i8(r);}\n"); }
+    if c_refs_has(refs, "tl_neg_i8") { out.push_str("static i8 tl_neg_i8(i8 a){if(a==-128){tl_a64_trap(5UL);return 0;}return (i8)(-a);}\n"); }
+    if c_refs_has(refs, "tl_wneg_i8") { out.push_str("static i8 tl_wneg_i8(i8 a){return tl_u8_to_i8((u8)(0u-(u32)(u8)a));}\n"); }
     if c_refs_has(refs, "tl_bnot_i8") { out.push_str("static i8 tl_bnot_i8(i8 a){return tl_u8_to_i8((u8)(~(u32)(u8)a));}\n"); }
-
-    if c_refs_has(refs, "tl_add_u16") { out.push_str("static u16 tl_add_u16(u16 a,u16 b){return (u16)((u32)a+(u32)b);}\n"); }
-    if c_refs_has(refs, "tl_sub_u16") { out.push_str("static u16 tl_sub_u16(u16 a,u16 b){return (u16)((u32)a-(u32)b);}\n"); }
-    if c_refs_has(refs, "tl_mul_u16") { out.push_str("static u16 tl_mul_u16(u16 a,u16 b){return (u16)((u32)a*(u32)b);}\n"); }
+    if c_refs_has(refs, "tl_wadd_i8") { out.push_str("static i8 tl_wadd_i8(i8 a,i8 b){return tl_u8_to_i8((u8)((u32)(u8)a+(u32)(u8)b));}\n"); }
+    if c_refs_has(refs, "tl_wsub_i8") { out.push_str("static i8 tl_wsub_i8(i8 a,i8 b){return tl_u8_to_i8((u8)((u32)(u8)a-(u32)(u8)b));}\n"); }
+    if c_refs_has(refs, "tl_wmul_i8") { out.push_str("static i8 tl_wmul_i8(i8 a,i8 b){return tl_u8_to_i8((u8)((u32)(u8)a*(u32)(u8)b));}\n"); }
+    if c_refs_has(refs, "tl_add_u16") { out.push_str("static u16 tl_add_u16(u16 a,u16 b){u32 r=(u32)a+(u32)b;if(r>65535u){tl_a64_trap(5UL);}return (u16)r;}\n"); }
+    if c_refs_has(refs, "tl_sub_u16") { out.push_str("static u16 tl_sub_u16(u16 a,u16 b){if(a<b){tl_a64_trap(5UL);}return (u16)((u32)a-(u32)b);}\n"); }
+    if c_refs_has(refs, "tl_mul_u16") { out.push_str("static u16 tl_mul_u16(u16 a,u16 b){u32 r=(u32)a*(u32)b;if(r>65535u){tl_a64_trap(5UL);}return (u16)r;}\n"); }
     if c_refs_has(refs, "tl_div_u16") { out.push_str("static u16 tl_div_u16(u16 a,u16 b){if(b==0u){tl_a64_trap(4UL);return 0u;}return (u16)(a/b);}\n"); }
     if c_refs_has(refs, "tl_rem_u16") { out.push_str("static u16 tl_rem_u16(u16 a,u16 b){if(b==0u){tl_a64_trap(4UL);return 0u;}return (u16)(a%b);}\n"); }
     if c_refs_has(refs, "tl_and_u16") { out.push_str("static u16 tl_and_u16(u16 a,u16 b){return (u16)(a&b);}\n"); }
     if c_refs_has(refs, "tl_or_u16") { out.push_str("static u16 tl_or_u16(u16 a,u16 b){return (u16)(a|b);}\n"); }
     if c_refs_has(refs, "tl_xor_u16") { out.push_str("static u16 tl_xor_u16(u16 a,u16 b){return (u16)(a^b);}\n"); }
-    if c_refs_has(refs, "tl_shl_u16") { out.push_str("static u16 tl_shl_u16(u16 a,u32 s){return (u16)((u32)a<<(s&15u));}\n"); }
-    if c_refs_has(refs, "tl_shr_u16") { out.push_str("static u16 tl_shr_u16(u16 a,u32 s){return (u16)((u32)a>>(s&15u));}\n"); }
-    if c_refs_has(refs, "tl_neg_u16") { out.push_str("static u16 tl_neg_u16(u16 a){return (u16)(0u-(u32)a);}\n"); }
+    if c_refs_has(refs, "tl_shl_u16") { out.push_str("static u16 tl_shl_u16(u16 a,u64 s){if(s>=16UL){tl_a64_trap(5UL);}return (u16)((u32)a<<(s&15UL));}\n"); }
+    if c_refs_has(refs, "tl_wshl_u16") { out.push_str("static u16 tl_wshl_u16(u16 a,u64 s){return (u16)((u32)a<<(s&15UL));}\n"); }
+    if c_refs_has(refs, "tl_shr_u16") { out.push_str("static u16 tl_shr_u16(u16 a,u64 s){if(s>=16UL){tl_a64_trap(5UL);}return (u16)((u32)a>>(s&15UL));}\n"); }
+    if c_refs_has(refs, "tl_wshr_u16") { out.push_str("static u16 tl_wshr_u16(u16 a,u64 s){return (u16)((u32)a>>(s&15UL));}\n"); }
+    if c_refs_has(refs, "tl_neg_u16") { out.push_str("static u16 tl_neg_u16(u16 a){if(a!=0u){tl_a64_trap(5UL);}return 0u;}\n"); }
+    if c_refs_has(refs, "tl_wneg_u16") { out.push_str("static u16 tl_wneg_u16(u16 a){return (u16)(0u-(u32)a);}\n"); }
     if c_refs_has(refs, "tl_bnot_u16") { out.push_str("static u16 tl_bnot_u16(u16 a){return (u16)(~(u32)a);}\n"); }
-
-    if c_refs_has(refs, "tl_add_i16") { out.push_str("static i16 tl_add_i16(i16 a,i16 b){return tl_u16_to_i16((u16)((u32)(u16)a+(u32)(u16)b));}\n"); }
-    if c_refs_has(refs, "tl_sub_i16") { out.push_str("static i16 tl_sub_i16(i16 a,i16 b){return tl_u16_to_i16((u16)((u32)(u16)a-(u32)(u16)b));}\n"); }
-    if c_refs_has(refs, "tl_mul_i16") { out.push_str("static i16 tl_mul_i16(i16 a,i16 b){return tl_u16_to_i16((u16)((u32)(u16)a*(u32)(u16)b));}\n"); }
-    if c_refs_has(refs, "tl_div_i16") { out.push_str("static i16 tl_div_i16(i16 a,i16 b){if(b==0){tl_a64_trap(4UL);return 0;}if(a==-32768&&b==-1)return a;return (i16)((i32)a/(i32)b);}\n"); }
-    if c_refs_has(refs, "tl_rem_i16") { out.push_str("static i16 tl_rem_i16(i16 a,i16 b){if(b==0){tl_a64_trap(4UL);return 0;}if(a==-32768&&b==-1)return 0;return (i16)((i32)a%(i32)b);}\n"); }
+    if c_refs_has(refs, "tl_wadd_u16") { out.push_str("static u16 tl_wadd_u16(u16 a,u16 b){return (u16)((u32)a+(u32)b);}\n"); }
+    if c_refs_has(refs, "tl_wsub_u16") { out.push_str("static u16 tl_wsub_u16(u16 a,u16 b){return (u16)((u32)a-(u32)b);}\n"); }
+    if c_refs_has(refs, "tl_wmul_u16") { out.push_str("static u16 tl_wmul_u16(u16 a,u16 b){return (u16)((u32)a*(u32)b);}\n"); }
+    if c_refs_has(refs, "tl_add_i16") { out.push_str("static i16 tl_add_i16(i16 a,i16 b){i32 r=(i32)a+(i32)b;if(r<-32768||r>32767){tl_a64_trap(5UL);return 0;}return (i16)r;}\n"); }
+    if c_refs_has(refs, "tl_sub_i16") { out.push_str("static i16 tl_sub_i16(i16 a,i16 b){i32 r=(i32)a-(i32)b;if(r<-32768||r>32767){tl_a64_trap(5UL);return 0;}return (i16)r;}\n"); }
+    if c_refs_has(refs, "tl_mul_i16") { out.push_str("static i16 tl_mul_i16(i16 a,i16 b){i32 r=(i32)a*(i32)b;if(r<-32768||r>32767){tl_a64_trap(5UL);return 0;}return (i16)r;}\n"); }
+    if c_refs_has(refs, "tl_div_i16") { out.push_str("static i16 tl_div_i16(i16 a,i16 b){if(b==0){tl_a64_trap(4UL);return 0;}if(a==-32768&&b==-1){tl_a64_trap(5UL);return 0;}return (i16)((i32)a/(i32)b);}\n"); }
+    if c_refs_has(refs, "tl_rem_i16") { out.push_str("static i16 tl_rem_i16(i16 a,i16 b){if(b==0){tl_a64_trap(4UL);return 0;}if(a==-32768&&b==-1){tl_a64_trap(5UL);return 0;}return (i16)((i32)a%(i32)b);}\n"); }
+    if c_refs_has(refs, "tl_wdiv_i16") { out.push_str("static i16 tl_wdiv_i16(i16 a,i16 b){if(b==0){tl_a64_trap(4UL);return 0;}if(a==-32768&&b==-1)return a;return (i16)((i32)a/(i32)b);}\n"); }
+    if c_refs_has(refs, "tl_wrem_i16") { out.push_str("static i16 tl_wrem_i16(i16 a,i16 b){if(b==0){tl_a64_trap(4UL);return 0;}if(a==-32768&&b==-1)return 0;return (i16)((i32)a%(i32)b);}\n"); }
     if c_refs_has(refs, "tl_and_i16") { out.push_str("static i16 tl_and_i16(i16 a,i16 b){return tl_u16_to_i16((u16)((u16)a&(u16)b));}\n"); }
     if c_refs_has(refs, "tl_or_i16") { out.push_str("static i16 tl_or_i16(i16 a,i16 b){return tl_u16_to_i16((u16)((u16)a|(u16)b));}\n"); }
     if c_refs_has(refs, "tl_xor_i16") { out.push_str("static i16 tl_xor_i16(i16 a,i16 b){return tl_u16_to_i16((u16)((u16)a^(u16)b));}\n"); }
-    if c_refs_has(refs, "tl_shl_i16") { out.push_str("static i16 tl_shl_i16(i16 a,u32 s){return tl_u16_to_i16((u16)((u32)(u16)a<<(s&15u)));}\n"); }
-    if c_refs_has(refs, "tl_shr_i16") { out.push_str("static i16 tl_shr_i16(i16 a,u32 s){u32 sh=s&15u;if(sh==0u)return a;u16 r=(u16)((u16)a>>sh);if(a<0)r=(u16)(r|(u16)(~0u<<(16u-sh)));return tl_u16_to_i16(r);}\n"); }
-    if c_refs_has(refs, "tl_neg_i16") { out.push_str("static i16 tl_neg_i16(i16 a){return tl_u16_to_i16((u16)(0u-(u32)(u16)a));}\n"); }
+    if c_refs_has(refs, "tl_shl_i16") { out.push_str("static i16 tl_shl_i16(i16 a,u64 s){if(s>=16UL){tl_a64_trap(5UL);}return tl_u16_to_i16((u16)((u32)(u16)a<<(s&15UL)));}\n"); }
+    if c_refs_has(refs, "tl_wshl_i16") { out.push_str("static i16 tl_wshl_i16(i16 a,u64 s){return tl_u16_to_i16((u16)((u32)(u16)a<<(s&15UL)));}\n"); }
+    if c_refs_has(refs, "tl_shr_i16") { out.push_str("static i16 tl_shr_i16(i16 a,u64 s){if(s>=16UL){tl_a64_trap(5UL);}{u32 sh=(u32)(s&15UL);if(sh==0u)return a;u16 r=(u16)((u16)a>>sh);if(a<0)r=(u16)(r|(u16)(~0u<<(16u-sh)));return tl_u16_to_i16(r);}}\n"); }
+    if c_refs_has(refs, "tl_wshr_i16") { out.push_str("static i16 tl_wshr_i16(i16 a,u64 s){u32 sh=(u32)(s&15UL);if(sh==0u)return a;u16 r=(u16)((u16)a>>sh);if(a<0)r=(u16)(r|(u16)(~0u<<(16u-sh)));return tl_u16_to_i16(r);}\n"); }
+    if c_refs_has(refs, "tl_neg_i16") { out.push_str("static i16 tl_neg_i16(i16 a){if(a==-32768){tl_a64_trap(5UL);return 0;}return (i16)(-a);}\n"); }
+    if c_refs_has(refs, "tl_wneg_i16") { out.push_str("static i16 tl_wneg_i16(i16 a){return tl_u16_to_i16((u16)(0u-(u32)(u16)a));}\n"); }
     if c_refs_has(refs, "tl_bnot_i16") { out.push_str("static i16 tl_bnot_i16(i16 a){return tl_u16_to_i16((u16)(~(u32)(u16)a));}\n"); }
-
-    if c_refs_has(refs, "tl_add_u32") { out.push_str("static u32 tl_add_u32(u32 a,u32 b){return a+b;}\n"); }
-    if c_refs_has(refs, "tl_sub_u32") { out.push_str("static u32 tl_sub_u32(u32 a,u32 b){return a-b;}\n"); }
-    if c_refs_has(refs, "tl_mul_u32") { out.push_str("static u32 tl_mul_u32(u32 a,u32 b){return a*b;}\n"); }
+    if c_refs_has(refs, "tl_wadd_i16") { out.push_str("static i16 tl_wadd_i16(i16 a,i16 b){return tl_u16_to_i16((u16)((u32)(u16)a+(u32)(u16)b));}\n"); }
+    if c_refs_has(refs, "tl_wsub_i16") { out.push_str("static i16 tl_wsub_i16(i16 a,i16 b){return tl_u16_to_i16((u16)((u32)(u16)a-(u32)(u16)b));}\n"); }
+    if c_refs_has(refs, "tl_wmul_i16") { out.push_str("static i16 tl_wmul_i16(i16 a,i16 b){return tl_u16_to_i16((u16)((u32)(u16)a*(u32)(u16)b));}\n"); }
+    if c_refs_has(refs, "tl_add_u32") { out.push_str("static u32 tl_add_u32(u32 a,u32 b){u32 r=a+b;if(r<a){tl_a64_trap(5UL);}return r;}\n"); }
+    if c_refs_has(refs, "tl_sub_u32") { out.push_str("static u32 tl_sub_u32(u32 a,u32 b){if(a<b){tl_a64_trap(5UL);}return a-b;}\n"); }
+    if c_refs_has(refs, "tl_mul_u32") { out.push_str("static u32 tl_mul_u32(u32 a,u32 b){u64 r=(u64)a*(u64)b;if(r>4294967295UL){tl_a64_trap(5UL);}return (u32)r;}\n"); }
     if c_refs_has(refs, "tl_div_u32") { out.push_str("static u32 tl_div_u32(u32 a,u32 b){if(b==0u){tl_a64_trap(4UL);return 0u;}return a/b;}\n"); }
     if c_refs_has(refs, "tl_rem_u32") { out.push_str("static u32 tl_rem_u32(u32 a,u32 b){if(b==0u){tl_a64_trap(4UL);return 0u;}return a%b;}\n"); }
     if c_refs_has(refs, "tl_and_u32") { out.push_str("static u32 tl_and_u32(u32 a,u32 b){return a&b;}\n"); }
     if c_refs_has(refs, "tl_or_u32") { out.push_str("static u32 tl_or_u32(u32 a,u32 b){return a|b;}\n"); }
     if c_refs_has(refs, "tl_xor_u32") { out.push_str("static u32 tl_xor_u32(u32 a,u32 b){return a^b;}\n"); }
-    if c_refs_has(refs, "tl_shl_u32") { out.push_str("static u32 tl_shl_u32(u32 a,u32 s){return a<<(s&31u);}\n"); }
-    if c_refs_has(refs, "tl_shr_u32") { out.push_str("static u32 tl_shr_u32(u32 a,u32 s){return a>>(s&31u);}\n"); }
-    if c_refs_has(refs, "tl_neg_u32") { out.push_str("static u32 tl_neg_u32(u32 a){return 0u-a;}\n"); }
+    if c_refs_has(refs, "tl_shl_u32") { out.push_str("static u32 tl_shl_u32(u32 a,u64 s){if(s>=32UL){tl_a64_trap(5UL);}return a<<(s&31UL);}\n"); }
+    if c_refs_has(refs, "tl_wshl_u32") { out.push_str("static u32 tl_wshl_u32(u32 a,u64 s){return a<<(s&31UL);}\n"); }
+    if c_refs_has(refs, "tl_shr_u32") { out.push_str("static u32 tl_shr_u32(u32 a,u64 s){if(s>=32UL){tl_a64_trap(5UL);}return a>>(s&31UL);}\n"); }
+    if c_refs_has(refs, "tl_wshr_u32") { out.push_str("static u32 tl_wshr_u32(u32 a,u64 s){return a>>(s&31UL);}\n"); }
+    if c_refs_has(refs, "tl_neg_u32") { out.push_str("static u32 tl_neg_u32(u32 a){if(a!=0u){tl_a64_trap(5UL);}return 0u;}\n"); }
+    if c_refs_has(refs, "tl_wneg_u32") { out.push_str("static u32 tl_wneg_u32(u32 a){return 0u-a;}\n"); }
     if c_refs_has(refs, "tl_bnot_u32") { out.push_str("static u32 tl_bnot_u32(u32 a){return ~a;}\n"); }
-
-    if c_refs_has(refs, "tl_add_i32") { out.push_str("static i32 tl_add_i32(i32 a,i32 b){return tl_u32_to_i32((u32)a+(u32)b);}\n"); }
-    if c_refs_has(refs, "tl_sub_i32") { out.push_str("static i32 tl_sub_i32(i32 a,i32 b){return tl_u32_to_i32((u32)a-(u32)b);}\n"); }
-    if c_refs_has(refs, "tl_mul_i32") { out.push_str("static i32 tl_mul_i32(i32 a,i32 b){return tl_u32_to_i32((u32)a*(u32)b);}\n"); }
-    if c_refs_has(refs, "tl_div_i32") { out.push_str("static i32 tl_div_i32(i32 a,i32 b){if(b==0){tl_a64_trap(4UL);return 0;}if(a==(-2147483647-1)&&b==-1)return a;return a/b;}\n"); }
-    if c_refs_has(refs, "tl_rem_i32") { out.push_str("static i32 tl_rem_i32(i32 a,i32 b){if(b==0){tl_a64_trap(4UL);return 0;}if(a==(-2147483647-1)&&b==-1)return 0;return a%b;}\n"); }
+    if c_refs_has(refs, "tl_wadd_u32") { out.push_str("static u32 tl_wadd_u32(u32 a,u32 b){return a+b;}\n"); }
+    if c_refs_has(refs, "tl_wsub_u32") { out.push_str("static u32 tl_wsub_u32(u32 a,u32 b){return a-b;}\n"); }
+    if c_refs_has(refs, "tl_wmul_u32") { out.push_str("static u32 tl_wmul_u32(u32 a,u32 b){return a*b;}\n"); }
+    if c_refs_has(refs, "tl_add_i32") { out.push_str("static i32 tl_add_i32(i32 a,i32 b){i64 r=(i64)a+(i64)b;if(r<(-2147483647L-1L)||r>2147483647L){tl_a64_trap(5UL);return 0;}return (i32)r;}\n"); }
+    if c_refs_has(refs, "tl_sub_i32") { out.push_str("static i32 tl_sub_i32(i32 a,i32 b){i64 r=(i64)a-(i64)b;if(r<(-2147483647L-1L)||r>2147483647L){tl_a64_trap(5UL);return 0;}return (i32)r;}\n"); }
+    if c_refs_has(refs, "tl_mul_i32") { out.push_str("static i32 tl_mul_i32(i32 a,i32 b){i64 r=(i64)a*(i64)b;if(r<(-2147483647L-1L)||r>2147483647L){tl_a64_trap(5UL);return 0;}return (i32)r;}\n"); }
+    if c_refs_has(refs, "tl_div_i32") { out.push_str("static i32 tl_div_i32(i32 a,i32 b){if(b==0){tl_a64_trap(4UL);return 0;}if(a==(-2147483647-1)&&b==-1){tl_a64_trap(5UL);return 0;}return a/b;}\n"); }
+    if c_refs_has(refs, "tl_rem_i32") { out.push_str("static i32 tl_rem_i32(i32 a,i32 b){if(b==0){tl_a64_trap(4UL);return 0;}if(a==(-2147483647-1)&&b==-1){tl_a64_trap(5UL);return 0;}return a%b;}\n"); }
+    if c_refs_has(refs, "tl_wdiv_i32") { out.push_str("static i32 tl_wdiv_i32(i32 a,i32 b){if(b==0){tl_a64_trap(4UL);return 0;}if(a==(-2147483647-1)&&b==-1)return a;return a/b;}\n"); }
+    if c_refs_has(refs, "tl_wrem_i32") { out.push_str("static i32 tl_wrem_i32(i32 a,i32 b){if(b==0){tl_a64_trap(4UL);return 0;}if(a==(-2147483647-1)&&b==-1)return 0;return a%b;}\n"); }
     if c_refs_has(refs, "tl_and_i32") { out.push_str("static i32 tl_and_i32(i32 a,i32 b){return tl_u32_to_i32((u32)a&(u32)b);}\n"); }
     if c_refs_has(refs, "tl_or_i32") { out.push_str("static i32 tl_or_i32(i32 a,i32 b){return tl_u32_to_i32((u32)a|(u32)b);}\n"); }
     if c_refs_has(refs, "tl_xor_i32") { out.push_str("static i32 tl_xor_i32(i32 a,i32 b){return tl_u32_to_i32((u32)a^(u32)b);}\n"); }
-    if c_refs_has(refs, "tl_shl_i32") { out.push_str("static i32 tl_shl_i32(i32 a,u32 s){return tl_u32_to_i32((u32)a<<(s&31u));}\n"); }
-    if c_refs_has(refs, "tl_shr_i32") { out.push_str("static i32 tl_shr_i32(i32 a,u32 s){u32 sh=s&31u;if(sh==0u)return a;u32 r=(u32)a>>sh;if(a<0)r|=(~0u<<(32u-sh));return tl_u32_to_i32(r);}\n"); }
-    if c_refs_has(refs, "tl_neg_i32") { out.push_str("static i32 tl_neg_i32(i32 a){return tl_u32_to_i32(0u-(u32)a);}\n"); }
+    if c_refs_has(refs, "tl_shl_i32") { out.push_str("static i32 tl_shl_i32(i32 a,u64 s){if(s>=32UL){tl_a64_trap(5UL);}return tl_u32_to_i32((u32)a<<(s&31UL));}\n"); }
+    if c_refs_has(refs, "tl_wshl_i32") { out.push_str("static i32 tl_wshl_i32(i32 a,u64 s){return tl_u32_to_i32((u32)a<<(s&31UL));}\n"); }
+    if c_refs_has(refs, "tl_shr_i32") { out.push_str("static i32 tl_shr_i32(i32 a,u64 s){if(s>=32UL){tl_a64_trap(5UL);}{u32 sh=(u32)(s&31UL);if(sh==0u)return a;u32 r=(u32)a>>sh;if(a<0)r|=(~0u<<(32u-sh));return tl_u32_to_i32(r);}}\n"); }
+    if c_refs_has(refs, "tl_wshr_i32") { out.push_str("static i32 tl_wshr_i32(i32 a,u64 s){u32 sh=(u32)(s&31UL);if(sh==0u)return a;u32 r=(u32)a>>sh;if(a<0)r|=(~0u<<(32u-sh));return tl_u32_to_i32(r);}\n"); }
+    if c_refs_has(refs, "tl_neg_i32") { out.push_str("static i32 tl_neg_i32(i32 a){if(a==(-2147483647-1)){tl_a64_trap(5UL);return 0;}return (i32)(-a);}\n"); }
+    if c_refs_has(refs, "tl_wneg_i32") { out.push_str("static i32 tl_wneg_i32(i32 a){return tl_u32_to_i32(0u-(u32)a);}\n"); }
     if c_refs_has(refs, "tl_bnot_i32") { out.push_str("static i32 tl_bnot_i32(i32 a){return tl_u32_to_i32(~(u32)a);}\n"); }
-
-    if c_refs_has(refs, "tl_add_u64") { out.push_str("static u64 tl_add_u64(u64 a,u64 b){return a+b;}\n"); }
-    if c_refs_has(refs, "tl_sub_u64") { out.push_str("static u64 tl_sub_u64(u64 a,u64 b){return a-b;}\n"); }
-    if c_refs_has(refs, "tl_mul_u64") { out.push_str("static u64 tl_mul_u64(u64 a,u64 b){return a*b;}\n"); }
+    if c_refs_has(refs, "tl_wadd_i32") { out.push_str("static i32 tl_wadd_i32(i32 a,i32 b){return tl_u32_to_i32((u32)a+(u32)b);}\n"); }
+    if c_refs_has(refs, "tl_wsub_i32") { out.push_str("static i32 tl_wsub_i32(i32 a,i32 b){return tl_u32_to_i32((u32)a-(u32)b);}\n"); }
+    if c_refs_has(refs, "tl_wmul_i32") { out.push_str("static i32 tl_wmul_i32(i32 a,i32 b){return tl_u32_to_i32((u32)a*(u32)b);}\n"); }
+    if c_refs_has(refs, "tl_add_u64") { out.push_str("static u64 tl_add_u64(u64 a,u64 b){u64 r=a+b;if(r<a){tl_a64_trap(5UL);}return r;}\n"); }
+    if c_refs_has(refs, "tl_sub_u64") { out.push_str("static u64 tl_sub_u64(u64 a,u64 b){if(a<b){tl_a64_trap(5UL);}return a-b;}\n"); }
+    if c_refs_has(refs, "tl_mul_u64") { out.push_str("static u64 tl_mul_u64(u64 a,u64 b){if(((a|b)>>32)!=0UL&&a!=0UL&&b>18446744073709551615UL/a){tl_a64_trap(5UL);}return a*b;}\n"); }
     if c_refs_has(refs, "tl_div_u64") { out.push_str("static u64 tl_div_u64(u64 a,u64 b){if(b==0UL){tl_a64_trap(4UL);return 0UL;}return a/b;}\n"); }
     if c_refs_has(refs, "tl_rem_u64") { out.push_str("static u64 tl_rem_u64(u64 a,u64 b){if(b==0UL){tl_a64_trap(4UL);return 0UL;}return a%b;}\n"); }
     if c_refs_has(refs, "tl_and_u64") { out.push_str("static u64 tl_and_u64(u64 a,u64 b){return a&b;}\n"); }
     if c_refs_has(refs, "tl_or_u64") { out.push_str("static u64 tl_or_u64(u64 a,u64 b){return a|b;}\n"); }
     if c_refs_has(refs, "tl_xor_u64") { out.push_str("static u64 tl_xor_u64(u64 a,u64 b){return a^b;}\n"); }
-    if c_refs_has(refs, "tl_shl_u64") { out.push_str("static u64 tl_shl_u64(u64 a,u32 s){return a<<(s&63u);}\n"); }
-    if c_refs_has(refs, "tl_shr_u64") { out.push_str("static u64 tl_shr_u64(u64 a,u32 s){return a>>(s&63u);}\n"); }
-    if c_refs_has(refs, "tl_neg_u64") { out.push_str("static u64 tl_neg_u64(u64 a){return 0UL-a;}\n"); }
+    if c_refs_has(refs, "tl_shl_u64") { out.push_str("static u64 tl_shl_u64(u64 a,u64 s){if(s>=64UL){tl_a64_trap(5UL);}return a<<(s&63UL);}\n"); }
+    if c_refs_has(refs, "tl_wshl_u64") { out.push_str("static u64 tl_wshl_u64(u64 a,u64 s){return a<<(s&63UL);}\n"); }
+    if c_refs_has(refs, "tl_shr_u64") { out.push_str("static u64 tl_shr_u64(u64 a,u64 s){if(s>=64UL){tl_a64_trap(5UL);}return a>>(s&63UL);}\n"); }
+    if c_refs_has(refs, "tl_wshr_u64") { out.push_str("static u64 tl_wshr_u64(u64 a,u64 s){return a>>(s&63UL);}\n"); }
+    if c_refs_has(refs, "tl_neg_u64") { out.push_str("static u64 tl_neg_u64(u64 a){if(a!=0UL){tl_a64_trap(5UL);}return 0UL;}\n"); }
+    if c_refs_has(refs, "tl_wneg_u64") { out.push_str("static u64 tl_wneg_u64(u64 a){return 0UL-a;}\n"); }
     if c_refs_has(refs, "tl_bnot_u64") { out.push_str("static u64 tl_bnot_u64(u64 a){return ~a;}\n"); }
-
-    if c_refs_has(refs, "tl_add_i64") { out.push_str("static i64 tl_add_i64(i64 a,i64 b){return tl_u64_to_i64((u64)a+(u64)b);}\n"); }
-    if c_refs_has(refs, "tl_sub_i64") { out.push_str("static i64 tl_sub_i64(i64 a,i64 b){return tl_u64_to_i64((u64)a-(u64)b);}\n"); }
-    if c_refs_has(refs, "tl_mul_i64") { out.push_str("static i64 tl_mul_i64(i64 a,i64 b){return tl_u64_to_i64((u64)a*(u64)b);}\n"); }
-    if c_refs_has(refs, "tl_div_i64") { out.push_str("static i64 tl_div_i64(i64 a,i64 b){if(b==0){tl_a64_trap(4UL);return 0;}if(a==(-9223372036854775807L-1L)&&b==-1)return a;return a/b;}\n"); }
-    if c_refs_has(refs, "tl_rem_i64") { out.push_str("static i64 tl_rem_i64(i64 a,i64 b){if(b==0){tl_a64_trap(4UL);return 0;}if(a==(-9223372036854775807L-1L)&&b==-1)return 0;return a%b;}\n"); }
+    if c_refs_has(refs, "tl_wadd_u64") { out.push_str("static u64 tl_wadd_u64(u64 a,u64 b){return a+b;}\n"); }
+    if c_refs_has(refs, "tl_wsub_u64") { out.push_str("static u64 tl_wsub_u64(u64 a,u64 b){return a-b;}\n"); }
+    if c_refs_has(refs, "tl_wmul_u64") { out.push_str("static u64 tl_wmul_u64(u64 a,u64 b){return a*b;}\n"); }
+    if c_refs_has(refs, "tl_add_i64") { out.push_str("static i64 tl_add_i64(i64 a,i64 b){if((b>0&&a>9223372036854775807L-b)||(b<0&&a<(-9223372036854775807L-1L)-b)){tl_a64_trap(5UL);return 0;}return a+b;}\n"); }
+    if c_refs_has(refs, "tl_sub_i64") { out.push_str("static i64 tl_sub_i64(i64 a,i64 b){if((b<0&&a>9223372036854775807L+b)||(b>0&&a<(-9223372036854775807L-1L)+b)){tl_a64_trap(5UL);return 0;}return a-b;}\n"); }
+    if c_refs_has(refs, "tl_mul_i64") { out.push_str("static i64 tl_mul_i64(i64 a,i64 b){if(a>=-2147483648L&&a<=2147483647L&&b>=-2147483648L&&b<=2147483647L)return a*b;if(a>0?(b>0?a>9223372036854775807L/b:b<(-9223372036854775807L-1L)/a):(b>0?a<(-9223372036854775807L-1L)/b:a!=0&&b<9223372036854775807L/a)){tl_a64_trap(5UL);return 0;}return a*b;}\n"); }
+    if c_refs_has(refs, "tl_div_i64") { out.push_str("static i64 tl_div_i64(i64 a,i64 b){if(b==0){tl_a64_trap(4UL);return 0;}if(a==(-9223372036854775807L-1L)&&b==-1){tl_a64_trap(5UL);return 0;}return a/b;}\n"); }
+    if c_refs_has(refs, "tl_rem_i64") { out.push_str("static i64 tl_rem_i64(i64 a,i64 b){if(b==0){tl_a64_trap(4UL);return 0;}if(a==(-9223372036854775807L-1L)&&b==-1){tl_a64_trap(5UL);return 0;}return a%b;}\n"); }
+    if c_refs_has(refs, "tl_wdiv_i64") { out.push_str("static i64 tl_wdiv_i64(i64 a,i64 b){if(b==0){tl_a64_trap(4UL);return 0;}if(a==(-9223372036854775807L-1L)&&b==-1)return a;return a/b;}\n"); }
+    if c_refs_has(refs, "tl_wrem_i64") { out.push_str("static i64 tl_wrem_i64(i64 a,i64 b){if(b==0){tl_a64_trap(4UL);return 0;}if(a==(-9223372036854775807L-1L)&&b==-1)return 0;return a%b;}\n"); }
     if c_refs_has(refs, "tl_and_i64") { out.push_str("static i64 tl_and_i64(i64 a,i64 b){return tl_u64_to_i64((u64)a&(u64)b);}\n"); }
     if c_refs_has(refs, "tl_or_i64") { out.push_str("static i64 tl_or_i64(i64 a,i64 b){return tl_u64_to_i64((u64)a|(u64)b);}\n"); }
     if c_refs_has(refs, "tl_xor_i64") { out.push_str("static i64 tl_xor_i64(i64 a,i64 b){return tl_u64_to_i64((u64)a^(u64)b);}\n"); }
-    if c_refs_has(refs, "tl_shl_i64") { out.push_str("static i64 tl_shl_i64(i64 a,u32 s){return tl_u64_to_i64((u64)a<<(s&63u));}\n"); }
-    if c_refs_has(refs, "tl_shr_i64") { out.push_str("static i64 tl_shr_i64(i64 a,u32 s){u32 sh=s&63u;if(sh==0u)return a;u64 r=(u64)a>>sh;if(a<0)r|=(~0UL<<(64u-sh));return tl_u64_to_i64(r);}\n"); }
-    if c_refs_has(refs, "tl_neg_i64") { out.push_str("static i64 tl_neg_i64(i64 a){return tl_u64_to_i64(0UL-(u64)a);}\n"); }
+    if c_refs_has(refs, "tl_shl_i64") { out.push_str("static i64 tl_shl_i64(i64 a,u64 s){if(s>=64UL){tl_a64_trap(5UL);}return tl_u64_to_i64((u64)a<<(s&63UL));}\n"); }
+    if c_refs_has(refs, "tl_wshl_i64") { out.push_str("static i64 tl_wshl_i64(i64 a,u64 s){return tl_u64_to_i64((u64)a<<(s&63UL));}\n"); }
+    if c_refs_has(refs, "tl_shr_i64") { out.push_str("static i64 tl_shr_i64(i64 a,u64 s){if(s>=64UL){tl_a64_trap(5UL);}{u32 sh=(u32)(s&63UL);if(sh==0u)return a;u64 r=(u64)a>>sh;if(a<0)r|=(~0UL<<(64u-sh));return tl_u64_to_i64(r);}}\n"); }
+    if c_refs_has(refs, "tl_wshr_i64") { out.push_str("static i64 tl_wshr_i64(i64 a,u64 s){u32 sh=(u32)(s&63UL);if(sh==0u)return a;u64 r=(u64)a>>sh;if(a<0)r|=(~0UL<<(64u-sh));return tl_u64_to_i64(r);}\n"); }
+    if c_refs_has(refs, "tl_neg_i64") { out.push_str("static i64 tl_neg_i64(i64 a){if(a==(-9223372036854775807L-1L)){tl_a64_trap(5UL);return 0;}return (i64)(-a);}\n"); }
+    if c_refs_has(refs, "tl_wneg_i64") { out.push_str("static i64 tl_wneg_i64(i64 a){return tl_u64_to_i64(0UL-(u64)a);}\n"); }
     if c_refs_has(refs, "tl_bnot_i64") { out.push_str("static i64 tl_bnot_i64(i64 a){return tl_u64_to_i64(~(u64)a);}\n"); }
+    if c_refs_has(refs, "tl_wadd_i64") { out.push_str("static i64 tl_wadd_i64(i64 a,i64 b){return tl_u64_to_i64((u64)a+(u64)b);}\n"); }
+    if c_refs_has(refs, "tl_wsub_i64") { out.push_str("static i64 tl_wsub_i64(i64 a,i64 b){return tl_u64_to_i64((u64)a-(u64)b);}\n"); }
+    if c_refs_has(refs, "tl_wmul_i64") { out.push_str("static i64 tl_wmul_i64(i64 a,i64 b){return tl_u64_to_i64((u64)a*(u64)b);}\n"); }
+    if c_refs_has(refs, "tl_bounds") { out.push_str("static void tl_bounds(u64 i,u64 n){if(i>=n){tl_a64_trap(6UL);}}\n"); }
+    if c_refs_has(refs, "tl_bounds_range") { out.push_str("static void tl_bounds_range(u64 lo,u64 hi,u64 n){if(lo>hi||hi>n){tl_a64_trap(6UL);}}\n"); }
 
     if c_refs_has(refs, "tl_clz64") {
         out.push_str("static u64 tl_clz64(u64 x){if(x==0UL)return 64UL;u64 n=0UL;if((x>>32)==0UL){n+=32UL;x<<=32;}if((x>>48)==0UL){n+=16UL;x<<=16;}if((x>>56)==0UL){n+=8UL;x<<=8;}if((x>>60)==0UL){n+=4UL;x<<=4;}if((x>>62)==0UL){n+=2UL;x<<=2;}if((x>>63)==0UL){n+=1UL;}return n;}\n");
@@ -2282,193 +2404,755 @@ fn emit_return_fat_closure_call_c(
     out.push_str(");\n");
 }
 
-fn emit_c_field_eq_check(
+// ---- Structural Comparison (`==`, `!=`, `<`, `<=`, `>`, `>=`) --------------------------------------
+//
+// `==` is structural equality: every field, the tag and the active variant's payload, every element,
+// and what a reference points to. An order is lexicographic over the same parts. Each compared type
+// gets one C helper, so recursive types compare too.
+
+/// How the comparison operators see a value of one type.
+enum CCmpClass {
+    /// No runtime bytes: all values are equal.
+    Zst,
+    /// Integer, `bool` or `char`: compare the words.
+    Word,
+    /// Raw pointer: compare the addresses.
+    Addr,
+    /// `&T` or `&mut T`: compare the pointees.
+    Ref(u32),
+    /// `&str`.
+    Str,
+    /// Slice (`None`) or array (`Some(n)`) of one element type.
+    Seq(u32, Option<u64>),
+    /// Tuple or struct.
+    Product,
+    /// Enum with a `u32` tag.
+    Sum,
+    /// Function pointer: code addresses are not values (identical functions are folded).
+    Fn,
+}
+
+/// Whether comparing or hashing a `ty` value that has no bytes (or is a variant's empty payload)
+/// must still call a hand-written impl, its own or a part's.
+fn c_zst_calls_impl(mod_st: &mut CModule, prog: &MonoProgram, ty: u32) -> bool with Alloc + div {
+    if let MonoTy::Struct { .. } = mod_st.wl.tys.get(ty) {
+        if let CCmpImpl::Explicit(_) = c_cmp_impl(mod_st, prog, ty, "eq", "Eq") { return true; }
+        if let CCmpImpl::Explicit(_) = c_cmp_impl(mod_st, prog, ty, "cmp", "Ord") { return true; }
+        if c_hash_impl(mod_st, prog, ty).is_some() { return true; }
+    }
+    c_zst_parts_call_impl(mod_st, prog, ty)
+}
+
+/// The same for the parts alone: fields, array elements and variant payloads.
+fn c_zst_parts_call_impl(mod_st: &mut CModule, prog: &MonoProgram, ty: u32) -> bool with Alloc + div {
+    let mut parts: Vec<u32> = Vec::new();
+    match mod_st.wl.tys.get(ty) {
+        MonoTy::Array(e, n) => {
+            if *n > 0u64 { parts.push(*e); }
+        }
+        MonoTy::Tuple(_) | MonoTy::Struct { .. } | MonoTy::Enum { .. } => {
+            mod_st.wl.tys.ensure_layout(prog, ty);
+            let lay = &mod_st.wl.tys.layouts[ty as usize];
+            for fi in 0usize..lay.fields.len() {
+                if !lay.fields[fi].is_ghost { parts.push(lay.fields[fi].ty); }
+            }
+            for vi in 0usize..lay.variants.len() {
+                for fi in 0usize..lay.variants[vi].fields.len() {
+                    if !lay.variants[vi].fields[fi].is_ghost { parts.push(lay.variants[vi].fields[fi].ty); }
+                }
+            }
+        }
+        _ => {}
+    }
+    for i in 0usize..parts.len() {
+        if mod_st.wl.tys.size_of(prog, parts[i]) == 0u32 && c_zst_calls_impl(mod_st, prog, parts[i]) {
+            return true;
+        }
+    }
+    false
+}
+
+/// A fieldless enum whose tags are all there is to compare.
+fn c_is_tag_only(mod_st: &mut CModule, prog: &MonoProgram, ty: u32) -> bool with Alloc + div {
+    is_fieldless_enum(mod_st, prog, ty) && !c_zst_parts_call_impl(mod_st, prog, ty)
+}
+
+fn c_cmp_class(mod_st: &mut CModule, prog: &MonoProgram, ty: u32) -> CCmpClass with Alloc + div {
+    if mod_st.wl.tys.size_of(prog, ty) == 0u32 && !c_zst_calls_impl(mod_st, prog, ty) {
+        return CCmpClass::Zst;
+    }
+    match mod_st.wl.tys.get(ty) {
+        MonoTy::Unit | MonoTy::Never => CCmpClass::Zst,
+        MonoTy::Bool
+        | MonoTy::Char
+        | MonoTy::U8
+        | MonoTy::U16
+        | MonoTy::U32
+        | MonoTy::U64
+        | MonoTy::Usize
+        | MonoTy::I8
+        | MonoTy::I16
+        | MonoTy::I32
+        | MonoTy::I64
+        | MonoTy::Isize => CCmpClass::Word,
+        MonoTy::Ptr(_) | MonoTy::MutPtr(_) => CCmpClass::Addr,
+        MonoTy::Ref(e) | MonoTy::MutRef(e) => CCmpClass::Ref(*e),
+        MonoTy::Str => CCmpClass::Str,
+        MonoTy::Slice(e) | MonoTy::MutSlice(e) => CCmpClass::Seq(*e, Option::None),
+        MonoTy::Array(e, n) => CCmpClass::Seq(*e, Option::Some(*n)),
+        MonoTy::Tuple(_) | MonoTy::Struct { .. } => CCmpClass::Product,
+        MonoTy::Enum { .. } => CCmpClass::Sum,
+        MonoTy::FnPtr { .. } => CCmpClass::Fn,
+    }
+}
+
+/// Where the comparison of a struct or enum type comes from.
+enum CCmpImpl {
+    /// Hand-written `impl Eq` or `impl Ord`: the value need not be its representation (`String`,
+    /// `Vec`, `Box`), so comparisons call it.
+    Explicit(usize),
+    /// Derived or built in: compare the representation.
+    Derived,
+    /// No implementation.
+    Missing,
+}
+
+/// Finds the `method` of `trait_name` for `ty`. The `lang` types that are plain data (their impls
+/// only forward to the components) count as `Derived`, so they need no impl on a component.
+fn c_cmp_impl(
+    mod_st: &mut CModule,
+    prog: &MonoProgram,
+    ty: u32,
+    method: &str,
+    trait_name: &str,
+) -> CCmpImpl with Alloc + div {
+    let is_eq = method == "eq";
+    let plain = match mod_st.wl.tys.get(ty) {
+        MonoTy::Struct { mod_path, .. } | MonoTy::Enum { mod_path, .. } => {
+            let m = mod_path.as_str();
+            m == "lang::option"
+                || m == "lang::result"
+                || m == "lang::ordering"
+                || (is_eq && (m == "lang::range" || m == "lang::try"))
+        }
+        _ => true,
+    };
+    if plain {
+        return CCmpImpl::Derived;
+    }
+    let mut args: Vec<u32> = Vec::with_capacity(1usize);
+    args.push(mod_st.wl.tys.intern(MonoTy::Ref(ty)));
+    if let Option::Some(inst) = mod_st.wl.resolve_trait_impl(prog, ty, trait_name, method, &args) {
+        return CCmpImpl::Explicit(inst);
+    }
+    let attrs = prog.type_item_attrs(mod_st.wl.tys.type_key(ty).as_str());
+    let derives = if is_eq { attrs.derive_eq } else { attrs.derive_ord };
+    if derives || is_fieldless_enum(mod_st, prog, ty) {
+        CCmpImpl::Derived
+    } else {
+        CCmpImpl::Missing
+    }
+}
+
+/// The scalar of type `ty` loaded from `addr`; a pointer loads as its address.
+fn c_cmp_load(mod_st: &CModule, ty: u32, addr: &str) -> String with Alloc {
+    let mut s = String::with_capacity(addr.len() + 24usize);
+    if mod_st.wl.tys.is_ref_or_ptr(ty) {
+        s.push_str("(tl_usize)");
+    }
+    s.push_str("tl_ld_");
+    s.push_str(c_scalar_helper_suf(&mod_st.wl.tys, ty));
+    s.push('(');
+    s.push_str(addr);
+    s.push(')');
+    s
+}
+
+fn c_cmp_deref(addr: &str) -> String with Alloc {
+    let mut s = String::from_str("tl_ld_ptr(");
+    s.push_str(addr);
+    s.push(')');
+    s
+}
+
+fn c_cmp_call(sym: &str, a: &str, b: &str) -> String with Alloc {
+    let mut s = String::with_capacity(sym.len() + a.len() + b.len() + 8usize);
+    s.push_str(sym);
+    s.push('(');
+    s.push_str(a);
+    s.push_str(", ");
+    s.push_str(b);
+    s.push(')');
+    s
+}
+
+/// `{base} + off` as a `u8 *` expression.
+fn c_cmp_at(base: &str, off: u32) -> String with Alloc {
+    if off == 0u32 {
+        return String::from_str(base);
+    }
+    let mut s = String::from_str("tl_ptr_add(");
+    s.push_str(base);
+    s.push_str(", ");
+    mono_push_u32_dec(&mut s, off);
+    s.push_str("UL)");
+    s
+}
+
+/// Element `i` of the sequence starting at `base`.
+fn c_cmp_elem(base: &str, stride: u32) -> String with Alloc {
+    let mut s = String::from_str("tl_ptr_add(");
+    s.push_str(base);
+    s.push_str(", i * ");
+    mono_push_u32_dec(&mut s, stride);
+    s.push_str("UL)");
+    s
+}
+
+/// A `u8` C expression, 1 iff the values of type `ty` at addresses `a` and `b` are equal.
+fn c_eq_expr(mod_st: &mut CModule, prog: &MonoProgram, ty: u32, a: &str, b: &str) -> String with Alloc + div {
+    let mut inline_words = false;
+    match c_cmp_class(mod_st, prog, ty) {
+        CCmpClass::Zst => return String::from_str("1u"),
+        CCmpClass::Word | CCmpClass::Addr => {
+            inline_words = true;
+        }
+        CCmpClass::Ref(inner) => {
+            let pa = c_cmp_deref(a);
+            let pb = c_cmp_deref(b);
+            return c_eq_expr(mod_st, prog, inner, pa.as_str(), pb.as_str());
+        }
+        CCmpClass::Str => return c_cmp_call("tl_str_eq", a, b),
+        _ => {}
+    }
+    let mut explicit: Option<usize> = Option::None;
+    if !inline_words {
+        if let CCmpImpl::Explicit(inst) = c_cmp_impl(mod_st, prog, ty, "eq", "Eq") {
+            explicit = Option::Some(inst);
+        }
+    }
+    let is_tag = !inline_words && explicit.is_none() && c_is_tag_only(mod_st, prog, ty);
+    if inline_words || is_tag {
+        let load_ty = if is_tag { TY_U32 } else { ty };
+        let la = c_cmp_load(mod_st, load_ty, a);
+        let lb = c_cmp_load(mod_st, load_ty, b);
+        let mut s = String::from_str("(u8)(");
+        s.push_str(la.as_str());
+        s.push_str(" == ");
+        s.push_str(lb.as_str());
+        s.push_str(" ? 1u : 0u)");
+        return s;
+    }
+    let sym = match explicit {
+        Option::Some(inst) => mod_st.c_sym_for_inst(prog, inst),
+        Option::None => c_cmp_helper(mod_st, prog, ty, false),
+    };
+    c_cmp_call(sym.as_str(), a, b)
+}
+
+/// A `u32` C expression ordering the values of type `ty` at `a` and `b` in `Ordering` tag order:
+/// 0 less, 1 equal, 2 greater.
+fn c_ord_expr(mod_st: &mut CModule, prog: &MonoProgram, ty: u32, a: &str, b: &str) -> String with Alloc + div {
+    let mut inline_words = false;
+    match c_cmp_class(mod_st, prog, ty) {
+        CCmpClass::Zst => return String::from_str("1u"),
+        CCmpClass::Word | CCmpClass::Addr => {
+            inline_words = true;
+        }
+        CCmpClass::Ref(inner) => {
+            let pa = c_cmp_deref(a);
+            let pb = c_cmp_deref(b);
+            return c_ord_expr(mod_st, prog, inner, pa.as_str(), pb.as_str());
+        }
+        CCmpClass::Str => return c_cmp_call("tl_str_cmp", a, b),
+        _ => {}
+    }
+    let mut is_tag = false;
+    if !inline_words && c_is_tag_only(mod_st, prog, ty) {
+        if let CCmpImpl::Derived = c_cmp_impl(mod_st, prog, ty, "cmp", "Ord") {
+            is_tag = true;
+        }
+    }
+    if inline_words || is_tag {
+        let load_ty = if is_tag { TY_U32 } else { ty };
+        let la = c_cmp_load(mod_st, load_ty, a);
+        let lb = c_cmp_load(mod_st, load_ty, b);
+        let mut s = String::from_str("(u32)(");
+        s.push_str(la.as_str());
+        s.push_str(" < ");
+        s.push_str(lb.as_str());
+        s.push_str(" ? 0u : ");
+        s.push_str(la.as_str());
+        s.push_str(" > ");
+        s.push_str(lb.as_str());
+        s.push_str(" ? 2u : 1u)");
+        return s;
+    }
+    let sym = c_cmp_helper(mod_st, prog, ty, true);
+    c_cmp_call(sym.as_str(), a, b)
+}
+
+/// Symbol of the C helper comparing two values of type `ty` held at `p0` and `p1`: `u8` equality,
+/// or with `ord` the `u32` order of `c_ord_expr`.
+fn c_cmp_helper(mod_st: &mut CModule, prog: &MonoProgram, ty: u32, ord: bool) -> String with Alloc + div {
+    let key = ((ty as u64) << 2u32) | (if ord { 1u64 } else { 0u64 });
+    if let Option::Some(s) = mod_st.cmp_helpers.get(&key) {
+        return s.clone();
+    }
+    let mut desc = String::from_str(if ord { "cmp " } else { "== " });
+    canonical_mono_ty_desc(&mod_st.wl.tys, ty, &mut desc, 0u32);
+    let mut sym = String::from_str(if ord { "tl_ord__" } else { "tl_eq__" });
+    push_hex_u64_n(&mut sym, fnv1a_64(desc.as_str()), 16usize);
+    let mut taken = false;
+    if let Option::Some(prev) = mod_st.used_sym_keys.get(&sym) {
+        taken = prev.as_str() != desc.as_str();
+    }
+    if taken {
+        sym.push('_');
+        mono_push_u32_dec(&mut sym, ty);
+    }
+    let _ = mod_st.used_sym_keys.insert(sym.clone(), desc.clone());
+    // Registered before the body is built, so a recursive type calls itself.
+    let _ = mod_st.cmp_helpers.insert(key, sym.clone());
+    let body = if ord {
+        c_ord_helper_body(mod_st, prog, ty)
+    } else {
+        c_eq_helper_body(mod_st, prog, ty)
+    };
+    let mut pnames: Vec<String> = Vec::with_capacity(2usize);
+    pnames.push(String::from_str("p0"));
+    pnames.push(String::from_str("p1"));
+    let mut proto = String::from_str(if ord { "u32 " } else { "u8 " });
+    proto.push_str(sym.as_str());
+    proto.push_str("(u8 *p0, u8 *p1)");
+    let final_body = compact_indent_and_unused_params(body.as_str(), &pnames);
+    mod_st.push_emit_fn(CEmitFn {
+        mod_path: String::from_str("tl_compare"),
+        sym: sym.clone(),
+        desc,
+        is_static: false,
+        is_entry: false,
+        ret_is_scalar: true,
+        param_names: pnames,
+        sig_no_name: String::from_str(if ord { "u32(u8 *p0,u8 *p1)" } else { "u8(u8 *p0,u8 *p1)" }),
+        proto_no_static: proto,
+        body: final_body,
+        icf_target: String::new(),
+    });
+    sym
+}
+
+/// Offset and type of each runtime field of a tuple or struct (`variant` `None`) or of one enum
+/// variant, in declaration order.
+fn c_cmp_fields(
+    mod_st: &mut CModule,
+    prog: &MonoProgram,
+    ty: u32,
+    variant: Option<usize>,
+) -> Vec<(u32, u32)> with Alloc + div {
+    let mut all: Vec<(u32, u32)> = Vec::new();
+    match variant {
+        Option::None => {
+            let n = mod_st.wl.tys.layouts[ty as usize].fields.len();
+            for fi in 0usize..n {
+                let f = &mod_st.wl.tys.layouts[ty as usize].fields[fi];
+                if !f.is_ghost {
+                    all.push((f.offset, f.ty));
+                }
+            }
+        }
+        Option::Some(vi) => {
+            let n = mod_st.wl.tys.layouts[ty as usize].variants[vi].fields.len();
+            for fi in 0usize..n {
+                let f = &mod_st.wl.tys.layouts[ty as usize].variants[vi].fields[fi];
+                if !f.is_ghost {
+                    all.push((f.offset, f.ty));
+                }
+            }
+        }
+    }
+    let mut out: Vec<(u32, u32)> = Vec::new();
+    for i in 0usize..all.len() {
+        if mod_st.wl.tys.size_of(prog, all[i].1) > 0u32 || c_zst_calls_impl(mod_st, prog, all[i].1) {
+            out.push(all[i]);
+        }
+    }
+    out
+}
+
+/// One step per field of `ty` or of its `variant`, for a helper of `kind`: 0 `==`, 1 order, 2 hash.
+fn c_push_field_steps(
     mod_st: &mut CModule,
     prog: &MonoProgram,
     out: &mut String,
-    a_expr: &str,
-    b_expr: &str,
-    fty: u32,
-    fsz: u32,
+    ty: u32,
+    variant: Option<usize>,
+    kind: u32,
 ) with Alloc + div {
-    if fsz == 0u32 {
-        return;
+    let fields = c_cmp_fields(mod_st, prog, ty, variant);
+    for i in 0usize..fields.len() {
+        let a = c_cmp_at("p0", fields[i].0);
+        if kind == 2u32 {
+            c_hash_update(mod_st, prog, out, fields[i].1, a.as_str());
+            continue;
+        }
+        let b = c_cmp_at("p1", fields[i].0);
+        if kind == 1u32 {
+            out.push_str("    { u32 c = ");
+            out.push_str(c_ord_expr(mod_st, prog, fields[i].1, a.as_str(), b.as_str()).as_str());
+            out.push_str("; if (c != 1u) return c; }\n");
+        } else {
+            out.push_str("    if (!");
+            out.push_str(c_eq_expr(mod_st, prog, fields[i].1, a.as_str(), b.as_str()).as_str());
+            out.push_str(") return 0u;\n");
+        }
     }
-    if is_c_scalar_ty(&mod_st.wl.tys, fty) {
-        let suf = c_scalar_helper_suf(&mod_st.wl.tys, fty);
-        out.push_str("    if (tl_ld_");
-        out.push_str(suf);
-        out.push('(');
-        out.push_str(a_expr);
-        out.push_str(") != tl_ld_");
-        out.push_str(suf);
-        out.push('(');
-        out.push_str(b_expr);
-        out.push_str(")) return 0u;\n");
-        return;
+}
+
+/// Appends a `case` with its field steps for each variant of `ty` that has fields, and closes the
+/// `switch` on the tag.
+fn c_push_variant_cases(mod_st: &mut CModule, prog: &MonoProgram, out: &mut String, ty: u32, kind: u32) with Alloc + div {
+    let nv = mod_st.wl.tys.layouts[ty as usize].variants.len();
+    for vi in 0usize..nv {
+        if c_cmp_fields(mod_st, prog, ty, Option::Some(vi)).len() == 0usize {
+            continue;
+        }
+        out.push_str("    case ");
+        mono_push_u64_dec(out, mod_st.wl.tys.layouts[ty as usize].variants[vi].discr);
+        out.push_str("u:\n");
+        c_push_field_steps(mod_st, prog, out, ty, Option::Some(vi), kind);
+        out.push_str("        break;\n");
     }
-    if is_fieldless_enum(mod_st, prog, fty) {
-        out.push_str("    if (tl_ld_u32(");
-        out.push_str(a_expr);
-        out.push_str(") != tl_ld_u32(");
-        out.push_str(b_expr);
-        out.push_str(")) return 0u;\n");
-        return;
+    out.push_str("    default: break;\n    }\n");
+}
+
+fn c_eq_helper_body(mod_st: &mut CModule, prog: &MonoProgram, ty: u32) -> String with Alloc + div {
+    let mut body = String::with_capacity(256usize);
+    let mut leaf = false;
+    match c_cmp_class(mod_st, prog, ty) {
+        CCmpClass::Zst | CCmpClass::Word | CCmpClass::Addr | CCmpClass::Ref(_) | CCmpClass::Str => {
+            leaf = true;
+        }
+        CCmpClass::Fn => {
+            mod_st.record_err("C back end: `==` on a function pointer would compare code addresses");
+            body.push_str("    return 0u;\n");
+        }
+        CCmpClass::Seq(elem, count) => {
+            let esz = mod_st.wl.tys.size_of(prog, elem);
+            let stride = mono_align_up(esz, mod_st.wl.tys.align_of(prog, elem));
+            match count {
+                Option::Some(n) => {
+                    body.push_str("    u64 n = ");
+                    mono_push_u64_dec(&mut body, n);
+                    body.push_str("UL;\n    u8 *x = p0, *y = p1;\n");
+                }
+                Option::None => {
+                    body.push_str("    u64 n = tl_ld_u64(tl_ptr_add(p0, 8UL));\n");
+                    body.push_str("    if (n != tl_ld_u64(tl_ptr_add(p1, 8UL))) return 0u;\n");
+                    body.push_str("    u8 *x = tl_ld_ptr(p0), *y = tl_ld_ptr(p1);\n");
+                }
+            }
+            let mut words = false;
+            if let CCmpClass::Word = c_cmp_class(mod_st, prog, elem) {
+                words = true;
+            }
+            if esz == 0u32 && !c_zst_calls_impl(mod_st, prog, elem) {
+                body.push_str("    (void)n; (void)x; (void)y; return 1u;\n");
+            } else if words {
+                body.push_str("    return (u8)(tl_memcmp(x, y, (tl_usize)(n * ");
+                mono_push_u32_dec(&mut body, esz);
+                body.push_str("UL)) == 0 ? 1u : 0u);\n");
+            } else {
+                let ea = c_cmp_elem("x", stride);
+                let eb = c_cmp_elem("y", stride);
+                let e = c_eq_expr(mod_st, prog, elem, ea.as_str(), eb.as_str());
+                body.push_str("    for (u64 i = 0UL; i < n; i++) {\n        if (!");
+                body.push_str(e.as_str());
+                body.push_str(") return 0u;\n    }\n    return 1u;\n");
+            }
+        }
+        CCmpClass::Product => {
+            mod_st.wl.tys.ensure_layout(prog, ty);
+            c_push_field_steps(mod_st, prog, &mut body, ty, Option::None, 0u32);
+            body.push_str("    return 1u;\n");
+        }
+        CCmpClass::Sum => {
+            mod_st.wl.tys.ensure_layout(prog, ty);
+            body.push_str("    u32 t = tl_ld_u32(p0);\n    if (t != tl_ld_u32(p1)) return 0u;\n");
+            body.push_str("    switch (t) {\n");
+            c_push_variant_cases(mod_st, prog, &mut body, ty, 0u32);
+            body.push_str("    return 1u;\n");
+        }
     }
-    if fty == TY_STR {
-        out.push_str("    if (!tl_str_eq(");
-        out.push_str(a_expr);
-        out.push_str(", ");
-        out.push_str(b_expr);
-        out.push_str(")) return 0u;\n");
-        return;
+    if leaf {
+        let e = c_eq_expr(mod_st, prog, ty, "p0", "p1");
+        body.push_str("    return ");
+        body.push_str(e.as_str());
+        body.push_str(";\n");
     }
-    let empty_t: Vec<(String, u32)> = Vec::new();
-    let empty_c: Vec<(String, u64)> = Vec::new();
-    let ref_fty = mod_st.wl.tys.intern(MonoTy::Ref(fty));
-    let mut eq_args: Vec<u32> = Vec::with_capacity(1usize);
-    eq_args.push(ref_fty);
-    if let Option::Some(rm) = mod_st.wl.resolve_method_call(
-        prog,
-        0usize,
-        fty,
-        "eq",
-        &Option::None,
-        Option::None,
-        &empty_t,
-        &empty_c,
-        &eq_args,
-    ) {
-        let csym = mod_st.c_sym_for_inst(prog, rm.inst_idx);
-        out.push_str("    if (!");
-        out.push_str(csym.as_str());
-        out.push('(');
-        out.push_str(a_expr);
-        out.push_str(", ");
-        out.push_str(b_expr);
-        out.push_str(")) return 0u;\n");
-        return;
+    body
+}
+
+fn c_ord_helper_body(mod_st: &mut CModule, prog: &MonoProgram, ty: u32) -> String with Alloc + div {
+    let mut body = String::with_capacity(256usize);
+    let mut leaf = false;
+    let mut nominal = false;
+    match c_cmp_class(mod_st, prog, ty) {
+        CCmpClass::Zst | CCmpClass::Word | CCmpClass::Addr | CCmpClass::Ref(_) | CCmpClass::Str => {
+            leaf = true;
+        }
+        CCmpClass::Fn => {
+            mod_st.record_err("C back end: ordering function pointers would order code addresses");
+            body.push_str("    return 1u;\n");
+        }
+        CCmpClass::Seq(elem, count) => {
+            let esz = mod_st.wl.tys.size_of(prog, elem);
+            let stride = mono_align_up(esz, mod_st.wl.tys.align_of(prog, elem));
+            match count {
+                Option::Some(n) => {
+                    body.push_str("    u64 n0 = ");
+                    mono_push_u64_dec(&mut body, n);
+                    body.push_str("UL, n1 = n0;\n    u8 *x = p0, *y = p1;\n");
+                }
+                Option::None => {
+                    body.push_str("    u64 n0 = tl_ld_u64(tl_ptr_add(p0, 8UL)), n1 = tl_ld_u64(tl_ptr_add(p1, 8UL));\n");
+                    body.push_str("    u8 *x = tl_ld_ptr(p0), *y = tl_ld_ptr(p1);\n");
+                }
+            }
+            if esz > 0u32 || c_zst_calls_impl(mod_st, prog, elem) {
+                let ea = c_cmp_elem("x", stride);
+                let eb = c_cmp_elem("y", stride);
+                let e = c_ord_expr(mod_st, prog, elem, ea.as_str(), eb.as_str());
+                body.push_str("    for (u64 i = 0UL; i < n0 && i < n1; i++) {\n        u32 c = ");
+                body.push_str(e.as_str());
+                body.push_str(";\n        if (c != 1u) return c;\n    }\n");
+            } else {
+                body.push_str("    (void)x; (void)y;\n");
+            }
+            body.push_str("    return (u32)(n0 < n1 ? 0u : n0 > n1 ? 2u : 1u);\n");
+        }
+        CCmpClass::Product | CCmpClass::Sum => {
+            nominal = true;
+        }
     }
-    out.push_str("    if (tl_memcmp(");
-    out.push_str(a_expr);
-    out.push_str(", ");
-    out.push_str(b_expr);
-    out.push_str(", ");
-    mono_push_u32_dec(out, fsz);
-    out.push_str("u) != 0) return 0u;\n");
+    if leaf {
+        let e = c_ord_expr(mod_st, prog, ty, "p0", "p1");
+        body.push_str("    return ");
+        body.push_str(e.as_str());
+        body.push_str(";\n");
+    }
+    if !nominal {
+        return body;
+    }
+    match c_cmp_impl(mod_st, prog, ty, "cmp", "Ord") {
+        CCmpImpl::Explicit(inst) => {
+            let csym = mod_st.c_sym_for_inst(prog, inst);
+            body.push_str("    u64 o[1];\n    ");
+            body.push_str(csym.as_str());
+            body.push_str("((u8 *)o, p0, p1);\n    return tl_ld_u32((u8 *)o);\n");
+            return body;
+        }
+        CCmpImpl::Missing => {
+            mod_st.record_err("C back end: ordering a type with no `Ord` implementation or derive");
+            body.push_str("    return 1u;\n");
+            return body;
+        }
+        CCmpImpl::Derived => {}
+    }
+    mod_st.wl.tys.ensure_layout(prog, ty);
+    let mut is_sum = false;
+    if let CCmpClass::Sum = c_cmp_class(mod_st, prog, ty) {
+        is_sum = true;
+    }
+    if !is_sum {
+        c_push_field_steps(mod_st, prog, &mut body, ty, Option::None, 1u32);
+        body.push_str("    return 1u;\n");
+        return body;
+    }
+    body.push_str("    u32 t = tl_ld_u32(p0), u = tl_ld_u32(p1);\n");
+    body.push_str("    if (t != u) return (u32)(t < u ? 0u : 2u);\n    switch (t) {\n");
+    c_push_variant_cases(mod_st, prog, &mut body, ty, 1u32);
+    body.push_str("    return 1u;\n");
+    body
+}
+
+/// The hand-written `impl Hash` the derived hash of a `ty` value inside another calls, if the type
+/// has one; anything else hashes the representation.
+fn c_hash_impl(mod_st: &mut CModule, prog: &MonoProgram, ty: u32) -> Option<usize> with Alloc + div {
+    let plain = match mod_st.wl.tys.get(ty) {
+        MonoTy::Struct { mod_path, .. } | MonoTy::Enum { mod_path, .. } => {
+            let m = mod_path.as_str();
+            m == "lang::option" || m == "lang::result" || m == "lang::ordering"
+        }
+        _ => true,
+    };
+    if plain {
+        return Option::None;
+    }
+    let mut args: Vec<u32> = Vec::with_capacity(1usize);
+    args.push(mod_st.wl.tys.intern(MonoTy::Struct {
+        mod_path: String::from_str("std::hash"),
+        name: String::from_str("FxHasher"),
+        targs: Vec::new(),
+    }));
+    mod_st.wl.resolve_trait_impl(prog, ty, "Hash", "hash", &args)
+}
+
+/// FNV-1a over the `n` bytes at `addr`, into `h`.
+fn c_hash_bytes(out: &mut String, addr: &str, n: u32) with Alloc {
+    out.push_str("    for (u64 k = 0UL; k < ");
+    mono_push_u32_dec(out, n);
+    out.push_str("UL; k++) h = (h ^ (u64)(");
+    out.push_str(addr);
+    out.push_str(")[k]) * 1099511628211UL;\n");
+}
+
+/// Appends the statements that fold the value of type `ty` at `addr` into the hash state `h`.
+/// Values that compare equal fold alike: no address, padding or other variant's bytes go in.
+fn c_hash_update(
+    mod_st: &mut CModule,
+    prog: &MonoProgram,
+    out: &mut String,
+    ty: u32,
+    addr: &str,
+) with Alloc + div {
+    match c_cmp_class(mod_st, prog, ty) {
+        CCmpClass::Zst => return,
+        CCmpClass::Word | CCmpClass::Addr => {
+            let n = mod_st.wl.tys.size_of(prog, ty);
+            c_hash_bytes(out, addr, n);
+            return;
+        }
+        CCmpClass::Ref(inner) => {
+            let pa = c_cmp_deref(addr);
+            c_hash_update(mod_st, prog, out, inner, pa.as_str());
+            return;
+        }
+        CCmpClass::Fn => {
+            mod_st.record_err("C back end: hashing a function pointer would hash its code address");
+            return;
+        }
+        CCmpClass::Product | CCmpClass::Sum => {
+            if let Option::Some(inst) = c_hash_impl(mod_st, prog, ty) {
+                let csym = mod_st.c_sym_for_inst(prog, inst);
+                out.push_str("    { u64 st[1], r[1]; st[0] = h; ");
+                out.push_str(csym.as_str());
+                out.push_str("((u8 *)r, ");
+                out.push_str(addr);
+                out.push_str(", (u8 *)st); h = r[0]; }\n");
+                return;
+            }
+            if let CCmpImpl::Explicit(_) = c_cmp_impl(mod_st, prog, ty, "eq", "Eq") {
+                mod_st.record_err("C back end: derived `Hash` over a type with a hand-written `==` needs its `Hash` impl");
+                return;
+            }
+        }
+        CCmpClass::Str | CCmpClass::Seq(_, _) => {}
+    }
+    let sym = c_hash_helper(mod_st, prog, ty);
+    out.push_str("    h = ");
+    out.push_str(sym.as_str());
+    out.push('(');
+    out.push_str(addr);
+    out.push_str(", h);\n");
+}
+
+/// Symbol of the C helper `u64 f(u8 *p0, u64 h)` that folds the value of type `ty` at `p0` into
+/// `h`, field by field.
+fn c_hash_helper(mod_st: &mut CModule, prog: &MonoProgram, ty: u32) -> String with Alloc + div {
+    let key = ((ty as u64) << 2u32) | 2u64;
+    if let Option::Some(s) = mod_st.cmp_helpers.get(&key) {
+        return s.clone();
+    }
+    let mut desc = String::from_str("hash ");
+    canonical_mono_ty_desc(&mod_st.wl.tys, ty, &mut desc, 0u32);
+    let mut sym = String::from_str("tl_hash__");
+    push_hex_u64_n(&mut sym, fnv1a_64(desc.as_str()), 16usize);
+    let mut taken = false;
+    if let Option::Some(prev) = mod_st.used_sym_keys.get(&sym) {
+        taken = prev.as_str() != desc.as_str();
+    }
+    if taken {
+        sym.push('_');
+        mono_push_u32_dec(&mut sym, ty);
+    }
+    let _ = mod_st.used_sym_keys.insert(sym.clone(), desc.clone());
+    // Registered before the body is built, so a recursive type calls itself.
+    let _ = mod_st.cmp_helpers.insert(key, sym.clone());
+    let mut body = String::with_capacity(256usize);
+    match c_cmp_class(mod_st, prog, ty) {
+        CCmpClass::Zst => {}
+        CCmpClass::Word | CCmpClass::Addr | CCmpClass::Ref(_) | CCmpClass::Fn => {
+            c_hash_update(mod_st, prog, &mut body, ty, "p0");
+        }
+        CCmpClass::Str => {
+            body.push_str("    u64 n = tl_ld_u64(tl_ptr_add(p0, 8UL));\n    u8 *x = tl_ld_ptr(p0);\n");
+            body.push_str("    h = (h ^ n) * 1099511628211UL;\n");
+            body.push_str("    for (u64 k = 0UL; k < n; k++) h = (h ^ (u64)x[k]) * 1099511628211UL;\n");
+        }
+        CCmpClass::Seq(elem, count) => {
+            let esz = mod_st.wl.tys.size_of(prog, elem);
+            let stride = mono_align_up(esz, mod_st.wl.tys.align_of(prog, elem));
+            match count {
+                Option::Some(n) => {
+                    body.push_str("    u64 n = ");
+                    mono_push_u64_dec(&mut body, n);
+                    body.push_str("UL;\n    u8 *x = p0;\n");
+                }
+                Option::None => {
+                    body.push_str("    u64 n = tl_ld_u64(tl_ptr_add(p0, 8UL));\n    u8 *x = tl_ld_ptr(p0);\n");
+                }
+            }
+            body.push_str("    h = (h ^ n) * 1099511628211UL;\n");
+            if esz > 0u32 || c_zst_calls_impl(mod_st, prog, elem) {
+                let ea = c_cmp_elem("x", stride);
+                body.push_str("    for (u64 i = 0UL; i < n; i++) {\n");
+                c_hash_update(mod_st, prog, &mut body, elem, ea.as_str());
+                body.push_str("    }\n");
+            } else {
+                body.push_str("    (void)x;\n");
+            }
+        }
+        CCmpClass::Product => {
+            mod_st.wl.tys.ensure_layout(prog, ty);
+            c_push_field_steps(mod_st, prog, &mut body, ty, Option::None, 2u32);
+        }
+        CCmpClass::Sum => {
+            mod_st.wl.tys.ensure_layout(prog, ty);
+            body.push_str("    u32 t = tl_ld_u32(p0);\n    h = (h ^ (u64)t) * 1099511628211UL;\n");
+            body.push_str("    switch (t) {\n");
+            c_push_variant_cases(mod_st, prog, &mut body, ty, 2u32);
+        }
+    }
+    body.push_str("    return h;\n");
+    let mut pnames: Vec<String> = Vec::with_capacity(2usize);
+    pnames.push(String::from_str("p0"));
+    pnames.push(String::from_str("h"));
+    let mut proto = String::from_str("u64 ");
+    proto.push_str(sym.as_str());
+    proto.push_str("(u8 *p0, u64 h)");
+    let final_body = compact_indent_and_unused_params(body.as_str(), &pnames);
+    mod_st.push_emit_fn(CEmitFn {
+        mod_path: String::from_str("tl_compare"),
+        sym: sym.clone(),
+        desc,
+        is_static: false,
+        is_entry: false,
+        ret_is_scalar: true,
+        param_names: pnames,
+        sig_no_name: String::from_str("u64(u8 *p0,u64 h)"),
+        proto_no_static: proto,
+        body: final_body,
+        icf_target: String::new(),
+    });
+    sym
 }
 
 fn emit_derived_eq_c(mod_st: &mut CModule, prog: &MonoProgram, inst_idx: usize, ty_id: u32) with Alloc + div {
-    mod_st.wl.tys.ensure_layout(prog, ty_id);
-    let mut body = String::with_capacity(256usize);
-    let mut arr_info: Option<(u32, u64)> = Option::None;
-    if let MonoTy::Array(e, n) = mod_st.wl.tys.get(ty_id) {
-        arr_info = Option::Some((*e, *n));
-    }
-    if let Option::Some((elem_ty, count)) = arr_info {
-        let esz = mod_st.wl.tys.size_of(prog, elem_ty);
-        let eal = mod_st.wl.tys.align_of(prog, elem_ty);
-        let stride = mono_align_up(esz, eal);
-        if count > 0u64 && esz > 0u32 {
-            body.push_str("    for (u64 _i = 0UL; _i < ");
-            mono_push_u64_dec(&mut body, count);
-            body.push_str("UL; _i++) {\n");
-            let mut ae = String::from_str("tl_ptr_add(p0, _i * ");
-            mono_push_u32_dec(&mut ae, stride);
-            ae.push_str("UL)");
-            let mut be = String::from_str("tl_ptr_add(p1, _i * ");
-            mono_push_u32_dec(&mut be, stride);
-            be.push_str("UL)");
-            emit_c_field_eq_check(mod_st, prog, &mut body, ae.as_str(), be.as_str(), elem_ty, esz);
-            body.push_str("    }\n");
-        }
-        body.push_str("    (void)p0; (void)p1; return 1u;\n");
-        c_push_inst_fn(mod_st, prog, inst_idx, body.as_str());
-        return;
-    }
-
-    let tag_size = mod_st.wl.tys.layouts[ty_id as usize].tag_size;
-    let n_fields = mod_st.wl.tys.layouts[ty_id as usize].fields.len();
-    let n_vars = mod_st.wl.tys.layouts[ty_id as usize].variants.len();
-
-    if tag_size == 0u32 {
-        for fi in 0usize..n_fields {
-            let is_g = mod_st.wl.tys.layouts[ty_id as usize].fields[fi].is_ghost;
-            let fty = mod_st.wl.tys.layouts[ty_id as usize].fields[fi].ty;
-            let foff = mod_st.wl.tys.layouts[ty_id as usize].fields[fi].offset;
-            let fsz = mod_st.wl.tys.layouts[ty_id as usize].fields[fi].size;
-            if is_g || fsz == 0u32 {
-                continue;
-            }
-            let mut ae = String::from_str("tl_ptr_add(p0, ");
-            mono_push_u32_dec(&mut ae, foff);
-            ae.push_str("UL)");
-            let mut be = String::from_str("tl_ptr_add(p1, ");
-            mono_push_u32_dec(&mut be, foff);
-            be.push_str("UL)");
-            emit_c_field_eq_check(mod_st, prog, &mut body, ae.as_str(), be.as_str(), fty, fsz);
-        }
-        body.push_str("    (void)p0; (void)p1; return 1u;\n");
-    } else {
-        body.push_str("    u32 _t0 = tl_ld_u32(p0), _t1 = tl_ld_u32(p1);\n");
-        body.push_str("    if (_t0 != _t1) return 0u;\n");
-        let mut any_payload = false;
-        for vi in 0usize..n_vars {
-            let vflen = mod_st.wl.tys.layouts[ty_id as usize].variants[vi].fields.len();
-            for fi in 0usize..vflen {
-                let is_g = mod_st.wl.tys.layouts[ty_id as usize].variants[vi].fields[fi].is_ghost;
-                let fsz = mod_st.wl.tys.layouts[ty_id as usize].variants[vi].fields[fi].size;
-                if !is_g && fsz > 0u32 {
-                    any_payload = true;
-                    break;
-                }
-            }
-            if any_payload {
-                break;
-            }
-        }
-        if any_payload {
-            body.push_str("    switch (_t0) {\n");
-            for vi in 0usize..n_vars {
-                let vdiscr = mod_st.wl.tys.layouts[ty_id as usize].variants[vi].discr;
-                let vflen = mod_st.wl.tys.layouts[ty_id as usize].variants[vi].fields.len();
-                let mut has_rt = false;
-                for fi in 0usize..vflen {
-                    let is_g = mod_st.wl.tys.layouts[ty_id as usize].variants[vi].fields[fi].is_ghost;
-                    let fsz = mod_st.wl.tys.layouts[ty_id as usize].variants[vi].fields[fi].size;
-                    if !is_g && fsz > 0u32 {
-                        has_rt = true;
-                        break;
-                    }
-                }
-                if !has_rt {
-                    continue;
-                }
-                body.push_str("    case ");
-                mono_push_u64_dec(&mut body, vdiscr);
-                body.push_str("u:\n");
-                for fi in 0usize..vflen {
-                    let is_g = mod_st.wl.tys.layouts[ty_id as usize].variants[vi].fields[fi].is_ghost;
-                    let fty = mod_st.wl.tys.layouts[ty_id as usize].variants[vi].fields[fi].ty;
-                    let foff = mod_st.wl.tys.layouts[ty_id as usize].variants[vi].fields[fi].offset;
-                    let fsz = mod_st.wl.tys.layouts[ty_id as usize].variants[vi].fields[fi].size;
-                    if is_g || fsz == 0u32 {
-                        continue;
-                    }
-                    let mut ae = String::from_str("tl_ptr_add(p0, ");
-                    mono_push_u32_dec(&mut ae, foff);
-                    ae.push_str("UL)");
-                    let mut be = String::from_str("tl_ptr_add(p1, ");
-                    mono_push_u32_dec(&mut be, foff);
-                    be.push_str("UL)");
-                    emit_c_field_eq_check(mod_st, prog, &mut body, ae.as_str(), be.as_str(), fty, fsz);
-                }
-                body.push_str("        break;\n");
-            }
-            body.push_str("    default: break;\n    }\n");
-        }
-        body.push_str("    return 1u;\n");
-    }
+    let sym = c_cmp_helper(mod_st, prog, ty_id, false);
+    let mut body = String::from_str("    return ");
+    body.push_str(sym.as_str());
+    body.push_str("(p0, p1);\n");
     c_push_inst_fn(mod_st, prog, inst_idx, body.as_str());
 }
 
@@ -2487,6 +3171,7 @@ fn emit_c_field_clone_step(
     let empty_t: Vec<(String, u32)> = Vec::new();
     let empty_c: Vec<(String, u64)> = Vec::new();
     let empty_a: Vec<u32> = Vec::new();
+    c_refuse_shadowed(mod_st, prog, fty, "clone");
     if let Option::Some(rm) = mod_st.wl.resolve_method_call(
         prog,
         0usize,
@@ -2520,6 +3205,9 @@ fn emit_c_field_clone_step(
             out.push_str(src_expr);
             out.push_str("));\n");
         }
+    } else {
+        // Keeping the bytewise copy would share what the field owns, and drop it twice.
+        mod_st.record_err("C back end: derived `Clone`: a field that owns memory has no `clone`");
     }
 }
 
@@ -2634,200 +3322,19 @@ fn emit_derived_clone_c(
 }
 
 fn emit_derived_hash_c(mod_st: &mut CModule, prog: &MonoProgram, inst_idx: usize, ty_id: u32) with Alloc + div {
-    mod_st.wl.tys.ensure_layout(prog, ty_id);
-    let sz = mod_st.wl.tys.layouts[ty_id as usize].size;
-    let mut body = String::with_capacity(256usize);
-    body.push_str("    u64 _h = tl_ld_u64(p1) ^ 14695981039346656037UL;\n");
-    if sz > 0u32 {
-        body.push_str("    for (u64 _i = 0UL; _i < ");
-        mono_push_u32_dec(&mut body, sz);
-        body.push_str("UL; _i++) { _h = (_h ^ (u64)p0[_i]) * 1099511628211UL; }\n");
-    } else {
-        body.push_str("    (void)p0;\n");
-    }
-    body.push_str("    tl_st_u64(__ret, _h);\n");
+    // The state is `FxHasher`'s one word; `resolve_method_call` derives for no other hasher.
+    let sym = c_hash_helper(mod_st, prog, ty_id);
+    let mut body = String::from_str("    u64 _h = tl_ld_u64(p1) ^ 14695981039346656037UL;\n    tl_st_u64(__ret, ");
+    body.push_str(sym.as_str());
+    body.push_str("(p0, _h));\n");
     c_push_inst_fn(mod_st, prog, inst_idx, body.as_str());
 }
 
-fn emit_c_field_cmp_check(
-    mod_st: &mut CModule,
-    prog: &MonoProgram,
-    out: &mut String,
-    a_expr: &str,
-    b_expr: &str,
-    fty: u32,
-    fsz: u32,
-) with Alloc + div {
-    if fsz == 0u32 {
-        return;
-    }
-    if is_c_scalar_ty(&mod_st.wl.tys, fty) {
-        let cty = c_scalar_type_name(&mod_st.wl.tys, fty);
-        let suf = c_scalar_helper_suf(&mod_st.wl.tys, fty);
-        out.push_str("    { ");
-        out.push_str(cty);
-        out.push_str(" _a = tl_ld_");
-        out.push_str(suf);
-        out.push('(');
-        out.push_str(a_expr);
-        out.push_str("), _b = tl_ld_");
-        out.push_str(suf);
-        out.push('(');
-        out.push_str(b_expr);
-        out.push_str("); ");
-        if mod_st.wl.tys.is_ref_or_ptr(fty) {
-            out.push_str("if ((tl_usize)_a < (tl_usize)_b) { tl_st_u32(__ret, 0u); return; } ");
-            out.push_str("if ((tl_usize)_a > (tl_usize)_b) { tl_st_u32(__ret, 2u); return; } }\n");
-        } else {
-            out.push_str("if (_a < _b) { tl_st_u32(__ret, 0u); return; } ");
-            out.push_str("if (_a > _b) { tl_st_u32(__ret, 2u); return; } }\n");
-        }
-        return;
-    }
-    if is_fieldless_enum(mod_st, prog, fty) {
-        out.push_str("    { u32 _a = tl_ld_u32(");
-        out.push_str(a_expr);
-        out.push_str("), _b = tl_ld_u32(");
-        out.push_str(b_expr);
-        out.push_str("); if (_a < _b) { tl_st_u32(__ret, 0u); return; } if (_a > _b) { tl_st_u32(__ret, 2u); return; } }\n");
-        return;
-    }
-    if fty == TY_STR {
-        out.push_str("    { u32 _c = tl_str_cmp(");
-        out.push_str(a_expr);
-        out.push_str(", ");
-        out.push_str(b_expr);
-        out.push_str("); if (_c != 1u) { tl_st_u32(__ret, _c); return; } }\n");
-        return;
-    }
-    let empty_t: Vec<(String, u32)> = Vec::new();
-    let empty_c: Vec<(String, u64)> = Vec::new();
-    let ref_fty = mod_st.wl.tys.intern(MonoTy::Ref(fty));
-    let mut cmp_args: Vec<u32> = Vec::with_capacity(1usize);
-    cmp_args.push(ref_fty);
-    if let Option::Some(rm) = mod_st.wl.resolve_method_call(
-        prog,
-        0usize,
-        fty,
-        "cmp",
-        &Option::None,
-        Option::None,
-        &empty_t,
-        &empty_c,
-        &cmp_args,
-    ) {
-        let csym = mod_st.c_sym_for_inst(prog, rm.inst_idx);
-        out.push_str("    { u64 _ord[1]; ");
-        out.push_str(csym.as_str());
-        out.push_str("((u8 *)_ord, ");
-        out.push_str(a_expr);
-        out.push_str(", ");
-        out.push_str(b_expr);
-        out.push_str("); u32 _c = tl_ld_u32((u8 *)_ord); if (_c != 1u) { tl_st_u32(__ret, _c); return; } }\n");
-        return;
-    }
-    out.push_str("    { int _r = tl_memcmp(");
-    out.push_str(a_expr);
-    out.push_str(", ");
-    out.push_str(b_expr);
-    out.push_str(", ");
-    mono_push_u32_dec(out, fsz);
-    out.push_str("u); if (_r < 0) { tl_st_u32(__ret, 0u); return; } if (_r > 0) { tl_st_u32(__ret, 2u); return; } }\n");
-}
-
 fn emit_derived_ord_c(mod_st: &mut CModule, prog: &MonoProgram, inst_idx: usize, ty_id: u32) with Alloc + div {
-    mod_st.wl.tys.ensure_layout(prog, ty_id);
-    let mut body = String::with_capacity(256usize);
-    let mut arr_info: Option<(u32, u64)> = Option::None;
-    if let MonoTy::Array(e, n) = mod_st.wl.tys.get(ty_id) {
-        arr_info = Option::Some((*e, *n));
-    }
-    if let Option::Some((elem_ty, count)) = arr_info {
-        let esz = mod_st.wl.tys.size_of(prog, elem_ty);
-        let eal = mod_st.wl.tys.align_of(prog, elem_ty);
-        let stride = mono_align_up(esz, eal);
-        if count > 0u64 && esz > 0u32 {
-            body.push_str("    for (u64 _i = 0UL; _i < ");
-            mono_push_u64_dec(&mut body, count);
-            body.push_str("UL; _i++) {\n");
-            let mut ae = String::from_str("tl_ptr_add(p0, _i * ");
-            mono_push_u32_dec(&mut ae, stride);
-            ae.push_str("UL)");
-            let mut be = String::from_str("tl_ptr_add(p1, _i * ");
-            mono_push_u32_dec(&mut be, stride);
-            be.push_str("UL)");
-            emit_c_field_cmp_check(mod_st, prog, &mut body, ae.as_str(), be.as_str(), elem_ty, esz);
-            body.push_str("    }\n");
-        }
-        body.push_str("    (void)p0; (void)p1; tl_st_u32(__ret, 1u);\n");
-        c_push_inst_fn(mod_st, prog, inst_idx, body.as_str());
-        return;
-    }
-
-    let tag_size = mod_st.wl.tys.layouts[ty_id as usize].tag_size;
-    let n_fields = mod_st.wl.tys.layouts[ty_id as usize].fields.len();
-    let n_vars = mod_st.wl.tys.layouts[ty_id as usize].variants.len();
-    if tag_size == 0u32 {
-        for fi in 0usize..n_fields {
-            let is_g = mod_st.wl.tys.layouts[ty_id as usize].fields[fi].is_ghost;
-            let fty = mod_st.wl.tys.layouts[ty_id as usize].fields[fi].ty;
-            let foff = mod_st.wl.tys.layouts[ty_id as usize].fields[fi].offset;
-            let fsz = mod_st.wl.tys.layouts[ty_id as usize].fields[fi].size;
-            if is_g || fsz == 0u32 {
-                continue;
-            }
-            let mut ae = String::from_str("tl_ptr_add(p0, ");
-            mono_push_u32_dec(&mut ae, foff);
-            ae.push_str("UL)");
-            let mut be = String::from_str("tl_ptr_add(p1, ");
-            mono_push_u32_dec(&mut be, foff);
-            be.push_str("UL)");
-            emit_c_field_cmp_check(mod_st, prog, &mut body, ae.as_str(), be.as_str(), fty, fsz);
-        }
-        body.push_str("    (void)p0; (void)p1; tl_st_u32(__ret, 1u);\n");
-    } else {
-        body.push_str("    u32 _t0 = tl_ld_u32(p0), _t1 = tl_ld_u32(p1);\n");
-        body.push_str("    if (_t0 < _t1) { tl_st_u32(__ret, 0u); return; }\n");
-        body.push_str("    if (_t0 > _t1) { tl_st_u32(__ret, 2u); return; }\n");
-        body.push_str("    switch (_t0) {\n");
-        for vi in 0usize..n_vars {
-            let vdiscr = mod_st.wl.tys.layouts[ty_id as usize].variants[vi].discr;
-            let vflen = mod_st.wl.tys.layouts[ty_id as usize].variants[vi].fields.len();
-            let mut has_rt = false;
-            for fi in 0usize..vflen {
-                let is_g = mod_st.wl.tys.layouts[ty_id as usize].variants[vi].fields[fi].is_ghost;
-                let fsz = mod_st.wl.tys.layouts[ty_id as usize].variants[vi].fields[fi].size;
-                if !is_g && fsz > 0u32 {
-                    has_rt = true;
-                    break;
-                }
-            }
-            if !has_rt {
-                continue;
-            }
-            body.push_str("    case ");
-            mono_push_u64_dec(&mut body, vdiscr);
-            body.push_str("u:\n");
-            for fi in 0usize..vflen {
-                let is_g = mod_st.wl.tys.layouts[ty_id as usize].variants[vi].fields[fi].is_ghost;
-                let fty = mod_st.wl.tys.layouts[ty_id as usize].variants[vi].fields[fi].ty;
-                let foff = mod_st.wl.tys.layouts[ty_id as usize].variants[vi].fields[fi].offset;
-                let fsz = mod_st.wl.tys.layouts[ty_id as usize].variants[vi].fields[fi].size;
-                if is_g || fsz == 0u32 {
-                    continue;
-                }
-                let mut ae = String::from_str("tl_ptr_add(p0, ");
-                mono_push_u32_dec(&mut ae, foff);
-                ae.push_str("UL)");
-                let mut be = String::from_str("tl_ptr_add(p1, ");
-                mono_push_u32_dec(&mut be, foff);
-                be.push_str("UL)");
-                emit_c_field_cmp_check(mod_st, prog, &mut body, ae.as_str(), be.as_str(), fty, fsz);
-            }
-            body.push_str("        break;\n");
-        }
-        body.push_str("    default: break;\n    }\n    tl_st_u32(__ret, 1u);\n");
-    }
+    let sym = c_cmp_helper(mod_st, prog, ty_id, true);
+    let mut body = String::from_str("    tl_st_u32(__ret, ");
+    body.push_str(sym.as_str());
+    body.push_str("(p0, p1));\n");
     c_push_inst_fn(mod_st, prog, inst_idx, body.as_str());
 }
 
@@ -2878,6 +3385,10 @@ fn emit_c_field_default_init(
 }
 
 fn emit_derived_default_c(mod_st: &mut CModule, prog: &MonoProgram, inst_idx: usize, ty_id: u32) with Alloc + div {
+    // Zeroed storage is variant 0, which need not be the default one; `derive` refuses enums too.
+    if let MonoTy::Enum { .. } = mod_st.wl.tys.get(ty_id) {
+        mod_st.record_err("C back end: derived `Default` on an enum is not supported");
+    }
     mod_st.wl.tys.ensure_layout(prog, ty_id);
     let sz = mod_st.wl.tys.layouts[ty_id as usize].size;
     let tk = c_ty_kind(prog, &mut mod_st.wl.tys, ty_id);
@@ -2983,7 +3494,7 @@ fn emit_scalar_prim_c(
         } else {
             BinOp::Le
         };
-        let e = c_scalar_binop_expr(&mod_st.wl.tys, ty_id, bop, "p0", "p1");
+        let e = c_scalar_binop_expr(&mod_st.wl.tys, ty_id, bop, false, "p0", "p1");
         body.push_str("    return ");
         body.push_str(e.as_str());
         body.push_str(";\n");
@@ -2996,7 +3507,7 @@ fn emit_scalar_prim_c(
         body.push_str("(p0);\n");
     } else if op == "neg_chk" || op == "wrapping_neg" {
         let suf = c_scalar_helper_suf(&mod_st.wl.tys, ty_id);
-        body.push_str("    return tl_neg_");
+        body.push_str(if op == "neg_chk" { "    return tl_neg_" } else { "    return tl_wneg_" });
         body.push_str(suf);
         body.push_str("(p0);\n");
     } else if op == "bitand" || op == "bitor" || op == "bitxor"
@@ -3029,7 +3540,7 @@ fn emit_scalar_prim_c(
         } else {
             BinOp::Shr
         };
-        let e = c_scalar_binop_expr(&mod_st.wl.tys, ty_id, bop, "p0", "p1");
+        let e = c_scalar_binop_expr(&mod_st.wl.tys, ty_id, bop, op.starts_with("wrapping_"), "p0", "p1");
         body.push_str("    return ");
         body.push_str(e.as_str());
         body.push_str(";\n");
@@ -3043,6 +3554,14 @@ fn emit_scalar_prim_c(
         || op == "wrap_to_u64"
     {
         let src_ty = match src_ty_opt { Option::Some(t) => t, Option::None => ty_id };
+        if op == "narrow" {
+            let fails = c_narrow_fails(&mod_st.wl.tys, src_ty, ret_ty);
+            if !fails.is_empty() {
+                body.push_str("    if (");
+                body.push_str(fails.as_str());
+                body.push_str(") tl_a64_trap(7UL);\n");
+            }
+        }
         let e = c_scalar_cast_expr(&mod_st.wl.tys, src_ty, ret_ty, "p0");
         body.push_str("    return ");
         body.push_str(e.as_str());
@@ -3689,7 +4208,7 @@ fn try_lower_special_fn_c(
                 return true;
             }
             if op.as_str() == "index_chk" || op.as_str() == "get_unchecked" {
-                let mut body = String::from_str("    return tl_ptr_add(tl_ld_ptr(p0), p1 * ");
+                let mut body = String::from_str("    tl_bounds(p1, tl_ld_u64(p0 + 8));\n    return tl_ptr_add(tl_ld_ptr(p0), p1 * ");
                 mono_push_u32_dec(&mut body, esz);
                 body.push_str("UL);\n");
                 c_push_inst_fn(mod_st, prog, inst_idx, body.as_str());
@@ -3698,16 +4217,15 @@ fn try_lower_special_fn_c(
             if op.as_str() == "update_chk" || op.as_str() == "update_unchecked" {
                 let ek = c_ty_kind(prog, &mut mod_st.wl.tys, elem_ty);
                 let mut body = String::with_capacity(128usize);
-                if ek == CK_ZST {
-                    body.push_str("    (void)p0; (void)p1;\n");
-                } else if ek == CK_SCALAR {
+                body.push_str("    tl_bounds(p1, tl_ld_u64(p0 + 8));\n");
+                if ek == CK_SCALAR {
                     let suf = c_scalar_helper_suf(&mod_st.wl.tys, elem_ty);
                     body.push_str("    tl_st_");
                     body.push_str(suf);
                     body.push_str("(tl_ptr_add(tl_ld_ptr(p0), p1 * ");
                     mono_push_u32_dec(&mut body, esz);
                     body.push_str("UL), p2);\n");
-                } else {
+                } else if ek != CK_ZST {
                     body.push_str("    tl_memmove(tl_ptr_add(tl_ld_ptr(p0), p1 * ");
                     mono_push_u32_dec(&mut body, esz);
                     body.push_str("UL), p2, ");
@@ -3719,7 +4237,7 @@ fn try_lower_special_fn_c(
             }
             if op.as_str() == "sub_slice_chk" || op.as_str() == "sub_slice_unchecked" {
                 let mut body = String::with_capacity(128usize);
-                body.push_str("    tl_st_ptr(__ret, tl_ptr_add(tl_ld_ptr(p0), p1 * ");
+                body.push_str("    tl_bounds_range(p1, p2, tl_ld_u64(p0 + 8));\n    tl_st_ptr(__ret, tl_ptr_add(tl_ld_ptr(p0), p1 * ");
                 mono_push_u32_dec(&mut body, esz);
                 body.push_str("UL));\n    tl_st_u64(__ret + 8, p2 - p1);\n");
                 c_push_inst_fn(mod_st, prog, inst_idx, body.as_str());
@@ -3740,7 +4258,7 @@ fn try_lower_special_fn_c(
                     mod_st,
                     prog,
                     inst_idx,
-                    "    tl_st_ptr(__ret, tl_ptr_add(tl_ld_ptr(p0), p1));\n    tl_st_u64(__ret + 8, p2 - p1);\n",
+                    "    tl_bounds_range(p1, p2, tl_ld_u64(p0 + 8));\n    tl_st_ptr(__ret, tl_ptr_add(tl_ld_ptr(p0), p1));\n    tl_st_u64(__ret + 8, p2 - p1);\n",
                 );
                 return true;
             }
@@ -3769,7 +4287,9 @@ fn try_lower_special_fn_c(
                 return true;
             }
             if op.as_str() == "index_chk" {
-                let mut body = String::from_str("    return tl_ptr_add(p0, p1 * ");
+                let mut body = String::from_str("    tl_bounds(p1, ");
+                mono_push_u64_dec(&mut body, count);
+                body.push_str("UL);\n    return tl_ptr_add(p0, p1 * ");
                 mono_push_u32_dec(&mut body, esz);
                 body.push_str("UL);\n");
                 c_push_inst_fn(mod_st, prog, inst_idx, body.as_str());
@@ -4111,6 +4631,8 @@ struct CLoop {
     pub res_val: Option<CVal>,
     pub res_ty: u32,
     pub scope_depth: usize,
+    /// A labelled block, which only a `break` naming it leaves.
+    pub is_block: bool,
 }
 
 impl Drop for CLoop {
@@ -4124,6 +4646,7 @@ impl Drop for CLoop {
             res_val: _,
             res_ty: _,
             scope_depth: _,
+            is_block: _,
         } = self;
         let _ = label;
     }
@@ -4345,6 +4868,20 @@ impl CFnCtx {
         }
     }
 
+    /// `set_err`, naming the value's type and the slot's.
+    fn set_slot_err(&mut self, mod_st: &CModule, msg: &str, val_ty: u32, slot_ty: u32) with Alloc + div {
+        if !self.err.is_empty() {
+            return;
+        }
+        let mut full = String::from_str(msg);
+        full.push_str(" (value ");
+        canonical_mono_ty_desc(&mod_st.wl.tys, val_ty, &mut full, 0u32);
+        full.push_str(", slot ");
+        canonical_mono_ty_desc(&mod_st.wl.tys, slot_ty, &mut full, 0u32);
+        full.push(')');
+        self.err = full;
+    }
+
     fn set_err(&mut self, msg: &str) with Alloc {
         if self.err.is_empty() {
             self.err = String::from_str(msg);
@@ -4411,6 +4948,25 @@ impl CFnCtx {
         let sz = mod_st.wl.tys.size_of(prog, ty_id);
         let vid = self.alloc_agg_var(sz);
         CVal { ty: ty_id, rep: VAL_AGG, var_id: vid, is_lval: false, is_never: false }
+    }
+
+    /// The slot a value of type `ty` is built in. A caller's slot that cannot hold the value was
+    /// typed from part of the program only: refuse instead of writing past it or dropping data.
+    fn dst_or_alloc(
+        &mut self,
+        mod_st: &mut CModule,
+        prog: &MonoProgram,
+        dst_opt: Option<CVal>,
+        ty: u32,
+    ) -> CVal with Alloc + div {
+        let Option::Some(d) = dst_opt else { return self.alloc_ty_val(mod_st, prog, ty); };
+        if d.ty != ty
+            && !(is_c_scalar_ty(&mod_st.wl.tys, d.ty) && is_c_scalar_ty(&mod_st.wl.tys, ty))
+            && !c_copy_keeps_value(mod_st, prog, ty, d.ty, 0u32)
+        {
+            self.set_slot_err(mod_st, "C back end: a value would be built into a slot of a smaller or differently laid out type; annotate the type", ty, d.ty);
+        }
+        d
     }
 
     fn push_scope(&mut self) with Alloc {
@@ -4582,11 +5138,24 @@ impl CFnCtx {
         src: CVal,
         dst: CVal,
     ) with Alloc + div {
-        if src.is_never || dst.rep == VAL_ZST || src.rep == VAL_ZST {
+        if src.is_never || src.rep == VAL_ZST {
+            return;
+        }
+        if dst.rep == VAL_ZST {
+            if mod_st.wl.tys.size_of(prog, src.ty) > 0u32 {
+                self.set_err("C back end: a value would be dropped into a `()` slot; annotate the type");
+            }
             return;
         }
         if src.rep == dst.rep && src.var_id == dst.var_id && (dst.rep == VAL_SCALAR || dst.rep == VAL_AGG) {
             return;
+        }
+        if c_int_clash(&mod_st.wl.tys, src.ty, dst.ty)
+            || (src.ty != dst.ty
+            && !(is_c_scalar_ty(&mod_st.wl.tys, src.ty) && is_c_scalar_ty(&mod_st.wl.tys, dst.ty))
+            && !c_copy_keeps_value(mod_st, prog, src.ty, dst.ty, 0u32))
+        {
+            self.set_slot_err(mod_st, "C back end: copying a value into a slot of a smaller or differently laid out type would lose data; annotate the type", src.ty, dst.ty);
         }
         if dst.rep == VAL_SCALAR {
             let se = self.load_scalar_expr(mod_st, prog, src);
@@ -4617,13 +5186,25 @@ impl CFnCtx {
         if d_addr.as_str() == s_addr.as_str() {
             return;
         }
+        // A smaller value (`Option::None` typed without its payload) fills its own bytes only.
+        let ssz = mod_st.wl.tys.size_of(prog, src.ty);
+        let n = if ssz < sz { ssz } else { sz };
         self.body.push_str("    tl_memmove(");
         self.body.push_str(d_addr.as_str());
         self.body.push_str(", ");
         self.body.push_str(s_addr.as_str());
         self.body.push_str(", ");
-        mono_push_u32_dec(&mut self.body, sz);
+        mono_push_u32_dec(&mut self.body, n);
         self.body.push_str("u);\n");
+        if n < sz {
+            self.body.push_str("    memset(tl_ptr_add(");
+            self.body.push_str(d_addr.as_str());
+            self.body.push_str(", ");
+            mono_push_u32_dec(&mut self.body, n);
+            self.body.push_str("UL), 0, ");
+            mono_push_u32_dec(&mut self.body, sz - n);
+            self.body.push_str("u);\n");
+        }
     }
 
     fn materialize_val(
@@ -4646,6 +5227,46 @@ impl CFnCtx {
         let dst = self.alloc_ty_val(mod_st, prog, val.ty);
         self.emit_copy_val_to_dst(mod_st, prog, val, dst);
         dst
+    }
+
+    /// A copy of `val` taken here, which later writes to where it was read from do not change.
+    fn snapshot_val(&mut self, mod_st: &mut CModule, prog: &MonoProgram, val: CVal) -> CVal with Alloc + div {
+        if val.is_never || val.rep == VAL_ZST {
+            return val;
+        }
+        let tmp = self.alloc_ty_val(mod_st, prog, val.ty);
+        self.emit_copy_val_to_dst(mod_st, prog, val, tmp);
+        tmp
+    }
+
+    /// Moves the code emitted since `mark` back to `at`, so that it runs before what was emitted
+    /// between them.
+    fn hoist_code(&mut self, at: usize, mark: usize) with Alloc + div {
+        let whole = std::mem::replace(&mut self.body, String::new());
+        let bs = whole.as_str().as_bytes();
+        let mut out: Vec<u8> = Vec::with_capacity(bs.len());
+        out.extend_from_slice(&bs[0usize..at]);
+        out.extend_from_slice(&bs[mark..bs.len()]);
+        out.extend_from_slice(&bs[at..mark]);
+        match String::from_utf8(out) {
+            Result::Ok(s) => { self.body = s; }
+            Result::Err(_) => { self.set_err("c_lower: function body is not UTF-8"); }
+        }
+    }
+
+    /// Deferred blocks run after a value is computed and may change what it was read from, so a
+    /// value that outlives them (scopes `depth..`) is copied out first.
+    fn detach_from_defers(&mut self, mod_st: &mut CModule, prog: &MonoProgram, val: CVal, depth: usize) -> CVal with Alloc + div {
+        let mut pending = false;
+        for d in depth..self.defers.len() {
+            if self.defers[d].len() > 0usize {
+                pending = true;
+            }
+        }
+        if !pending {
+            return val;
+        }
+        self.snapshot_val(mod_st, prog, val)
     }
 
     fn emit_defers_for_top(&mut self, mod_st: &mut CModule, prog: &MonoProgram) with Alloc + div {
@@ -4694,6 +5315,13 @@ impl CFnCtx {
         target_ty: u32,
         dst_opt: Option<CVal>,
     ) -> CVal with Alloc + div {
+        if !val.is_never && c_int_clash(&mod_st.wl.tys, val.ty, target_ty) {
+            self.set_slot_err(mod_st, "C back end: an integer type was inferred wrongly; annotate it", val.ty, target_ty);
+        }
+        // A `()` slot keeps nothing: a value stored there came from a badly inferred type.
+        if !val.is_never && target_ty == TY_UNIT && dst_opt.is_some() && mod_st.wl.tys.size_of(prog, val.ty) > 0u32 {
+            self.set_err("C back end: a value would be dropped into a `()` slot; annotate the type");
+        }
         if val.is_never || target_ty == TY_UNIT || val.ty == target_ty {
             if let Option::Some(dst) = dst_opt {
                 if !val.is_never && target_ty != TY_UNIT {
@@ -4747,10 +5375,7 @@ impl CFnCtx {
         }
 
         if let Option::Some((_, count)) = ref_array_info {
-            let dst = match dst_opt {
-                Option::Some(d) => d,
-                Option::None => self.alloc_ty_val(mod_st, prog, target_ty),
-            };
+            let dst = self.dst_or_alloc(mod_st, prog, dst_opt, target_ty);
             let da = self.addr_of_val(dst);
             if count == 0u64 {
                 self.body.push_str("    tl_st_ptr(");
@@ -4773,10 +5398,7 @@ impl CFnCtx {
         }
 
         if let Option::Some(vec_ty) = ref_vec_inner {
-            let dst = match dst_opt {
-                Option::Some(d) => d,
-                Option::None => self.alloc_ty_val(mod_st, prog, target_ty),
-            };
+            let dst = self.dst_or_alloc(mod_st, prog, dst_opt, target_ty);
             mod_st.wl.tys.ensure_layout(prog, vec_ty);
             let mut ptr_off: u32 = 0u32;
             let mut len_off: u32 = 8u32;
@@ -4805,10 +5427,7 @@ impl CFnCtx {
         }
 
         if ref_string_to_str {
-            let dst = match dst_opt {
-                Option::Some(d) => d,
-                Option::None => self.alloc_ty_val(mod_st, prog, target_ty),
-            };
+            let dst = self.dst_or_alloc(mod_st, prog, dst_opt, target_ty);
             if let Option::Some(str_ty) = mod_st.wl.tys.deref_inner(val.ty) {
                 mod_st.wl.tys.ensure_layout(prog, str_ty);
                 let mut bytes_off: u32 = 0u32;
@@ -4849,10 +5468,7 @@ impl CFnCtx {
         }
 
         if mod_st.wl.tys.is_int(val.ty) && mod_st.wl.tys.is_int(target_ty) {
-            let dst = match dst_opt {
-                Option::Some(d) => d,
-                Option::None => self.alloc_ty_val(mod_st, prog, target_ty),
-            };
+            let dst = self.dst_or_alloc(mod_st, prog, dst_opt, target_ty);
             let se = self.load_scalar_expr(mod_st, prog, val);
             let ce = c_scalar_cast_expr(&mod_st.wl.tys, val.ty, target_ty, se.as_str());
             self.emit_store_scalar(mod_st, dst, ce.as_str());
@@ -4862,6 +5478,16 @@ impl CFnCtx {
         if let Option::Some(dst) = dst_opt {
             self.emit_copy_val_to_dst(mod_st, prog, val, dst);
             return dst;
+        }
+        // The caller reads the result as a `target_ty`, so it must get a value that holds one.
+        if !(is_c_scalar_ty(&mod_st.wl.tys, val.ty) && is_c_scalar_ty(&mod_st.wl.tys, target_ty)) {
+            if !c_copy_keeps_value(mod_st, prog, val.ty, target_ty, 0u32) {
+                self.set_slot_err(mod_st, "C back end: a value would be read as a larger or differently laid out type; annotate the type", val.ty, target_ty);
+            } else if mod_st.wl.tys.size_of(prog, val.ty) < mod_st.wl.tys.size_of(prog, target_ty) {
+                let tmp = self.alloc_ty_val(mod_st, prog, target_ty);
+                self.emit_copy_val_to_dst(mod_st, prog, val, tmp);
+                return tmp;
+            }
         }
         val
     }
@@ -4891,10 +5517,7 @@ impl CFnCtx {
         let res_val = if rk == CK_ZST {
             CVal::zst(ret_ty)
         } else {
-            match dst_opt {
-                Option::Some(d) => d,
-                Option::None => self.alloc_ty_val(mod_st, prog, ret_ty),
-            }
+            self.dst_or_alloc(mod_st, prog, dst_opt, ret_ty)
         };
         let mut arg_strs: Vec<String> = Vec::with_capacity(param_tys.len());
         for i in 0usize..param_tys.len() {
@@ -5012,10 +5635,7 @@ impl CFnCtx {
         let res_val = if rk == CK_ZST {
             CVal::zst(ret_ty)
         } else {
-            match dst_opt {
-                Option::Some(d) => d,
-                Option::None => self.alloc_ty_val(mod_st, prog, ret_ty),
-            }
+            self.dst_or_alloc(mod_st, prog, dst_opt, ret_ty)
         };
         let mut fptr_ty = String::with_capacity(64usize);
         emit_c_fn_ptr_type(&mut fptr_ty, prog, &mut mod_st.wl.tys, param_tys, ret_ty);
@@ -5268,15 +5888,15 @@ fn c_rhs_is_pure_expr(bs: &[u8], lo: usize, hi: usize) -> bool {
                     || c_bytes_starts_with(bs, s, i, b"tl_u16_to_i16")
                     || c_bytes_starts_with(bs, s, i, b"tl_u32_to_i32")
                     || c_bytes_starts_with(bs, s, i, b"tl_u64_to_i64")
-                    || c_bytes_starts_with(bs, s, i, b"tl_add_")
-                    || c_bytes_starts_with(bs, s, i, b"tl_sub_")
-                    || c_bytes_starts_with(bs, s, i, b"tl_mul_")
+                    || c_bytes_starts_with(bs, s, i, b"tl_wadd_")
+                    || c_bytes_starts_with(bs, s, i, b"tl_wsub_")
+                    || c_bytes_starts_with(bs, s, i, b"tl_wmul_")
                     || c_bytes_starts_with(bs, s, i, b"tl_and_")
                     || c_bytes_starts_with(bs, s, i, b"tl_or_")
                     || c_bytes_starts_with(bs, s, i, b"tl_xor_")
-                    || c_bytes_starts_with(bs, s, i, b"tl_shl_")
-                    || c_bytes_starts_with(bs, s, i, b"tl_shr_")
-                    || c_bytes_starts_with(bs, s, i, b"tl_neg_")
+                    || c_bytes_starts_with(bs, s, i, b"tl_wshl_")
+                    || c_bytes_starts_with(bs, s, i, b"tl_wshr_")
+                    || c_bytes_starts_with(bs, s, i, b"tl_wneg_")
                     || c_bytes_starts_with(bs, s, i, b"tl_bnot_");
                 if !ok {
                     return false;
@@ -5411,6 +6031,35 @@ fn c_is_noop_memmove_line(bs: &[u8]) -> bool {
         }
     }
     true
+}
+
+/// True when `bs[lo..hi]` reads a variable whose address is taken (`&vN` names only the address),
+/// so that a later call or store may change what the expression yields.
+fn c_rhs_reads_addr_taken_var(bs: &[u8], lo: usize, hi: usize, addr_taken: &Vec<bool>) -> bool {
+    let mut i = lo;
+    while i < hi
+        decreases hi - i
+    {
+        if bs[i] == b'v' && (i == lo || (!c_is_ident_byte(bs[i - 1usize]) && bs[i - 1usize] != b'&')) {
+            let mut j = i + 1usize;
+            while j < hi && bs[j] >= b'0' && bs[j] <= b'9'
+                decreases hi - j
+            {
+                j += 1usize;
+            }
+            if j > i + 1usize && (j == hi || !c_is_ident_byte(bs[j])) {
+                if let Option::Some(vid) = c_parse_u32_bytes(bs, i + 1usize, j) {
+                    if (vid as usize) < addr_taken.len() && addr_taken[vid as usize] {
+                        return true;
+                    }
+                }
+            }
+            i = j;
+        } else {
+            i += 1usize;
+        }
+    }
+    false
 }
 
 fn c_scan_line_var_tokens(bs: &[u8], lo: usize, hi: usize, counts: &mut Vec<u32>, addr_taken: &mut Vec<bool>) {
@@ -6069,7 +6718,14 @@ fn render_c_fn_decls_and_body(
                             } else {
                                 rhs.clone()
                             };
-                            let max_k = if idx + 9usize < lines.len() { idx + 9usize } else { lines.len() };
+                            // A call or store in between may write a variable through its address;
+                            // only the very next line is then safe.
+                            let span_k = if c_rhs_reads_addr_taken_var(lbs, r_lo, r_hi, &addr_taken) {
+                                2usize
+                            } else {
+                                9usize
+                            };
+                            let max_k = if idx + span_k < lines.len() { idx + span_k } else { lines.len() };
                             let mut k = idx + 1usize;
                             while k < max_k
                                 decreases max_k - k
@@ -6276,7 +6932,9 @@ fn eval_range_end_val(
 ) -> Option<u64> with Alloc + div {
     match re {
         RangeEndAst::Int { neg, lit, .. } => {
-            let raw = match lit.value_u64 { Option::Some(x) => x, Option::None => 0u64 };
+            let Option::Some(raw) = lit.value_u64 else {
+                return Option::None;
+            };
             if *neg { Option::Some(0u64.wrapping_sub(raw)) } else { Option::Some(raw) }
         }
         RangeEndAst::Char(c, _) => Option::Some((*c as u32) as u64),
@@ -6292,8 +6950,7 @@ fn eval_range_end_val(
                 if let Option::Some((cf, ci)) = prog.consts.get(&fk) {
                     if let Option::Some(it) = prog.file_arena(*cf).items.get(*ci) {
                         if let ItemKind::Const(c) = &it.kind {
-                            let empty_c: Vec<(String, u64)> = Vec::new();
-                            return eval_const_expr(prog, *cf, c.value, Option::None, &empty_c);
+                            return eval_const_item_value(prog, *cf, c);
                         }
                     }
                 }
@@ -6432,6 +7089,148 @@ fn emit_tag_check_fail(
     ctx.body.push_str(";\n");
 }
 
+/// Jumps to `fl` unless the `&str` or `&[u8]` at `peeled` holds exactly `bs`.
+fn c_emit_bytes_pat(ctx: &mut CFnCtx, mod_st: &mut CModule, peeled: CVal, bs: Vec<u8>, fl: u32) with Alloc + div {
+    let is_bytes = peeled.ty == TY_STR
+        || match mod_st.wl.tys.get(peeled.ty) {
+            MonoTy::Slice(e) | MonoTy::MutSlice(e) => *e == TY_U8,
+            _ => false,
+        };
+    if !is_bytes {
+        ctx.set_err("C back end: a string pattern on a value that is not `&str` or `&[u8]`");
+        return;
+    }
+    let blen = bs.len() as u64;
+    let addr = ctx.addr_of_val(peeled);
+    ctx.body.push_str("    if (tl_ld_u64(");
+    ctx.body.push_str(addr.as_str());
+    ctx.body.push_str(" + 8) != ");
+    mono_push_u64_dec(&mut ctx.body, blen);
+    ctx.body.push_str("UL) goto ");
+    c_push_lbl(&mut ctx.body, fl);
+    ctx.body.push_str(";\n");
+    if blen > 0u64 {
+        let ro_sym = mod_st.intern_rodata(bs);
+        ctx.body.push_str("    if (tl_memcmp(tl_ld_ptr(");
+        ctx.body.push_str(addr.as_str());
+        ctx.body.push_str("), ");
+        ctx.body.push_str(ro_sym.as_str());
+        ctx.body.push_str(", ");
+        mono_push_u64_dec(&mut ctx.body, blen);
+        ctx.body.push_str("u) != 0) goto ");
+        c_push_lbl(&mut ctx.body, fl);
+        ctx.body.push_str(";\n");
+    }
+}
+
+/// Lowers a pattern naming a constant, which matches exactly that value. False when `segs` names
+/// no constant.
+fn c_emit_const_pat(
+    ctx: &mut CFnCtx,
+    mod_st: &mut CModule,
+    prog: &MonoProgram,
+    peeled: CVal,
+    segs: &Vec<String>,
+    fail_lbl: Option<u32>,
+) -> bool with Alloc + div {
+    let found = match prog.resolve_path_item(ctx.file_idx, segs) {
+        Option::Some((cm, cn)) => {
+            let fk = join_two(cm.as_str(), cn.as_str());
+            if prog.structs.contains_key(&fk) { return false; }
+            prog.consts.get(&fk)
+        }
+        Option::None => Option::None,
+    };
+    // An import the back end's own `use` walk cannot follow stays refused as a pattern.
+    let found = if segs.len() == 1usize && prog.may_import_const(ctx.file_idx, segs[0usize].as_str()) { Option::None } else { found };
+    let Option::Some(loc) = found else {
+        // A constant not resolved here (imported, local) must not become a catch-all binding.
+        let b = segs[0usize].as_bytes();
+        let upper = segs.len() == 1usize && b.len() > 0usize && b[0usize] >= b'A' && b[0usize] <= b'Z';
+        if upper {
+            ctx.set_err("C back end: cannot resolve a pattern name written like a constant");
+            return true;
+        }
+        let imported = segs.len() == 1usize && prog.may_import_const(ctx.file_idx, segs[0usize].as_str());
+        if imported { ctx.set_err("C back end: cannot resolve an imported constant used as a pattern"); }
+        return imported;
+    };
+    let (cf, ci) = *loc;
+    let Option::Some(it) = prog.file_arena(cf).items.get(ci) else {
+        return false;
+    };
+    let ItemKind::Const(c) = &it.kind else {
+        return false;
+    };
+    let Option::Some(fl) = fail_lbl else {
+        ctx.set_err("C back end: a constant pattern where the match cannot fail");
+        return true;
+    };
+    if let Option::Some(cex) = prog.file_arena(cf).exprs.get(c.value) {
+        if let ExprKind::Lit(lit) = &cex.kind {
+            let csrc = prog.file_src(cf);
+            let text = match lit {
+                LitAst::Str(sp) | LitAst::RawStr { span: sp, .. } => Option::Some(decode_str_lit_bytes(csrc, *sp)),
+                LitAst::ByteStr(sp) => Option::Some(decode_byte_str_lit_bytes(csrc, *sp)),
+                _ => Option::None,
+            };
+            if let Option::Some(bs) = text {
+                c_emit_bytes_pat(ctx, mod_st, peeled, bs, fl);
+                return true;
+            }
+        }
+    }
+    let is_word = match c_cmp_class(mod_st, prog, peeled.ty) { CCmpClass::Word => true, _ => false };
+    let empty_t: Vec<(String, u32)> = Vec::new();
+    let empty_c: Vec<(String, u64)> = Vec::new();
+    // The value is compared at the scrutinee's width, so a constant of another type would wrap.
+    if resolve_type_ast(prog, &mut mod_st.wl.tys, cf, c.ty, Option::None, &empty_t, &empty_c) != peeled.ty {
+        ctx.set_err("C back end: a constant pattern of another type than the value it matches");
+        return true;
+    }
+    let value = eval_const_item_value(prog, cf, c);
+    let Option::Some(cv) = value else {
+        ctx.set_err("C back end: cannot evaluate a constant used as a pattern");
+        return true;
+    };
+    if !is_word {
+        ctx.set_err("C back end: a constant pattern of this type is not supported");
+        return true;
+    }
+    let se = ctx.load_scalar_expr(mod_st, prog, peeled);
+    let ce = c_scalar_const_expr(&mod_st.wl.tys, peeled.ty, cv);
+    ctx.body.push_str("    if ((");
+    ctx.body.push_str(se.as_str());
+    ctx.body.push_str(") != (");
+    ctx.body.push_str(ce.as_str());
+    ctx.body.push_str(")) goto ");
+    c_push_lbl(&mut ctx.body, fl);
+    ctx.body.push_str(";\n");
+    true
+}
+
+/// True when `..` in `elems` cannot be lowered by position: it is bound to a name, or run-time
+/// elements follow it.
+fn c_rest_shifts(elems: &Vec<PatElem>) -> bool {
+    let mut seen_rest = false;
+    for i in 0usize..elems.len() {
+        match &elems[i] {
+            PatElem::Rest { binding, .. } => {
+                if binding.is_some() {
+                    return true;
+                }
+                seen_rest = true;
+            }
+            PatElem::Pat { is_ghost, .. } => {
+                if seen_rest && !*is_ghost {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 fn emit_pat_match(
     ctx: &mut CFnCtx,
     mod_st: &mut CModule,
@@ -6451,7 +7250,7 @@ fn emit_pat_match(
     };
     match &pat.kind {
         PatKind::Wild | PatKind::Error | PatKind::Splice(_) => {}
-        PatKind::Ident { name, subpat, .. } => {
+        PatKind::Ident { is_mut, name, subpat } => {
             let nm = mono_span_ident(src, *name);
             let (peeled, _) = peel_ref_for_pat(ctx, mod_st, prog, val, bind_mode);
             mod_st.wl.tys.ensure_layout(prog, peeled.ty);
@@ -6468,6 +7267,14 @@ fn emit_pat_match(
             if let Option::Some(discr) = matched_var {
                 emit_tag_check_fail(ctx, peeled, cached_top_tag, discr, fail_lbl);
                 return;
+            }
+            // As name resolution reads it: a plain name that is a constant tests its value.
+            if !*is_mut && subpat.is_none() {
+                let mut segs: Vec<String> = Vec::with_capacity(1usize);
+                segs.push(nm.clone());
+                if c_emit_const_pat(ctx, mod_st, prog, peeled, &segs, fail_lbl) {
+                    return;
+                }
             }
             if let Option::Some(sp) = *subpat {
                 emit_pat_match(ctx, mod_st, prog, sp, val, bind_mode, fail_lbl);
@@ -6495,30 +7302,29 @@ fn emit_pat_match(
                     c_push_lbl(&mut ctx.body, fl);
                     ctx.body.push_str(";\n");
                 }
-                LitAst::Char(c) => {
+                LitAst::Char(_) | LitAst::Byte(_) => {
+                    let n = match lit { LitAst::Char(c) => *c as u32 as u64, LitAst::Byte(b) => *b as u64, _ => 0u64 };
                     let se = ctx.load_scalar_expr(mod_st, prog, peeled);
                     ctx.body.push_str("    if ((");
                     ctx.body.push_str(se.as_str());
                     ctx.body.push_str(") != ");
-                    mono_push_u32_dec(&mut ctx.body, *c as u32);
-                    ctx.body.push_str("u) goto ");
-                    c_push_lbl(&mut ctx.body, fl);
-                    ctx.body.push_str(";\n");
-                }
-                LitAst::Byte(b) => {
-                    let se = ctx.load_scalar_expr(mod_st, prog, peeled);
-                    ctx.body.push_str("    if ((");
-                    ctx.body.push_str(se.as_str());
-                    ctx.body.push_str(") != ");
-                    mono_push_u64_dec(&mut ctx.body, *b as u64);
+                    mono_push_u64_dec(&mut ctx.body, n);
                     ctx.body.push_str("u) goto ");
                     c_push_lbl(&mut ctx.body, fl);
                     ctx.body.push_str(";\n");
                 }
                 LitAst::Int { neg, data } => {
-                    let raw = match data.value_u64 { Option::Some(x) => x, Option::None => 0u64 };
+                    let Option::Some(raw) = data.value_u64 else {
+                        ctx.set_err("C back end: an integer pattern out of range");
+                        return;
+                    };
                     let v = if *neg { 0u64.wrapping_sub(raw) } else { raw };
                     let se = ctx.load_scalar_expr(mod_st, prog, peeled);
+                    if c_int_clash(&mod_st.wl.tys, int_suffix_to_ty(data.suffix, Option::Some(peeled.ty)), peeled.ty)
+                        || !c_int_fits(peeled.ty, v)
+                    {
+                        ctx.set_err("C back end: a literal pattern does not fit the value's inferred type; suffix the value");
+                    }
                     let ce = c_scalar_const_expr(&mod_st.wl.tys, peeled.ty, v);
                     ctx.body.push_str("    if ((");
                     ctx.body.push_str(se.as_str());
@@ -6533,29 +7339,9 @@ fn emit_pat_match(
                         LitAst::ByteStr(_) => decode_byte_str_lit_bytes(src, *sp),
                         _ => decode_str_lit_bytes(src, *sp),
                     };
-                    let blen = bs.len() as u64;
-                    let addr = ctx.addr_of_val(peeled);
-                    ctx.body.push_str("    if (tl_ld_u64(");
-                    ctx.body.push_str(addr.as_str());
-                    ctx.body.push_str(" + 8) != ");
-                    mono_push_u64_dec(&mut ctx.body, blen);
-                    ctx.body.push_str("UL) goto ");
-                    c_push_lbl(&mut ctx.body, fl);
-                    ctx.body.push_str(";\n");
-                    if blen > 0u64 {
-                        let ro_sym = mod_st.intern_rodata(bs);
-                        ctx.body.push_str("    if (tl_memcmp(tl_ld_ptr(");
-                        ctx.body.push_str(addr.as_str());
-                        ctx.body.push_str("), ");
-                        ctx.body.push_str(ro_sym.as_str());
-                        ctx.body.push_str(", ");
-                        mono_push_u64_dec(&mut ctx.body, blen);
-                        ctx.body.push_str("u) != 0) goto ");
-                        c_push_lbl(&mut ctx.body, fl);
-                        ctx.body.push_str(";\n");
-                    }
+                    c_emit_bytes_pat(ctx, mod_st, peeled, bs, fl);
                 }
-                LitAst::FStr(_) => {}
+                LitAst::FStr(_) => ctx.set_err("C back end: an f-string is not a pattern"),
             }
         }
         PatKind::Range { lo, hi, inclusive } => {
@@ -6563,34 +7349,31 @@ fn emit_pat_match(
             let Option::Some(fl) = fail_lbl else {
                 return;
             };
-            if let Option::Some(lo_re) = lo {
-                if let Option::Some(lv) = eval_range_end_val(prog, fidx, lo_re, ctx.self_ty, &ctx.const_subst) {
-                    let se = ctx.load_scalar_expr(mod_st, prog, peeled);
-                    let ce = c_scalar_const_expr(&mod_st.wl.tys, peeled.ty, lv);
-                    ctx.body.push_str("    if ((");
-                    ctx.body.push_str(se.as_str());
-                    ctx.body.push_str(") < (");
-                    ctx.body.push_str(ce.as_str());
-                    ctx.body.push_str(")) goto ");
-                    c_push_lbl(&mut ctx.body, fl);
-                    ctx.body.push_str(";\n");
+            for end in 0u32..2u32 {
+                let Option::Some(re) = (if end == 0u32 { lo } else { hi }) else { continue };
+                let Option::Some(bound) = eval_range_end_val(prog, fidx, re, ctx.self_ty, &ctx.const_subst) else {
+                    ctx.set_err("C back end: cannot evaluate an end of a range pattern");
+                    continue;
+                };
+                if mod_st.wl.tys.is_int(peeled.ty) && !c_int_fits(peeled.ty, bound) {
+                    ctx.set_err("C back end: a range pattern does not fit the value's inferred type; suffix the value");
                 }
-            }
-            if let Option::Some(hi_re) = hi {
-                if let Option::Some(hv) = eval_range_end_val(prog, fidx, hi_re, ctx.self_ty, &ctx.const_subst) {
-                    let se = ctx.load_scalar_expr(mod_st, prog, peeled);
-                    let ce = c_scalar_const_expr(&mod_st.wl.tys, peeled.ty, hv);
-                    ctx.body.push_str("    if ((");
-                    ctx.body.push_str(se.as_str());
-                    ctx.body.push_str(if *inclusive { ") > (" } else { ") >= (" });
-                    ctx.body.push_str(ce.as_str());
-                    ctx.body.push_str(")) goto ");
-                    c_push_lbl(&mut ctx.body, fl);
-                    ctx.body.push_str(";\n");
-                }
+                let se = ctx.load_scalar_expr(mod_st, prog, peeled);
+                let ce = c_scalar_const_expr(&mod_st.wl.tys, peeled.ty, bound);
+                ctx.body.push_str("    if ((");
+                ctx.body.push_str(se.as_str());
+                ctx.body.push_str(if end == 0u32 { ") < (" } else if *inclusive { ") > (" } else { ") >= (" });
+                ctx.body.push_str(ce.as_str());
+                ctx.body.push_str(")) goto ");
+                c_push_lbl(&mut ctx.body, fl);
+                ctx.body.push_str(";\n");
             }
         }
         PatKind::Tuple(elems) => {
+            if c_rest_shifts(elems) {
+                ctx.set_err("C back end: `..` followed by elements, or bound to a name, is not supported");
+                return;
+            }
             let (peeled, bm) = peel_ref_for_pat(ctx, mod_st, prog, val, bind_mode);
             mod_st.wl.tys.ensure_layout(prog, peeled.ty);
             let mut non_g_pats: Vec<PatId> = Vec::with_capacity(elems.len());
@@ -6615,6 +7398,8 @@ fn emit_pat_match(
                     let fty = mod_st.wl.tys.layouts[peeled.ty as usize].fields[fi].ty;
                     let fv = project_val_field(ctx, mod_st, prog, peeled, foff, fty);
                     emit_pat_match(ctx, mod_st, prog, non_g_pats[fi], fv, bm, fail_lbl);
+                } else {
+                    ctx.set_err("C back end: a tuple pattern has more elements than the value");
                 }
             }
         }
@@ -6646,32 +7431,20 @@ fn emit_pat_match(
                 for i in 0usize..tp.segs.len() {
                     segs.push(mono_path_seg_str(src, tp.segs[i].kind));
                 }
-                if let Option::Some((cm, cn)) = prog.resolve_path_item(fidx, &segs) {
-                    let fk = join_two(cm.as_str(), cn.as_str());
-                    if let Option::Some((cf, ci)) = prog.consts.get(&fk) {
-                        if let Option::Some(it) = prog.file_arena(*cf).items.get(*ci) {
-                            if let ItemKind::Const(c) = &it.kind {
-                                let empty_c: Vec<(String, u64)> = Vec::new();
-                                if let Option::Some(cv) = eval_const_expr(prog, *cf, c.value, Option::None, &empty_c) {
-                                    if let Option::Some(fl) = fail_lbl {
-                                        let se = ctx.load_scalar_expr(mod_st, prog, peeled);
-                                        let ce = c_scalar_const_expr(&mod_st.wl.tys, peeled.ty, cv);
-                                        ctx.body.push_str("    if ((");
-                                        ctx.body.push_str(se.as_str());
-                                        ctx.body.push_str(") != (");
-                                        ctx.body.push_str(ce.as_str());
-                                        ctx.body.push_str(")) goto ");
-                                        c_push_lbl(&mut ctx.body, fl);
-                                        ctx.body.push_str(";\n");
-                                    }
-                                }
-                            }
-                        }
-                    }
+                if c_emit_const_pat(ctx, mod_st, prog, peeled, &segs, fail_lbl) {
+                    return;
                 }
+            }
+            // A type with no run-time bytes has one value, so naming it tests nothing.
+            if mod_st.wl.tys.size_of(prog, peeled.ty) != 0u32 {
+                ctx.set_err("C back end: cannot test this path pattern");
             }
         }
         PatKind::TupleStruct { path, elems } => {
+            if c_rest_shifts(elems) {
+                ctx.set_err("C back end: `..` followed by elements, or bound to a name, is not supported");
+                return;
+            }
             let (peeled, bm) = peel_ref_for_pat(ctx, mod_st, prog, val, bind_mode);
             mod_st.wl.tys.ensure_layout(prog, peeled.ty);
             let last_name = match path {
@@ -6726,6 +7499,12 @@ fn emit_pat_match(
                             PatElem::Rest { .. } => break,
                         }
                     }
+                } else {
+                    let mut msg = String::from_str("C back end: a tuple-struct pattern names no variant of the scrutinee: `");
+                    msg.push_str(last_name.as_str());
+                    msg.push_str("` against ");
+                    canonical_mono_ty_desc(&mod_st.wl.tys, peeled.ty, &mut msg, 0u32);
+                    ctx.set_err(msg.as_str());
                 }
             } else {
                 let mut fi: usize = 0usize;
@@ -6792,10 +7571,12 @@ fn emit_pat_match(
                             }
                             let fnm = mono_span_ident(src, *field_name);
                             let n_vf = mod_st.wl.tys.layouts[peeled.ty as usize].variants[vi].fields.len();
+                            let mut found = false;
                             for fi in 0usize..n_vf {
                                 if mod_st.wl.tys.layouts[peeled.ty as usize].variants[vi].fields[fi].name.as_str()
                                     == fnm.as_str()
                                 {
+                                    found = true;
                                     let foff = mod_st.wl.tys.layouts[peeled.ty as usize].variants[vi].fields[fi].offset;
                                     let fty = mod_st.wl.tys.layouts[peeled.ty as usize].variants[vi].fields[fi].ty;
                                     let fv = project_val_field(ctx, mod_st, prog, peeled, foff, fty);
@@ -6806,8 +7587,17 @@ fn emit_pat_match(
                                     break;
                                 }
                             }
+                            if !found {
+                                ctx.set_err("C back end: a struct pattern names a field the variant does not have");
+                            }
                         }
                     }
+                } else {
+                    let mut msg = String::from_str("C back end: a struct pattern names no variant of the scrutinee: `");
+                    msg.push_str(last_name.as_str());
+                    msg.push_str("` against ");
+                    canonical_mono_ty_desc(&mod_st.wl.tys, peeled.ty, &mut msg, 0u32);
+                    ctx.set_err(msg.as_str());
                 }
             } else {
                 for pfi in 0usize..fields.len() {
@@ -6817,8 +7607,10 @@ fn emit_pat_match(
                         }
                         let fnm = mono_span_ident(src, *field_name);
                         let n_f = mod_st.wl.tys.layouts[peeled.ty as usize].fields.len();
+                        let mut found = false;
                         for fi in 0usize..n_f {
                             if mod_st.wl.tys.layouts[peeled.ty as usize].fields[fi].name.as_str() == fnm.as_str() {
+                                found = true;
                                 let foff = mod_st.wl.tys.layouts[peeled.ty as usize].fields[fi].offset;
                                 let fty = mod_st.wl.tys.layouts[peeled.ty as usize].fields[fi].ty;
                                 let fv = project_val_field(ctx, mod_st, prog, peeled, foff, fty);
@@ -6829,11 +7621,18 @@ fn emit_pat_match(
                                 break;
                             }
                         }
+                        if !found {
+                            ctx.set_err("C back end: a struct pattern names a field the struct does not have");
+                        }
                     }
                 }
             }
         }
         PatKind::Slice(elems) => {
+            if c_rest_shifts(elems) {
+                ctx.set_err("C back end: `..` followed by elements, or bound to a name, is not supported");
+                return;
+            }
             let (peeled, bm) = peel_ref_for_pat(ctx, mod_st, prog, val, bind_mode);
             let mut elem_ty: u32 = TY_U8;
             let mut is_arr = false;
@@ -6847,7 +7646,10 @@ fn emit_pat_match(
                     is_arr = true;
                     arr_n = *n;
                 }
-                _ => {}
+                _ => {
+                    ctx.set_err("C back end: a slice pattern on a value that is not a slice or array");
+                    return;
+                }
             }
             let esz = mod_st.wl.tys.size_of(prog, elem_ty);
             let mut has_rest = false;
@@ -7791,13 +8593,20 @@ fn lower_handle_expr(
                 }
             }
         }
-        match &ha.body {
+        // The thunk's caller goes on as if resumed, so an arm that can end without `resume`
+        // (exiting the `handle`) cannot be compiled.
+        let arm_returns = match &ha.body {
             ArmBody::Expr(e) => {
-                let _ = lower_expr(&mut hctx, mod_st, prog, *e, Option::Some(op_rty), Option::None);
+                let v = lower_expr(&mut hctx, mod_st, prog, *e, Option::Some(op_rty), Option::None);
+                !v.is_never
             }
             ArmBody::Assign { lhs, op, rhs } => {
                 lower_assign_stmt(&mut hctx, mod_st, prog, *lhs, *op, *rhs);
+                true
             }
+        };
+        if arm_returns {
+            mod_st.record_err("C back end: a handler arm that does not `resume` (it would exit the `handle`) is not supported");
         }
         if !hctx.err.is_empty() {
             mod_st.record_err(hctx.err.as_str());
@@ -7844,18 +8653,29 @@ fn lower_handle_expr(
             let err_ty_opt = infer_fail_err_ty(&mod_st.wl.tys, expected_ty);
             let err_ty = match err_ty_opt { Option::Some(t) => t, Option::None => TY_U64 };
             let err_sz = mod_st.wl.tys.size_of(prog, err_ty);
+            let binds_err = match arena.handler_arms.get(arms.at(fai)) {
+                Option::Some(ha) => ha.params.len() > 0usize && match arena.pats.get(ha.params[0usize]) {
+                    Option::Some(p) => match &p.kind { PatKind::Wild => false, _ => true },
+                    Option::None => true,
+                },
+                Option::None => false,
+            };
+            // With an unknown error type, `u64::MAX` catches any error, and the runtime traps
+            // instead of binding one of another size (see `tl_a64_fail_throw`).
             let type_tag: u64 = match err_ty_opt {
                 Option::Some(t) => canonical_fail_type_tag(&mod_st.wl.tys, t),
-                Option::None => 0u64,
+                Option::None => if binds_err { 0xffff_ffff_ffff_ffffu64 } else { 0u64 },
             };
 
             let ff_vid = ctx.alloc_fail_frame_var();
             let pay_vid = ctx.alloc_agg_var(if err_sz < 8u32 { 8u32 } else { err_sz });
             let res_ty_guess = match expected_ty { Option::Some(et) => et, Option::None => TY_UNIT };
+            // As in `match`: with no complete type yet, both values type the slot.
+            let join = dst_opt.is_none() && c_slot_ty_pending(prog, mod_st, expected_ty);
             let pre_res: Option<CVal> = match dst_opt {
                 Option::Some(d) => Option::Some(d),
                 Option::None => {
-                    if expected_ty.is_some() && c_ty_kind(prog, &mut mod_st.wl.tys, res_ty_guess) != CK_ZST {
+                    if !join && c_ty_kind(prog, &mut mod_st.wl.tys, res_ty_guess) != CK_ZST {
                         Option::Some(ctx.alloc_ty_val(mod_st, prog, res_ty_guess))
                     } else {
                         Option::None
@@ -7886,12 +8706,23 @@ fn lower_handle_expr(
             c_push_lbl(&mut ctx.body, check_lbl);
             ctx.body.push_str(";\n");
 
-            let final_ty = if !norm_val.is_never { norm_val.ty } else { res_ty_guess };
-            let final_res = match pre_res {
+            let mut final_ty = if !norm_val.is_never { norm_val.ty } else { res_ty_guess };
+            if join && !norm_val.is_never {
+                if let Option::Some(t) = merge_inferred_tys(mod_st, prog, expected_ty, Option::Some(norm_val.ty)) {
+                    final_ty = t;
+                }
+            }
+            let waits = join && (norm_val.is_never || c_slot_ty_pending(prog, mod_st, Option::Some(final_ty)));
+            let mut pending: Vec<(usize, CVal)> = Vec::new();
+            let mut final_res = match pre_res {
                 Option::Some(d) => d,
-                Option::None => ctx.alloc_ty_val(mod_st, prog, final_ty),
+                Option::None => if waits { CVal::zst(final_ty) } else { ctx.alloc_ty_val(mod_st, prog, final_ty) },
             };
-            if !norm_val.is_never && final_res.rep != VAL_ZST {
+            if waits {
+                if !norm_val.is_never {
+                    pending.push((ctx.body.len(), norm_val));
+                }
+            } else if !norm_val.is_never && final_res.rep != VAL_ZST {
                 let cv = ctx.coerce_val(mod_st, prog, norm_val, final_ty, Option::Some(final_res));
                 ctx.emit_copy_val_to_dst(mod_st, prog, cv, final_res);
             }
@@ -7918,16 +8749,33 @@ fn lower_handle_expr(
                     let pv = CVal { ty: err_ty, rep: VAL_AGG, var_id: pay_vid, is_lval: true, is_never: false };
                     emit_pat_match(ctx, mod_st, prog, ha.params[0usize], pv, 0u8, Option::None);
                 }
+                let arm_dst: Option<CVal> = if waits { Option::None } else { Option::Some(final_res) };
+                let arm_hint: Option<u32> = if waits && final_ty == TY_UNIT { Option::None } else { Option::Some(final_ty) };
                 let arm_val = match &ha.body {
                     ArmBody::Expr(e) => {
-                        lower_expr(ctx, mod_st, prog, *e, Option::Some(final_ty), Option::Some(final_res))
+                        lower_expr(ctx, mod_st, prog, *e, arm_hint, arm_dst)
                     }
                     ArmBody::Assign { lhs, op, rhs } => {
                         lower_assign_stmt(ctx, mod_st, prog, *lhs, *op, *rhs);
                         CVal::unit()
                     }
                 };
-                if !arm_val.is_never && final_res.rep != VAL_ZST {
+                if waits {
+                    if !arm_val.is_never {
+                        let prior: Option<u32> = if norm_val.is_never { expected_ty } else { Option::Some(final_ty) };
+                        if let Option::Some(t) = merge_inferred_tys(mod_st, prog, prior, Option::Some(arm_val.ty)) {
+                            final_ty = t;
+                        }
+                        pending.push((ctx.body.len(), arm_val));
+                    }
+                    if c_ty_kind(prog, &mut mod_st.wl.tys, final_ty) != CK_ZST {
+                        final_res = ctx.alloc_ty_val(mod_st, prog, final_ty);
+                        c_join_into_slot(ctx, mod_st, prog, &pending, final_ty, final_res);
+                    } else {
+                        c_check_dropped(ctx, mod_st, prog, &pending);
+                        final_res = CVal::zst(final_ty);
+                    }
+                } else if !arm_val.is_never && final_res.rep != VAL_ZST {
                     let cv = ctx.coerce_val(mod_st, prog, arm_val, final_ty, Option::Some(final_res));
                     ctx.emit_copy_val_to_dst(mod_st, prog, cv, final_res);
                 }
@@ -7974,7 +8822,7 @@ fn try_lower_effect_op_call(
             let sz_v = lower_expr(ctx, mod_st, prog, args[0usize], Option::Some(TY_USIZE), Option::None);
             let al_v = lower_expr(ctx, mod_st, prog, args[1usize], Option::Some(TY_USIZE), Option::None);
             let rty = mod_st.wl.tys.intern(MonoTy::MutPtr(TY_U8));
-            let dst = match dst_opt { Option::Some(d) => d, Option::None => ctx.alloc_ty_val(mod_st, prog, rty) };
+            let dst = ctx.dst_or_alloc(mod_st, prog, dst_opt, rty);
             let s0 = ctx.load_scalar_expr(mod_st, prog, sz_v);
             let s1 = ctx.load_scalar_expr(mod_st, prog, al_v);
             let mut ce = String::from_str("tl_a64_alloc_bytes((tl_usize)(");
@@ -8021,7 +8869,7 @@ fn try_lower_effect_op_call(
                     oom_discr = vl.discr;
                 }
             }
-            let dst = match dst_opt { Option::Some(d) => d, Option::None => ctx.alloc_ty_val(mod_st, prog, rty) };
+            let dst = ctx.dst_or_alloc(mod_st, prog, dst_opt, rty);
             let da = ctx.addr_of_val(dst);
             let pe = ctx.load_scalar_expr(mod_st, prog, ptr_v);
             ctx.body.push_str("    memset(");
@@ -8070,7 +8918,7 @@ fn try_lower_effect_op_call(
             let osz_v = lower_expr(ctx, mod_st, prog, args[1usize], Option::Some(TY_USIZE), Option::None);
             let nsz_v = lower_expr(ctx, mod_st, prog, args[2usize], Option::Some(TY_USIZE), Option::None);
             let al_v = lower_expr(ctx, mod_st, prog, args[3usize], Option::Some(TY_USIZE), Option::None);
-            let dst = match dst_opt { Option::Some(d) => d, Option::None => ctx.alloc_ty_val(mod_st, prog, ptr_ty) };
+            let dst = ctx.dst_or_alloc(mod_st, prog, dst_opt, ptr_ty);
             let s0 = ctx.load_scalar_expr(mod_st, prog, p_v);
             let s1 = ctx.load_scalar_expr(mod_st, prog, osz_v);
             let s2 = ctx.load_scalar_expr(mod_st, prog, nsz_v);
@@ -8092,7 +8940,8 @@ fn try_lower_effect_op_call(
     // 2. Fail::fail(e)
     if eff_nm == "Fail" && op_nm == "fail" && args.len() >= 1usize {
         let ev = lower_expr(ctx, mod_st, prog, args[0usize], Option::None, Option::None);
-        let mv = ctx.materialize_val(mod_st, prog, ev, Option::None);
+        let pv = ctx.materialize_val(mod_st, prog, ev, Option::None);
+        let mv = ctx.detach_from_defers(mod_st, prog, pv, 0usize);
         let esz = mod_st.wl.tys.size_of(prog, mv.ty);
         let type_tag = canonical_fail_type_tag(&mod_st.wl.tys, mv.ty);
         let ea = ctx.addr_of_val(mv);
@@ -8155,10 +9004,7 @@ fn try_lower_effect_op_call(
 
         let rsz = mod_st.wl.tys.size_of(prog, rty);
         let ret_val_opt: Option<CVal> = if rsz > 0u32 {
-            Option::Some(match dst_opt {
-                Option::Some(d) => d,
-                Option::None => ctx.alloc_ty_val(mod_st, prog, rty),
-            })
+            Option::Some(ctx.dst_or_alloc(mod_st, prog, dst_opt, rty))
         } else {
             Option::None
         };
@@ -8183,6 +9029,11 @@ fn try_lower_effect_op_call(
         ctx.body.push_str("UL, (const void *)");
         ctx.body.push_str(arg_expr.as_str());
         ctx.body.push_str(", (void *)0);\n");
+        if rty == TY_NEVER {
+            // `-> !`: nothing comes back from the operation.
+            ctx.body.push_str("    tl_a64_trap(9UL);\n");
+            return Option::Some(CVal::never());
+        }
         return Option::Some(CVal::unit());
     }
 
@@ -8285,6 +9136,56 @@ fn ty_is_incomplete(prog: &MonoProgram, mod_st: &CModule, ty: u32) -> bool with 
             false
         }
         _ => false,
+    }
+}
+
+/// True when `if`/`match` values may have to share a slot typed by all of them, not by the first.
+fn c_slot_ty_pending(prog: &MonoProgram, mod_st: &CModule, ty: Option<u32>) -> bool with Alloc + div {
+    match ty {
+        Option::Some(t) => ty_is_incomplete(prog, mod_st, t),
+        Option::None => true,
+    }
+}
+
+/// The values' slot holds nothing, so each value must hold nothing too.
+fn c_check_dropped(ctx: &mut CFnCtx, mod_st: &mut CModule, prog: &MonoProgram, pending: &Vec<(usize, CVal)>) with Alloc + div {
+    for i in 0usize..pending.len() {
+        let (_, val) = pending[i];
+        if mod_st.wl.tys.size_of(prog, val.ty) > 0u32 {
+            ctx.set_err("C back end: a value would be dropped into a `()` slot; annotate the type");
+        }
+    }
+}
+
+/// Copy each value in `pending` into `slot`, at the body offset where the value was computed.
+fn c_join_into_slot(
+    ctx: &mut CFnCtx,
+    mod_st: &mut CModule,
+    prog: &MonoProgram,
+    pending: &Vec<(usize, CVal)>,
+    slot_ty: u32,
+    slot: CVal,
+) with Alloc + div {
+    if pending.len() == 0usize {
+        return;
+    }
+    let whole = std::mem::replace(&mut ctx.body, String::new());
+    let bs = whole.as_str().as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bs.len() + 128usize * pending.len());
+    let mut done: usize = 0usize;
+    for i in 0usize..pending.len() {
+        let (at, val) = pending[i];
+        out.extend_from_slice(&bs[done..at]);
+        done = at;
+        ctx.body = String::new();
+        let cv = ctx.coerce_val(mod_st, prog, val, slot_ty, Option::Some(slot));
+        ctx.emit_copy_val_to_dst(mod_st, prog, cv, slot);
+        out.extend_from_slice(ctx.body.as_str().as_bytes());
+    }
+    out.extend_from_slice(&bs[done..bs.len()]);
+    match String::from_utf8(out) {
+        Result::Ok(s) => { ctx.body = s; }
+        Result::Err(_) => { ctx.set_err("c_lower: function body is not UTF-8"); }
     }
 }
 
@@ -8605,6 +9506,25 @@ fn collect_pat_ty_hints(
     }
 }
 
+/// The language converts no integer implicitly, so two integer types meeting, also behind
+/// references, mean this back end inferred one of them wrongly.
+fn c_int_clash(tys: &MonoTyArena, a: u32, b: u32) -> bool with div {
+    if let (Option::Some(x), Option::Some(y)) = (tys.deref_inner(a), tys.deref_inner(b)) {
+        return c_int_clash(tys, x, y);
+    }
+    let ra = if a == TY_USIZE { TY_U64 } else if a == TY_ISIZE { TY_I64 } else { a };
+    let rb = if b == TY_USIZE { TY_U64 } else if b == TY_ISIZE { TY_I64 } else { b };
+    tys.is_int(a) && tys.is_int(b) && ra != rb
+}
+
+/// Whether the two's complement value `v` is one of integer type `ty`.
+fn c_int_fits(ty: u32, v: u64) -> bool {
+    let bits: u32 = if ty == TY_U8 || ty == TY_I8 { 8u32 } else if ty == TY_U16 || ty == TY_I16 { 16u32 }
+        else if ty == TY_U32 || ty == TY_I32 { 32u32 } else { 64u32 };
+    let max = 0xffff_ffff_ffff_ffffu64 >> (64u32 - bits);
+    if ty >= TY_I8 { v.wrapping_add((max >> 1u32) + 1u64) <= max } else { v <= max }
+}
+
 fn int_suffix_to_ty(suf: IntSuffix, expected_ty: Option<u32>) -> u32 {
     match suf {
         IntSuffix::U8 => TY_U8,
@@ -8682,14 +9602,7 @@ fn peek_expr_ty(
             },
             LitAst::FStr(_) => Option::None,
         },
-        ExprKind::Cast { target, .. } => {
-            if target.segs.len() > 0usize {
-                let tn = mono_path_seg_str(src, target.segs[target.segs.len() - 1usize]);
-                prim_prefix_to_ty(tn.as_str())
-            } else {
-                Option::None
-            }
-        }
+        ExprKind::Cast { target, .. } => c_cast_target(prog, fidx, &target.segs),
         ExprKind::Path(tp) => {
             if tp.segs.len() == 1usize {
                 let nm = mono_path_seg_str(src, tp.segs[0usize].kind);
@@ -8754,7 +9667,7 @@ fn peek_expr_ty(
                 for si in 0usize..path.segs.len() {
                     segs.push(mono_path_seg_str(src, path.segs[si].kind));
                 }
-                if let Option::Some((dm, dn)) = prog.resolve_path_item(fidx, &segs) {
+                if let Option::Some((dm, dn)) = prog.resolve_path_item_under(&ctx.ty_subst, fidx, &segs) {
                     let mut targs: Vec<u32> = Vec::new();
                     if let Option::Some(gargs) = &path.segs[path.segs.len() - 1usize].args {
                         for gi in 0usize..gargs.len() {
@@ -8906,6 +9819,26 @@ fn peek_let_hint(
                             return Option::Some(bexp);
                         }
                     }
+                    ExprKind::Tuple(elems) => {
+                        let mut elem_tys: Vec<u32> = Vec::new();
+                        if let MonoTy::Tuple(es) = mod_st.wl.tys.get(bexp) {
+                            for k in 0usize..es.len() { elem_tys.push(es[k]); }
+                        }
+                        let mut k: usize = 0usize;
+                        for i in 0usize..elems.len() {
+                            if elems[i].is_ghost { continue; }
+                            if let Option::Some(vex) = arena.exprs.get(elems[i].expr) {
+                                if let ExprKind::Path(tp) = &vex.kind {
+                                    if tp.segs.len() == 1usize && k < elem_tys.len()
+                                        && mono_path_seg_str(src, tp.segs[0usize].kind).as_str() == var_name
+                                    {
+                                        return Option::Some(elem_tys[k]);
+                                    }
+                                }
+                            }
+                            k += 1usize;
+                        }
+                    }
                     ExprKind::StructLit { fields, .. } => {
                         for fi in 0usize..fields.len() {
                             if let FieldInitAst::Field { is_ghost, name, value, .. } = &fields[fi] {
@@ -8992,11 +9925,12 @@ impl CFnCtx {
             };
             match &st.kind {
                 StmtKind::Empty
-                | StmtKind::LocalItem(_)
                 | StmtKind::GhostBlock(_)
                 | StmtKind::GhostAssign { .. }
                 | StmtKind::GhostExpr { .. }
                 | StmtKind::Assert { .. } => {}
+                // Its name would be looked up among the file's items, and find another of that name.
+                StmtKind::LocalItem(_) => mod_st.record_err("C back end: an item declared inside a function is not supported"),
                 StmtKind::Defer(db) => {
                     let top = self.defers.len() - 1usize;
                     self.defers.update(top, |ds| {
@@ -9047,7 +9981,12 @@ impl CFnCtx {
                                 }
                             }
                         }
-                        if !fast_done && else_block.is_none() {
+                        // A guessed type that is not complete only guides `init`; its value types itself.
+                        let guess_only = (*ty).is_none() && match exp_ty {
+                            Option::Some(et) => ty_is_incomplete(prog, mod_st, et),
+                            Option::None => false,
+                        };
+                        if !fast_done && else_block.is_none() && !guess_only {
                             if let Option::Some(et) = exp_ty {
                                 if let Option::Some(p) = prog.file_arena(fidx).pats.get(*pat) {
                                     if let PatKind::Ident { name, subpat: Option::None, .. } = &p.kind {
@@ -9072,7 +10011,7 @@ impl CFnCtx {
                                 diverged = true;
                             } else {
                                 let cv = match exp_ty {
-                                    Option::Some(et) => self.coerce_val(mod_st, prog, iv, et, Option::None),
+                                    Option::Some(et) => if guess_only { iv } else { self.coerce_val(mod_st, prog, iv, et, Option::None) },
                                     Option::None => iv,
                                 };
                                 match *else_block {
@@ -9108,7 +10047,7 @@ impl CFnCtx {
             }
         }
 
-        let res: CVal = if diverged {
+        let mut res: CVal = if diverged {
             CVal::never()
         } else {
             match tail {
@@ -9118,11 +10057,119 @@ impl CFnCtx {
         };
 
         if !res.is_never {
+            // A value the tail only named (not built in the caller's slot) is read after this.
+            let in_dst = match dst_opt {
+                Option::Some(d) => d.rep == res.rep && d.var_id == res.var_id,
+                Option::None => false,
+            };
+            if !in_dst {
+                let top = self.defers.len() - 1usize;
+                res = self.detach_from_defers(mod_st, prog, res, top);
+            }
             self.emit_defers_for_top(mod_st, prog);
         }
         self.pop_scope();
         res
     }
+}
+
+/// The C expression for the element count of an indexed `cur`: a slice or `str` (`base_kind` 0),
+/// an array (1) or a `Vec` (2).
+fn c_len_expr(
+    ctx: &mut CFnCtx,
+    mod_st: &mut CModule,
+    prog: &MonoProgram,
+    cur: CVal,
+    base_kind: u8,
+    arr_len: u64,
+) -> String with Alloc + div {
+    let mut s = String::new();
+    if base_kind == 1u8 {
+        mono_push_u64_dec(&mut s, arr_len);
+        s.push_str("UL");
+        return s;
+    }
+    let ca = ctx.addr_of_val(cur);
+    if base_kind == 0u8 {
+        s.push_str("tl_ld_u64(");
+        s.push_str(ca.as_str());
+        s.push_str(" + 8)");
+        return s;
+    }
+    mod_st.wl.tys.ensure_layout(prog, cur.ty);
+    let mut len_off: u32 = 16u32;
+    for fi in 0usize..mod_st.wl.tys.layouts[cur.ty as usize].fields.len() {
+        if mod_st.wl.tys.layouts[cur.ty as usize].fields[fi].name.as_str() == "len" {
+            len_off = mod_st.wl.tys.layouts[cur.ty as usize].fields[fi].offset;
+        }
+    }
+    s.push_str("tl_ld_u64(tl_ptr_add(");
+    s.push_str(ca.as_str());
+    s.push_str(", ");
+    mono_push_u32_dec(&mut s, len_off);
+    s.push_str("UL))");
+    s
+}
+
+/// `eval_const_expr` for a fast path that skips emitting the expression: literals, constants' names
+/// and their negation or `as` cast are folded; an operator is lowered and stops at run time where it
+/// must.
+fn c_eval_exact(
+    prog: &MonoProgram,
+    file_idx: usize,
+    eid: ExprId,
+    self_ty_opt: Option<u32>,
+    const_subst: &Vec<(String, u64)>,
+) -> Option<u64> with Alloc + div {
+    let arena = prog.file_arena(file_idx);
+    let mut cur = eid;
+    let mut fuel: u32 = 8u32;
+    while fuel > 0u32
+        decreases fuel
+    {
+        fuel -= 1u32;
+        let Option::Some(ex) = arena.exprs.get(cur) else { return Option::None; };
+        match &ex.kind {
+            ExprKind::Lit(_) | ExprKind::Path(_) => {
+                return eval_const_expr(prog, file_idx, eid, self_ty_opt, const_subst);
+            }
+            ExprKind::Cast { expr, .. } => { cur = *expr; }
+            ExprKind::Unary { op: UnOp::Neg, operand } => {
+                let Option::Some(x) = arena.exprs.get(*operand) else { return Option::None; };
+                if let ExprKind::Lit(_) = &x.kind {
+                    cur = *operand;
+                } else {
+                    return Option::None;
+                }
+            }
+            _ => { return Option::None; }
+        }
+    }
+    Option::None
+}
+
+/// Whether evaluating `e` may write memory, so that whatever was read before it has to be copied
+/// first: x86_64 reads each operand where it stands, left to right. Anything that can hold a call
+/// or an assignment counts.
+fn c_may_write(arena: &AstArena, e: ExprId) -> bool with div {
+    let Option::Some(ex) = arena.exprs.get(e) else { return true; };
+    match &ex.kind {
+        ExprKind::Lit(_) | ExprKind::Path(_) | ExprKind::QualPath(_) => false,
+        ExprKind::Field { base, .. } | ExprKind::TupleIndex { base, .. } => c_may_write(arena, *base),
+        ExprKind::Unary { operand, .. } => c_may_write(arena, *operand),
+        ExprKind::Cast { expr, .. } => c_may_write(arena, *expr),
+        ExprKind::Binary { lhs, rhs, .. } => c_may_write(arena, *lhs) || c_may_write(arena, *rhs),
+        ExprKind::Index { base, index } => c_may_write(arena, *base) || c_may_write(arena, *index),
+        _ => true,
+    }
+}
+
+/// Whether any of `ids[from..]` may write memory.
+fn c_any_may_write(arena: &AstArena, ids: &Vec<ExprId>, from: usize) -> bool with div {
+    for i in from..ids.len() {
+        if c_may_write(arena, ids[i]) { return true; }
+    }
+    false
 }
 
 fn lower_assign_stmt(
@@ -9133,20 +10180,33 @@ fn lower_assign_stmt(
     op: AssignOp,
     rhs_id: ExprId,
 ) with Alloc + div {
+    // x86_64 evaluates the value first and the place second: the place's indices and bounds
+    // checks run after `rhs`, and not at all if `rhs` diverges. The place is still lowered first,
+    // for its type, but its code is held back until the value is computed.
+    let before = std::mem::replace(&mut ctx.body, String::new());
     let lhs_v = lower_expr(ctx, mod_st, prog, lhs_id, Option::None, Option::None);
-    if lhs_v.is_never {
-        return;
-    }
+    let place_code = std::mem::replace(&mut ctx.body, before);
+    // A value still held where it came from is copied before the place can write there.
+    let place_writes = c_may_write(prog.file_arena(ctx.file_idx), lhs_id);
+    let lhs_ty = if lhs_v.is_never { Option::None } else { Option::Some(lhs_v.ty) };
     match op {
         AssignOp::Assign => {
-            // Always evaluate `rhs` into a fresh temporary so `rhs` (or borrows into `lhs`
-            // such as `cur = Option::Some((kname.clone(), ...))`) can never observe a partially
-            // zeroed/overwritten `lhs` before `rhs` completes.
-            let rhs_v = lower_expr(ctx, mod_st, prog, rhs_id, Option::Some(lhs_v.ty), Option::None);
-            if !rhs_v.is_never {
-                let cv = ctx.coerce_val(mod_st, prog, rhs_v, lhs_v.ty, Option::None);
-                ctx.emit_copy_val_to_dst(mod_st, prog, cv, lhs_v);
+            // `rhs` is never lowered straight into `lhs`, so it (or a borrow of `lhs`, as in
+            // `cur = Option::Some((kname.clone(), ...))`) cannot observe a partially written one.
+            let rhs_v = lower_expr(ctx, mod_st, prog, rhs_id, lhs_ty, Option::None);
+            if rhs_v.is_never {
+                return;
             }
+            if lhs_v.is_never {
+                ctx.body.push_str(place_code.as_str());
+                return;
+            }
+            let mut cv = ctx.coerce_val(mod_st, prog, rhs_v, lhs_v.ty, Option::None);
+            if place_writes {
+                cv = ctx.snapshot_val(mod_st, prog, cv);
+            }
+            ctx.body.push_str(place_code.as_str());
+            ctx.emit_copy_val_to_dst(mod_st, prog, cv, lhs_v);
         }
         _ => {
             let bop = match op {
@@ -9164,15 +10224,28 @@ fn lower_assign_stmt(
             };
             let rhs_exp = match bop {
                 BinOp::Shl | BinOp::Shr => Option::Some(TY_U32),
-                _ => Option::Some(lhs_v.ty),
+                _ => lhs_ty,
             };
-            let rhs_v = lower_expr(ctx, mod_st, prog, rhs_id, rhs_exp, Option::None);
+            let mut rhs_v = lower_expr(ctx, mod_st, prog, rhs_id, rhs_exp, Option::None);
             if rhs_v.is_never {
+                return;
+            }
+            if place_writes {
+                rhs_v = ctx.snapshot_val(mod_st, prog, rhs_v);
+            }
+            ctx.body.push_str(place_code.as_str());
+            if lhs_v.is_never {
                 return;
             }
             let le = ctx.load_scalar_expr(mod_st, prog, lhs_v);
             let re = ctx.load_scalar_expr(mod_st, prog, rhs_v);
-            let res_e = c_scalar_binop_expr(&mod_st.wl.tys, lhs_v.ty, bop, le.as_str(), re.as_str());
+            if lhs_v.ty != TY_BOOL && !mod_st.wl.tys.is_int(lhs_v.ty) {
+                ctx.set_err("C back end: operators on user types are not supported; call the method");
+            }
+            if bop != BinOp::Shl && bop != BinOp::Shr && c_int_clash(&mod_st.wl.tys, lhs_v.ty, rhs_v.ty) {
+                ctx.set_slot_err(mod_st, "C back end: operands of different integer types; suffix the literal", rhs_v.ty, lhs_v.ty);
+            }
+            let res_e = c_scalar_binop_expr(&mod_st.wl.tys, lhs_v.ty, bop, false, le.as_str(), re.as_str());
             ctx.emit_store_scalar(mod_st, lhs_v, res_e.as_str());
         }
     }
@@ -9218,6 +10291,39 @@ fn emit_cond_false_jump(
 
 // ---- Call, MethodCall, Closure Hint & Field Helpers -------------------------------------------------
 
+/// The call's expected type hints a closure's result only when the callee returns that result
+/// itself (`-> R`); with `-> Option<T>` or `-> u64` the two differ.
+fn c_closure_ret_hint(
+    prog: &MonoProgram,
+    callee_fidx: usize,
+    f: &FnItem,
+    r_param: &str,
+    expected_ty: Option<u32>,
+) -> Option<u32> with Alloc {
+    if r_param.len() == 0usize {
+        return Option::None;
+    }
+    let tid: TypeId = match &f.tail.ret {
+        Option::Some(compiler::front::parse::RetTypeAst::Unnamed(t)) => *t,
+        Option::Some(compiler::front::parse::RetTypeAst::Named(parts, _)) => {
+            if parts.len() != 1usize {
+                return Option::None;
+            }
+            parts[0usize].ty
+        }
+        Option::None => return Option::None,
+    };
+    let Option::Some(t) = prog.file_arena(callee_fidx).types.get(tid) else {
+        return Option::None;
+    };
+    if let compiler::front::parse::TypeKind::Path { path, .. } = &t.kind {
+        if path.segs.len() == 1usize && mono_path_seg_str(prog.file_src(callee_fidx), path.segs[0usize].kind).as_str() == r_param {
+            return expected_ty;
+        }
+    }
+    Option::None
+}
+
 fn extract_closure_hints_from_fn(
     mod_st: &mut CModule,
     prog: &MonoProgram,
@@ -9249,9 +10355,16 @@ fn extract_closure_hints_from_fn(
     let Option::Some(p_tid) = p_ty_id_opt else {
         return (param_hints, f_param_name, r_param_name, ret_hint, fs_ret_tid);
     };
-    let Option::Some(p_ty) = carena.types.get(p_tid) else {
+    let Option::Some(found_ty) = carena.types.get(p_tid) else {
         return (param_hints, f_param_name, r_param_name, ret_hint, fs_ret_tid);
     };
+    // `&F` is bounded as `F` is.
+    let mut p_ty = found_ty;
+    for _ in 0u32..8u32 {
+        let compiler::front::parse::TypeKind::Ref { inner, .. } = &p_ty.kind else { break; };
+        let Option::Some(next) = carena.types.get(*inner) else { break; };
+        p_ty = next;
+    }
     if let compiler::front::parse::TypeKind::Path { path, .. } = &p_ty.kind {
         if path.segs.len() == 1usize {
             f_param_name = mono_path_seg_str(csrc, path.segs[0usize].kind);
@@ -9409,11 +10522,12 @@ fn adapt_method_receiver(
             MonoTy::Array(elem, n) => {
                 arr_info_opt = Option::Some((*elem, *n));
             }
-            MonoTy::Struct { name, targs, .. } => {
+            MonoTy::Struct { mod_path, name, targs } => {
                 if targs.len() > 0usize {
                     first_targ = targs[0usize];
                 }
-                if name.as_str() == "Vec" {
+                if !mod_path.as_str().starts_with("std::") {
+                } else if name.as_str() == "Vec" {
                     struct_kind = 1u8;
                 } else if name.as_str() == "String" {
                     struct_kind = 2u8;
@@ -9480,7 +10594,11 @@ fn adapt_method_receiver(
         }
         match next_val_opt {
             Option::Some(nv) => val = nv,
-            Option::None => break,
+            Option::None => {
+                // Reading on at the same address would read the wrong bytes.
+                ctx.set_err("C back end: auto-deref through a user `Deref` impl is not supported");
+                break;
+            }
         }
         step += 1u32;
     }
@@ -9514,6 +10632,45 @@ fn emit_inst_call(
         ptys.push(mod_st.wl.insts[inst_idx].param_tys[pi]);
     }
     ctx.emit_direct_call(mod_st, prog, csym.as_str(), ptys.as_slice(), args, rty, dst_opt)
+}
+
+fn c_peel_refs(mod_st: &CModule, ty: u32) -> u32 {
+    let mut t = ty;
+    for _hop in 0usize..8usize {
+        match mod_st.wl.tys.get(t) {
+            MonoTy::Ref(e) | MonoTy::MutRef(e) => { t = *e; }
+            _ => break,
+        }
+    }
+    t
+}
+
+/// Operators, loops, derives and `T::m` mean the trait's method, but this back end looks it up as
+/// method syntax does, which takes an inherent one of the same name first.
+fn c_refuse_shadowed(mod_st: &mut CModule, prog: &MonoProgram, recv_ty: u32, method: &str) with Alloc {
+    let t = c_peel_refs(mod_st, recv_ty);
+    if prog.method_is_shadowed(mod_st.wl.tys.type_key(t).as_str(), method) {
+        mod_st.record_err("C back end: an inherent method would be called in place of the trait's; rename it");
+    }
+}
+
+/// True when this function is a generic instance, `recv_ty` (behind any `&`) is a type it was made
+/// with, and `method` there names both an inherent and a trait function: the source means the
+/// trait's when the receiver is the type parameter, and method resolution takes the inherent one.
+fn c_is_shadowed_on_type_param(
+    ctx: &CFnCtx,
+    mod_st: &CModule,
+    prog: &MonoProgram,
+    recv_ty: u32,
+    method: &str,
+) -> bool with Alloc {
+    let t = c_peel_refs(mod_st, recv_ty);
+    for i in 0usize..ctx.ty_subst.len() {
+        if ctx.ty_subst[i].1 == t && ctx.ty_subst[i].0.as_str() != "Self" {
+            return prog.method_is_shadowed(mod_st.wl.tys.type_key(t).as_str(), method);
+        }
+    }
+    false
 }
 
 fn lower_method_call_expr(
@@ -9554,6 +10711,10 @@ fn lower_method_call_expr(
     let has_cl = has_any_closure_arg(arena, &non_g_args);
     let mut arg_vals: Vec<CVal> = Vec::with_capacity(non_g_args.len());
     let mut arg_tys: Vec<u32> = Vec::with_capacity(non_g_args.len());
+    // A receiver passed by value is read before the arguments run. Whether it is passed by value
+    // is known only after they are lowered, so its code is then moved back to here.
+    let recv_at = ctx.body.len();
+    let args_write = c_any_may_write(arena, &non_g_args, 0usize);
 
     if !has_cl {
         let arg_hints = if non_g_args.len() > 0usize {
@@ -9563,13 +10724,15 @@ fn lower_method_call_expr(
         };
         for i in 0usize..non_g_args.len() {
             let ah = if i < arg_hints.len() { arg_hints[i] } else { Option::None };
-            let av = lower_expr(ctx, mod_st, prog, non_g_args[i], ah, Option::None);
+            let mut av = lower_expr(ctx, mod_st, prog, non_g_args[i], ah, Option::None);
             if av.is_never {
                 return CVal::never();
             }
+            if c_any_may_write(arena, &non_g_args, i + 1usize) { av = ctx.snapshot_val(mod_st, prog, av); }
             arg_tys.push(av.ty);
             arg_vals.push(av);
         }
+        let args_end = ctx.body.len();
         let mut eff_recv = recv_val;
         let mut rm_opt: Option<ResolvedMethod> = Option::None;
         if let Option::Some(inner_t) = mod_st.wl.tys.deref_inner(recv_val.ty) {
@@ -9609,7 +10772,20 @@ fn lower_method_call_expr(
             ctx.set_err(msg.as_str());
             return CVal::unit();
         };
-        let adapted_recv = adapt_method_receiver(ctx, mod_st, prog, eff_recv, rm.deref_steps, rm.auto_ref);
+        let mut adapted_recv = adapt_method_receiver(ctx, mod_st, prog, eff_recv, rm.deref_steps, rm.auto_ref);
+        if args_write {
+            if rm.auto_ref == 0u8 || mod_st.wl.tys.is_fat_slice(adapted_recv.ty) {
+                adapted_recv = ctx.snapshot_val(mod_st, prog, adapted_recv);
+            }
+            ctx.hoist_code(recv_at, args_end);
+        }
+        if c_is_shadowed_on_type_param(ctx, mod_st, prog, eff_recv.ty, method_name.as_str()) {
+            let mut msg = String::from_str("C back end: a type this generic instance was made with has both an inherent and a trait method `");
+            msg.push_str(method_name.as_str());
+            msg.push_str("`, so the call is ambiguous here; rename the inherent one");
+            ctx.set_err(msg.as_str());
+            return CVal::unit();
+        }
         let inst_idx = mod_st.wl.refine_inst_with_expected_ret(prog, rm.inst_idx, expected_ty);
         let mut all_args: Vec<CVal> = Vec::with_capacity(arg_vals.len() + 1usize);
         all_args.push(adapted_recv);
@@ -9631,10 +10807,11 @@ fn lower_method_call_expr(
             arg_tys.push(mod_st.closure_ty);
             arg_vals.push(CVal::unit());
         } else {
-            let av = lower_expr(ctx, mod_st, prog, non_g_args[i], Option::None, Option::None);
+            let mut av = lower_expr(ctx, mod_st, prog, non_g_args[i], Option::None, Option::None);
             if av.is_never {
                 return CVal::never();
             }
+            if c_any_may_write(arena, &non_g_args, i + 1usize) { av = ctx.snapshot_val(mod_st, prog, av); }
             arg_tys.push(av.ty);
             arg_vals.push(av);
         }
@@ -9647,6 +10824,10 @@ fn lower_method_call_expr(
         ctx.set_err("c_lower: unresolved closure-taking method");
         return CVal::unit();
     };
+    if c_is_shadowed_on_type_param(ctx, mod_st, prog, recv_val.ty, method_name.as_str()) {
+        ctx.set_err("C back end: an inherent method would be called in place of the trait's; rename it");
+        return CVal::unit();
+    }
     let p_idx = probe_rm.inst_idx;
     let cfidx = mod_st.wl.insts[p_idx].file_idx;
     let ciid = mod_st.wl.insts[p_idx].item_id;
@@ -9660,7 +10841,7 @@ fn lower_method_call_expr(
         let mut hints: Vec<u32> = Vec::new();
         let mut f_nm = String::new();
         let mut r_nm = String::new();
-        let mut r_hint: Option<u32> = expected_ty;
+        let mut r_hint: Option<u32> = Option::None;
         let mut fs_ret_tid: Option<TypeId> = Option::None;
         if let Option::Some(cit) = prog.file_arena(cfidx).items.get(ciid) {
             if let Option::Some(mi) = cmember {
@@ -9674,7 +10855,7 @@ fn lower_method_call_expr(
                             f_nm = fnm;
                             r_nm = rnm;
                             fs_ret_tid = rtid_opt;
-                            if rh.is_some() { r_hint = rh; }
+                            r_hint = if rh.is_some() { rh } else { c_closure_ret_hint(prog, cfidx, f, r_nm.as_str(), expected_ty) };
                         }
                     }
                 }
@@ -9721,7 +10902,14 @@ fn lower_method_call_expr(
     let final_idx = mod_st.wl.ensure_mono_fn(
         prog, cfidx, ciid, cmember, cself, &csub, &ccsub, Option::None,
     );
-    let adapted_recv = adapt_method_receiver(ctx, mod_st, prog, recv_val, probe_rm.deref_steps, probe_rm.auto_ref);
+    let args_end = ctx.body.len();
+    let mut adapted_recv = adapt_method_receiver(ctx, mod_st, prog, recv_val, probe_rm.deref_steps, probe_rm.auto_ref);
+    if args_write {
+        if probe_rm.auto_ref == 0u8 || mod_st.wl.tys.is_fat_slice(adapted_recv.ty) {
+            adapted_recv = ctx.snapshot_val(mod_st, prog, adapted_recv);
+        }
+        ctx.hoist_code(recv_at, args_end);
+    }
     let mut all_args: Vec<CVal> = Vec::with_capacity(arg_vals.len() + 1usize);
     all_args.push(adapted_recv);
     for ai in 0usize..arg_vals.len() {
@@ -9753,10 +10941,7 @@ fn lower_enum_tuple_ctor(
     dst_opt: Option<CVal>,
 ) -> CVal with Alloc + div {
     mod_st.wl.tys.ensure_layout(prog, enum_ty);
-    let dst = match dst_opt {
-        Option::Some(d) => d,
-        Option::None => ctx.alloc_ty_val(mod_st, prog, enum_ty),
-    };
+    let dst = ctx.dst_or_alloc(mod_st, prog, dst_opt, enum_ty);
     emit_zero_agg(ctx, mod_st, prog, dst);
     let discr = mod_st.wl.tys.layouts[enum_ty as usize].variants[variant_idx].discr;
     let da = ctx.addr_of_val(dst);
@@ -9882,8 +11067,20 @@ fn lower_call_expr(
     // 1. Local closure variable call `f(args...)`
     if tp.segs.len() == 1usize {
         let nm = mono_path_seg_str(src, tp.segs[0usize].kind);
-        if let Option::Some(fn_val) = ctx.lookup_local(nm.as_str()) {
+        if let Option::Some(found) = ctx.lookup_local(nm.as_str()) {
+            // A reference to a closure is called through it.
+            let mut fn_val = found;
+            let mut through_ref = false;
+            for _ in 0u32..8u32 {
+                let Option::Some(inner) = mod_st.wl.tys.deref_inner(fn_val.ty) else { break; };
+                fn_val = deref_val_once(ctx, mod_st, prog, fn_val, inner);
+                through_ref = true;
+            }
             let (cl_ret_ty, phints) = lookup_local_closure_sig(ctx, mod_st, prog, nm.as_str(), expected_ty);
+            if through_ref && phints.len() != non_g_args.len() {
+                ctx.set_err("C back end: calling a closure through this reference is not supported");
+                return CVal::unit();
+            }
             let mut p_tys: Vec<u32> = Vec::with_capacity(non_g_args.len() + 1usize);
             let mut a_vals: Vec<CVal> = Vec::with_capacity(non_g_args.len());
             p_tys.push(mod_st.env_ptr_ty);
@@ -9893,7 +11090,8 @@ fn lower_call_expr(
                 if av.is_never { return CVal::never(); }
                 let pty = match ah { Option::Some(t) => t, Option::None => av.ty };
                 p_tys.push(pty);
-                a_vals.push(av);
+                let later_writes = c_any_may_write(arena, &non_g_args, i + 1usize);
+                a_vals.push(if later_writes { ctx.snapshot_val(mod_st, prog, av) } else { av });
             }
             return ctx.emit_closure_call(
                 mod_st, prog, fn_val, p_tys.as_slice(), a_vals.as_slice(), cl_ret_ty, dst_opt,
@@ -9917,6 +11115,16 @@ fn lower_call_expr(
         }
     }
 
+    // `T::m` is the method of `T`'s bound, whatever `T` stands for.
+    if tp.segs.len() == 2usize {
+        let head = mono_path_seg_str(prog.file_src(fidx), tp.segs[0usize].kind);
+        let m = mono_path_seg_str(prog.file_src(fidx), tp.segs[1usize].kind);
+        for i in 0usize..ctx.ty_subst.len() {
+            if ctx.ty_subst[i].0.as_str() == head.as_str() && head.as_str() != "Self" {
+                c_refuse_shadowed(mod_st, prog, ctx.ty_subst[i].1, m.as_str());
+            }
+        }
+    }
     // 4 & 5. Evaluate arguments once, try expected-type assoc fn, then general `resolve_path_call`
     let has_cl = has_any_closure_arg(arena, &non_g_args);
     let exp_assoc_opt = if !has_cl {
@@ -9933,7 +11141,7 @@ fn lower_call_expr(
                     Vec::new()
                 }
             }
-            Option::None => mod_st.wl.peek_free_fn_arg_hints(prog, fidx, tp, non_g_args.len()),
+            Option::None => mod_st.wl.peek_free_fn_arg_hints(prog, fidx, tp, non_g_args.len(), &ctx.ty_subst),
         }
     } else {
         Vec::new()
@@ -9953,8 +11161,9 @@ fn lower_call_expr(
             arg_vals.push(CVal::unit());
         } else {
             let ah = if i < call_arg_hints.len() { call_arg_hints[i] } else { Option::None };
-            let av = lower_expr(ctx, mod_st, prog, non_g_args[i], ah, Option::None);
+            let mut av = lower_expr(ctx, mod_st, prog, non_g_args[i], ah, Option::None);
             if av.is_never { return CVal::never(); }
+            if c_any_may_write(arena, &non_g_args, i + 1usize) { av = ctx.snapshot_val(mod_st, prog, av); }
             arg_tys.push(av.ty);
             arg_vals.push(av);
         }
@@ -9991,7 +11200,7 @@ fn lower_call_expr(
                     let mut hints: Vec<u32> = Vec::new();
                     let mut f_nm = String::new();
                     let mut r_nm = String::new();
-                    let mut r_hint: Option<u32> = expected_ty;
+                    let mut r_hint: Option<u32> = Option::None;
                     if let Option::Some(cit) = prog.file_arena(cfidx).items.get(ciid) {
                         let f_opt: Option<&FnItem> = match cmember {
                             Option::None => match &cit.kind { ItemKind::Fn(f) => Option::Some(f), _ => Option::None },
@@ -10011,7 +11220,7 @@ fn lower_call_expr(
                             hints = h;
                             f_nm = fnm;
                             r_nm = rnm;
-                            if rh.is_some() { r_hint = rh; }
+                            r_hint = if rh.is_some() { rh } else { c_closure_ret_hint(prog, cfidx, f, r_nm.as_str(), expected_ty) };
                         }
                     }
                     let (fat_v, cl_ret_ty, _) = lower_closure_to_fat(ctx, mod_st, prog, non_g_args[i], &hints, r_hint);
@@ -10044,10 +11253,7 @@ fn lower_call_expr(
         }
         ResolvedCall::EnumVariant { enum_ty, variant_idx } => {
             mod_st.wl.tys.ensure_layout(prog, enum_ty);
-            let dst = match dst_opt {
-                Option::Some(d) => d,
-                Option::None => ctx.alloc_ty_val(mod_st, prog, enum_ty),
-            };
+            let dst = ctx.dst_or_alloc(mod_st, prog, dst_opt, enum_ty);
             emit_zero_agg(ctx, mod_st, prog, dst);
             let discr = mod_st.wl.tys.layouts[enum_ty as usize].variants[variant_idx].discr;
             let da = ctx.addr_of_val(dst);
@@ -10086,10 +11292,7 @@ fn lower_call_expr(
                 Option::None => struct_ty,
             };
             mod_st.wl.tys.ensure_layout(prog, final_sty);
-            let dst = match dst_opt {
-                Option::Some(d) => d,
-                Option::None => ctx.alloc_ty_val(mod_st, prog, final_sty),
-            };
+            let dst = ctx.dst_or_alloc(mod_st, prog, dst_opt, final_sty);
             emit_zero_agg(ctx, mod_st, prog, dst);
             let mut fi: usize = 0usize;
             let n_f = mod_st.wl.tys.layouts[final_sty as usize].fields.len();
@@ -10130,17 +11333,18 @@ fn lower_const_value_in_ctx(
     c_fidx: usize,
     c_expr: ExprId,
     c_self_ty: Option<u32>,
+    c_generic: bool,
     c_ty_id: u32,
     dst_opt: Option<CVal>,
 ) -> CVal with Alloc + div {
     let mut ro_arr_elem_ty: Option<u32> = Option::None;
     let mut ro_arr_count: u64 = 0u64;
     if let MonoTy::Array(et, n) = mod_st.wl.tys.get(c_ty_id) {
-        let et_val = *et;
+        let (et_val, count) = (*et, *n);
         let esz = mod_st.wl.tys.size_of(prog, et_val);
-        if et_val >= TY_BOOL && et_val <= TY_ISIZE && (esz == 1u32 || esz == 2u32 || esz == 4u32 || esz == 8u32) && *n > 0u64 {
+        if et_val >= TY_BOOL && et_val <= TY_ISIZE && (esz == 1u32 || esz == 2u32 || esz == 4u32 || esz == 8u32) && count > 0u64 {
             ro_arr_elem_ty = Option::Some(et_val);
-            ro_arr_count = *n;
+            ro_arr_count = count;
         }
     }
     if let Option::Some(et) = ro_arr_elem_ty {
@@ -10153,7 +11357,7 @@ fn lower_const_value_in_ctx(
                     let mut bytes: Vec<u8> = Vec::with_capacity((ro_arr_count as usize) * (esz as usize));
                     let mut all_const = true;
                     for ei in 0usize..elems.len() {
-                        if let Option::Some(v) = eval_const_expr(prog, c_fidx, elems[ei], c_self_ty, &empty_c) {
+                        if let Option::Some(v) = c_eval_exact(prog, c_fidx, elems[ei], c_self_ty, &empty_c) {
                             for bi in 0u32..esz {
                                 bytes.push(u8::truncate(v >> (bi * 8u32)));
                             }
@@ -10188,6 +11392,18 @@ fn lower_const_value_in_ctx(
             }
         }
     }
+    // An integer constant is the value the shared folder computes; lowered as code, it would need
+    // every method its initializer calls to exist at run time.
+    // A generic `impl` is left to the code: the folder does not bind its parameters.
+    if !c_generic && c_ty_id >= TY_U8 && c_ty_id <= TY_ISIZE {
+        let empty_c: Vec<(String, u64)> = Vec::new();
+        if let Option::Some(v) = eval_const_expr_at(prog, c_fidx, c_expr, c_ty_id, c_self_ty, &empty_c) {
+            let dst = ctx.dst_or_alloc(mod_st, prog, dst_opt, c_ty_id);
+            let ce = c_scalar_const_expr(&mod_st.wl.tys, c_ty_id, v);
+            ctx.emit_store_scalar(mod_st, dst, ce.as_str());
+            return dst;
+        }
+    }
     let saved_fidx = ctx.file_idx;
     let saved_self = ctx.self_ty;
     ctx.file_idx = c_fidx;
@@ -10196,6 +11412,436 @@ fn lower_const_value_in_ctx(
     ctx.file_idx = saved_fidx;
     ctx.self_ty = saved_self;
     v
+}
+
+// ---- Comparison Operators in Function Bodies --------------------------------------------------------
+
+/// The variant constructor `eid` calls, when it builds the enum `ty`.
+fn c_ctor_of(
+    mod_st: &mut CModule,
+    prog: &MonoProgram,
+    fidx: usize,
+    eid: ExprId,
+    ty: Option<u32>,
+) -> Option<(u32, usize, Vec<ExprId>)> with Alloc + div {
+    let arena = prog.file_arena(fidx);
+    let Option::Some(ex) = arena.exprs.get(eid) else {
+        return Option::None;
+    };
+    let ExprKind::Call { callee, args } = &ex.kind else {
+        return Option::None;
+    };
+    let Option::Some(cex) = arena.exprs.get(*callee) else {
+        return Option::None;
+    };
+    let ExprKind::Path(tp) = &cex.kind else {
+        return Option::None;
+    };
+    let Option::Some((ety, vidx)) = try_match_expected_enum_ctor(mod_st, prog, fidx, tp, ty) else {
+        return Option::None;
+    };
+    let mut vals: Vec<ExprId> = Vec::with_capacity(args.len());
+    for i in 0usize..args.len() {
+        if !args[i].is_ghost {
+            vals.push(args[i].expr);
+        }
+    }
+    Option::Some((ety, vidx, vals))
+}
+
+/// Lowers the two operands of a comparison, left first. A variant constructor is built at the
+/// other operand's type: its own arguments need not fix every type argument (`Result::Ok(())`).
+fn c_lower_cmp_operands(
+    ctx: &mut CFnCtx,
+    mod_st: &mut CModule,
+    prog: &MonoProgram,
+    lhs: ExprId,
+    rhs: ExprId,
+) -> (CVal, CVal) with Alloc + div {
+    let fidx = ctx.file_idx;
+    let no_extra: Vec<(String, u32)> = Vec::new();
+    let rhs_ty = peek_expr_ty(ctx, mod_st, prog, rhs, &no_extra, 0u32);
+    let lv = match c_ctor_of(mod_st, prog, fidx, lhs, rhs_ty) {
+        Option::Some((ety, vidx, vals)) if c_ctor_of(mod_st, prog, fidx, rhs, rhs_ty).is_none() => {
+            lower_enum_tuple_ctor(ctx, mod_st, prog, ety, vidx, &vals, Option::None)
+        }
+        _ => lower_expr(ctx, mod_st, prog, lhs, Option::None, Option::None),
+    };
+    if lv.is_never {
+        return (CVal::never(), CVal::never());
+    }
+    let lv = if c_may_write(prog.file_arena(fidx), rhs) { ctx.snapshot_val(mod_st, prog, lv) } else { lv };
+    let rv = match c_ctor_of(mod_st, prog, fidx, rhs, Option::Some(lv.ty)) {
+        Option::Some((ety, vidx, vals)) => lower_enum_tuple_ctor(ctx, mod_st, prog, ety, vidx, &vals, Option::None),
+        Option::None => lower_expr(ctx, mod_st, prog, rhs, Option::Some(lv.ty), Option::None),
+    };
+    (lv, rv)
+}
+
+/// Derefs both comparison operands while both are references: `&&a == &&b` compares `a` and `b`.
+fn c_strip_ref_pair(
+    ctx: &mut CFnCtx,
+    mod_st: &mut CModule,
+    prog: &MonoProgram,
+    lv: CVal,
+    rv: CVal,
+) -> (CVal, CVal) with Alloc + div {
+    let mut a = lv;
+    let mut b = rv;
+    for _hop in 0usize..16usize {
+        let ia: Option<u32> = match mod_st.wl.tys.get(a.ty) {
+            MonoTy::Ref(t) | MonoTy::MutRef(t) => Option::Some(*t),
+            _ => Option::None,
+        };
+        let ib: Option<u32> = match mod_st.wl.tys.get(b.ty) {
+            MonoTy::Ref(t) | MonoTy::MutRef(t) => Option::Some(*t),
+            _ => Option::None,
+        };
+        let Option::Some(x) = ia else { break; };
+        let Option::Some(y) = ib else { break; };
+        a = deref_val_once(ctx, mod_st, prog, a, x);
+        b = deref_val_once(ctx, mod_st, prog, b, y);
+    }
+    (a, b)
+}
+
+/// The discriminant when `id`, behind any `&`, is written `E::V` for a payload-free variant `V`
+/// of the enum `ty`, as in `ty != &HirType::Error`. Comparing with it compares tags.
+fn c_unit_variant_discr(
+    mod_st: &mut CModule,
+    prog: &MonoProgram,
+    fidx: usize,
+    id: ExprId,
+    ty: u32,
+) -> Option<u64> with Alloc + div {
+    let src = prog.file_src(fidx);
+    let arena = prog.file_arena(fidx);
+    let mut cur = id;
+    let mut segs: Vec<String> = Vec::new();
+    for _hop in 0usize..16usize {
+        let Option::Some(ex) = arena.exprs.get(cur) else { return Option::None; };
+        match &ex.kind {
+            ExprKind::Unary { op, operand } => match op {
+                UnOp::Ref => { cur = *operand; }
+                _ => return Option::None,
+            },
+            ExprKind::Path(p) => {
+                for i in 0usize..p.segs.len() {
+                    segs.push(mono_path_seg_str(src, p.segs[i].kind));
+                }
+                break;
+            }
+            _ => return Option::None,
+        }
+    }
+    if segs.len() < 2usize {
+        return Option::None;
+    }
+    let is_named = match mod_st.wl.tys.get(ty) {
+        MonoTy::Enum { name, .. } => name.as_str() == segs[segs.len() - 2usize].as_str(),
+        _ => false,
+    };
+    if !is_named {
+        return Option::None;
+    }
+    mod_st.wl.tys.ensure_layout(prog, ty);
+    if mod_st.wl.tys.layouts[ty as usize].tag_size != 4u32 {
+        return Option::None;
+    }
+    for vi in 0usize..mod_st.wl.tys.layouts[ty as usize].variants.len() {
+        let v = &mod_st.wl.tys.layouts[ty as usize].variants[vi];
+        if v.payload_size == 0u32 && v.name.as_str() == segs[segs.len() - 1usize].as_str() {
+            return Option::Some(v.discr);
+        }
+    }
+    Option::None
+}
+
+/// False when a `src` value cannot be put in a `dst` slot without losing data. The two types then
+/// differ only because the back end inferred one of them badly (`Option::None` alone does not say
+/// what `Some` holds).
+fn c_copy_keeps_value(mod_st: &mut CModule, prog: &MonoProgram, src: u32, dst: u32, depth: u32) -> bool with Alloc + div {
+    if src == dst {
+        return true;
+    }
+    if depth >= 8u32 {
+        return false;
+    }
+    let ssz = mod_st.wl.tys.size_of(prog, src);
+    let dsz = mod_st.wl.tys.size_of(prog, dst);
+    if ssz == 0u32 {
+        return dsz == 0u32 || src == TY_NEVER;
+    }
+    if ssz > dsz {
+        return false;
+    }
+    if (mod_st.wl.tys.is_ref_or_ptr(src) && mod_st.wl.tys.is_ref_or_ptr(dst))
+        || (mod_st.wl.tys.is_fat_slice(src) && mod_st.wl.tys.is_fat_slice(dst))
+        || (ssz == dsz && is_c_scalar_ty(&mod_st.wl.tys, src) && is_c_scalar_ty(&mod_st.wl.tys, dst))
+    {
+        return true;
+    }
+    let src_arr: Option<(u32, u64)> = match mod_st.wl.tys.get(src) {
+        MonoTy::Array(e, n) => Option::Some((*e, *n)),
+        _ => Option::None,
+    };
+    if let Option::Some((ea, len)) = src_arr {
+        let dst_arr: Option<(u32, u64)> = match mod_st.wl.tys.get(dst) {
+            MonoTy::Array(e, n) => Option::Some((*e, *n)),
+            _ => Option::None,
+        };
+        let Option::Some((eb, dlen)) = dst_arr else { return false; };
+        return len == dlen && c_copy_keeps_value(mod_st, prog, ea, eb, depth + 1u32);
+    }
+    let same_head = match mod_st.wl.tys.get(src) {
+        MonoTy::Enum { mod_path: ma, name: na, .. } => match mod_st.wl.tys.get(dst) {
+            MonoTy::Enum { mod_path: mb, name: nb, .. } => ma.as_str() == mb.as_str() && na.as_str() == nb.as_str(),
+            _ => false,
+        },
+        MonoTy::Struct { mod_path: ma, name: na, .. } => match mod_st.wl.tys.get(dst) {
+            MonoTy::Struct { mod_path: mb, name: nb, .. } => ma.as_str() == mb.as_str() && na.as_str() == nb.as_str(),
+            _ => false,
+        },
+        MonoTy::Tuple(a) => match mod_st.wl.tys.get(dst) {
+            MonoTy::Tuple(b) => a.len() == b.len(),
+            _ => false,
+        },
+        _ => false,
+    };
+    if !same_head {
+        return false;
+    }
+    mod_st.wl.tys.ensure_layout(prog, src);
+    mod_st.wl.tys.ensure_layout(prog, dst);
+    let nv = mod_st.wl.tys.layouts[src as usize].variants.len();
+    if nv != mod_st.wl.tys.layouts[dst as usize].variants.len() {
+        return false;
+    }
+    // Placement of every run-time field of `src` must be the same in `dst`.
+    let mut pairs: Vec<(u32, u32)> = Vec::new();
+    let n_outer = if nv == 0usize { 1usize } else { nv };
+    for v in 0usize..n_outer {
+        let n = if nv == 0usize {
+            mod_st.wl.tys.layouts[src as usize].fields.len()
+        } else {
+            mod_st.wl.tys.layouts[src as usize].variants[v].fields.len()
+        };
+        let m = if nv == 0usize {
+            mod_st.wl.tys.layouts[dst as usize].fields.len()
+        } else {
+            mod_st.wl.tys.layouts[dst as usize].variants[v].fields.len()
+        };
+        for i in 0usize..n {
+            let a = if nv == 0usize {
+                &mod_st.wl.tys.layouts[src as usize].fields[i]
+            } else {
+                &mod_st.wl.tys.layouts[src as usize].variants[v].fields[i]
+            };
+            if a.is_ghost || a.size == 0u32 {
+                continue;
+            }
+            if i >= m {
+                return false;
+            }
+            let b = if nv == 0usize {
+                &mod_st.wl.tys.layouts[dst as usize].fields[i]
+            } else {
+                &mod_st.wl.tys.layouts[dst as usize].variants[v].fields[i]
+            };
+            if a.offset != b.offset || a.size != b.size {
+                return false;
+            }
+            pairs.push((a.ty, b.ty));
+        }
+    }
+    for i in 0usize..pairs.len() {
+        if !c_copy_keeps_value(mod_st, prog, pairs[i].0, pairs[i].1, depth + 1u32) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Both operands of a comparison must be lowered at one type, up to slice mutability.
+fn c_same_cmp_ty(tys: &MonoTyArena, a: u32, b: u32) -> bool {
+    if a == b {
+        return true;
+    }
+    let ea: Option<u32> = match tys.get(a) {
+        MonoTy::Slice(e) | MonoTy::MutSlice(e) => Option::Some(*e),
+        _ => Option::None,
+    };
+    let eb: Option<u32> = match tys.get(b) {
+        MonoTy::Slice(e) | MonoTy::MutSlice(e) => Option::Some(*e),
+        _ => Option::None,
+    };
+    let Option::Some(x) = ea else { return false; };
+    let Option::Some(y) = eb else { return false; };
+    x == y
+}
+
+/// True iff `inst_idx` is the function being lowered. `*self == *other` inside `impl Eq` means the
+/// structural `==`, not a call to itself.
+fn c_is_current_inst(ctx: &CFnCtx, mod_st: &CModule, inst_idx: usize) -> bool {
+    mod_st.wl.insts[inst_idx].file_idx == ctx.file_idx
+        && mod_st.wl.insts[inst_idx].item_id == ctx.item_id
+        && mod_st.wl.insts[inst_idx].impl_member_idx == ctx.impl_member_idx
+        && mod_st.wl.insts[inst_idx].self_ty == ctx.self_ty
+}
+
+fn c_emit_bool(
+    ctx: &mut CFnCtx,
+    mod_st: &mut CModule,
+    prog: &MonoProgram,
+    dst_opt: Option<CVal>,
+    expr: &str,
+) -> CVal with Alloc + div {
+    let dst = ctx.dst_or_alloc(mod_st, prog, dst_opt, TY_BOOL);
+    ctx.emit_store_scalar(mod_st, dst, expr);
+    dst
+}
+
+/// Lowers `a == b` or `a != b`, both operands already deref'd. `None` means the operands are
+/// scalars (words, raw pointers, fieldless enum tags) that the caller compares inline.
+fn c_lower_eq(
+    ctx: &mut CFnCtx,
+    mod_st: &mut CModule,
+    prog: &MonoProgram,
+    op: BinOp,
+    a: CVal,
+    b: CVal,
+    lhs: ExprId,
+    rhs: ExprId,
+    dst_opt: Option<CVal>,
+) -> Option<CVal> with Alloc + div {
+    let ne = op == BinOp::Ne;
+    let cls = c_cmp_class(mod_st, prog, a.ty);
+    // The `impl Eq` this comparison calls, unless this is that very method.
+    let mut explicit: Option<usize> = Option::None;
+    if let CCmpClass::Sum | CCmpClass::Product = cls {
+        if let CCmpImpl::Explicit(inst) = c_cmp_impl(mod_st, prog, a.ty, "eq", "Eq") {
+            if !c_is_current_inst(ctx, mod_st, inst) {
+                explicit = Option::Some(inst);
+            }
+        }
+    }
+    let is_sum = match cls { CCmpClass::Sum => explicit.is_none() && !c_is_tag_only(mod_st, prog, a.ty), _ => false };
+    if is_sum {
+        // `x == E::V` compares the tag alone, whatever type arguments `E::V` was lowered at.
+        let fidx = ctx.file_idx;
+        let tagged: Option<(CVal, u64)> = match c_unit_variant_discr(mod_st, prog, fidx, rhs, a.ty) {
+            Option::Some(d) => Option::Some((a, d)),
+            Option::None => match c_unit_variant_discr(mod_st, prog, fidx, lhs, a.ty) {
+                Option::Some(d) => Option::Some((b, d)),
+                Option::None => Option::None,
+            },
+        };
+        if let Option::Some((other, discr)) = tagged {
+            let oa = ctx.addr_of_val(other);
+            let mut ce = String::from_str("(u8)((tl_ld_u32(");
+            ce.push_str(oa.as_str());
+            ce.push_str(if ne { ") != " } else { ") == " });
+            mono_push_u64_dec(&mut ce, discr);
+            ce.push_str("u) ? 1u : 0u)");
+            return Option::Some(c_emit_bool(ctx, mod_st, prog, dst_opt, ce.as_str()));
+        }
+    }
+    if !c_same_cmp_ty(&mod_st.wl.tys, a.ty, b.ty) {
+        let mut msg = String::from_str("C back end: the operands of `==`/`!=` were lowered at different types: ");
+        canonical_mono_ty_desc(&mod_st.wl.tys, a.ty, &mut msg, 0u32);
+        msg.push_str(" and ");
+        canonical_mono_ty_desc(&mod_st.wl.tys, b.ty, &mut msg, 0u32);
+        ctx.set_err(msg.as_str());
+        return Option::Some(CVal::never());
+    }
+    let mut is_str = false;
+    match cls {
+        CCmpClass::Word | CCmpClass::Addr => return Option::None,
+        CCmpClass::Zst => {
+            let e = if ne { "(u8)0u" } else { "(u8)1u" };
+            return Option::Some(c_emit_bool(ctx, mod_st, prog, dst_opt, e));
+        }
+        CCmpClass::Str => {
+            is_str = true;
+        }
+        CCmpClass::Sum | CCmpClass::Product => {
+            if explicit.is_none() && c_is_tag_only(mod_st, prog, a.ty) {
+                return Option::None;
+            }
+        }
+        _ => {}
+    }
+    if let Option::Some(inst) = explicit {
+        // `eq(&self, &Self)`: both operands go by reference.
+        let pa = adapt_method_receiver(ctx, mod_st, prog, a, 0u32, 1u8);
+        let pb = adapt_method_receiver(ctx, mod_st, prog, b, 0u32, 1u8);
+        let call_args: [CVal; 2] = [pa, pb];
+        let eq_res = emit_inst_call(ctx, mod_st, prog, inst, call_args.as_slice(), dst_opt);
+        if ne {
+            let se = ctx.load_scalar_expr(mod_st, prog, eq_res);
+            let mut neg = String::from_str("(u8)((");
+            neg.push_str(se.as_str());
+            neg.push_str(") == 0u ? 1u : 0u)");
+            ctx.emit_store_scalar(mod_st, eq_res, neg.as_str());
+        }
+        return Option::Some(eq_res);
+    }
+    let sym = if is_str { String::from_str("tl_str_eq") } else { c_cmp_helper(mod_st, prog, a.ty, false) };
+    let aa = ctx.addr_of_val(a);
+    let ba = ctx.addr_of_val(b);
+    let call = c_cmp_call(sym.as_str(), aa.as_str(), ba.as_str());
+    if !ne {
+        return Option::Some(c_emit_bool(ctx, mod_st, prog, dst_opt, call.as_str()));
+    }
+    let mut neg = String::from_str("(u8)(");
+    neg.push_str(call.as_str());
+    neg.push_str(" == 0u ? 1u : 0u)");
+    Option::Some(c_emit_bool(ctx, mod_st, prog, dst_opt, neg.as_str()))
+}
+
+/// Lowers `a < b`, `<=`, `>` or `>=`, both operands already deref'd. `None` means the operands are
+/// scalars that the caller compares inline.
+fn c_lower_ord(
+    ctx: &mut CFnCtx,
+    mod_st: &mut CModule,
+    prog: &MonoProgram,
+    op: BinOp,
+    a: CVal,
+    b: CVal,
+    dst_opt: Option<CVal>,
+) -> Option<CVal> with Alloc + div {
+    if !c_same_cmp_ty(&mod_st.wl.tys, a.ty, b.ty) {
+        ctx.set_err("C back end: the operands of an ordering were lowered at different types");
+        return Option::Some(CVal::never());
+    }
+    match c_cmp_class(mod_st, prog, a.ty) {
+        CCmpClass::Word | CCmpClass::Addr => return Option::None,
+        CCmpClass::Zst => {
+            let e = if op == BinOp::Le || op == BinOp::Ge { "(u8)1u" } else { "(u8)0u" };
+            return Option::Some(c_emit_bool(ctx, mod_st, prog, dst_opt, e));
+        }
+        _ => {}
+    }
+    if is_fieldless_enum(mod_st, prog, a.ty) {
+        // Declaration order, unless a hand-written `impl Ord` says otherwise. Inside that `cmp`,
+        // `<` on its own type means declaration order, not a call to itself.
+        match c_cmp_impl(mod_st, prog, a.ty, "cmp", "Ord") {
+            CCmpImpl::Explicit(inst) if !c_is_current_inst(ctx, mod_st, inst) => {}
+            CCmpImpl::Explicit(_) => return Option::None,
+            _ => if c_is_tag_only(mod_st, prog, a.ty) { return Option::None; },
+        }
+    }
+    let sym = c_cmp_helper(mod_st, prog, a.ty, true);
+    let aa = ctx.addr_of_val(a);
+    let ba = ctx.addr_of_val(b);
+    let call = c_cmp_call(sym.as_str(), aa.as_str(), ba.as_str());
+    let mut be = String::from_str("(u8)(");
+    be.push_str(call.as_str());
+    if op == BinOp::Lt { be.push_str(" == 0u ? 1u : 0u)"); }
+    else if op == BinOp::Le { be.push_str(" != 2u ? 1u : 0u)"); }
+    else if op == BinOp::Gt { be.push_str(" == 2u ? 1u : 0u)"); }
+    else { be.push_str(" != 0u ? 1u : 0u)"); }
+    Option::Some(c_emit_bool(ctx, mod_st, prog, dst_opt, be.as_str()))
 }
 
 // ---- Complete Expression Lowering (`lower_expr`) ----------------------------------------------------
@@ -10226,18 +11872,18 @@ fn lower_expr(
 
         ExprKind::Lit(lit) => match lit {
             LitAst::Bool(b) => {
-                let dst = match dst_opt { Option::Some(d) => d, Option::None => ctx.alloc_ty_val(mod_st, prog, TY_BOOL) };
+                let dst = ctx.dst_or_alloc(mod_st, prog, dst_opt, TY_BOOL);
                 ctx.emit_store_scalar(mod_st, dst, if *b { "(u8)1u" } else { "(u8)0u" });
                 dst
             }
             LitAst::Char(c) => {
-                let dst = match dst_opt { Option::Some(d) => d, Option::None => ctx.alloc_ty_val(mod_st, prog, TY_CHAR) };
+                let dst = ctx.dst_or_alloc(mod_st, prog, dst_opt, TY_CHAR);
                 let ce = c_scalar_const_expr(&mod_st.wl.tys, TY_CHAR, (*c as u32) as u64);
                 ctx.emit_store_scalar(mod_st, dst, ce.as_str());
                 dst
             }
             LitAst::Byte(b) => {
-                let dst = match dst_opt { Option::Some(d) => d, Option::None => ctx.alloc_ty_val(mod_st, prog, TY_U8) };
+                let dst = ctx.dst_or_alloc(mod_st, prog, dst_opt, TY_U8);
                 let ce = c_scalar_const_expr(&mod_st.wl.tys, TY_U8, *b as u64);
                 ctx.emit_store_scalar(mod_st, dst, ce.as_str());
                 dst
@@ -10246,16 +11892,23 @@ fn lower_expr(
                 let ity = int_suffix_to_ty(data.suffix, expected_ty);
                 let raw = match data.value_u64 { Option::Some(x) => x, Option::None => 0u64 };
                 let v = if *neg { 0u64.wrapping_sub(raw) } else { raw };
-                let dst = match dst_opt { Option::Some(d) => d, Option::None => ctx.alloc_ty_val(mod_st, prog, ity) };
+                // The front end range-checks literals, so a misfit is a wrong inference here.
+                if data.value_u64.is_none() || !(c_int_fits(ity, v) || (ity >= TY_I8 && c_int_fits(ity, 0u64.wrapping_sub(v)))) {
+                    ctx.set_err("C back end: an integer literal does not fit its inferred type; suffix it");
+                }
+                let dst = ctx.dst_or_alloc(mod_st, prog, dst_opt, ity);
                 let ce = c_scalar_const_expr(&mod_st.wl.tys, ity, v);
                 ctx.emit_store_scalar(mod_st, dst, ce.as_str());
                 dst
             }
-            LitAst::Str(sp) | LitAst::RawStr { span: sp, .. } => {
-                let bs = decode_str_lit_bytes(src, *sp);
+            LitAst::Str(sp) | LitAst::RawStr { span: sp, .. } | LitAst::ByteStr(sp) => {
+                let (bs, ty) = match lit {
+                    LitAst::ByteStr(_) => (decode_byte_str_lit_bytes(src, *sp), mod_st.wl.tys.intern(MonoTy::Slice(TY_U8))),
+                    _ => (decode_str_lit_bytes(src, *sp), TY_STR),
+                };
                 let blen = bs.len() as u64;
                 let ro_sym = mod_st.intern_rodata(bs);
-                let dst = match dst_opt { Option::Some(d) => d, Option::None => ctx.alloc_ty_val(mod_st, prog, TY_STR) };
+                let dst = ctx.dst_or_alloc(mod_st, prog, dst_opt, ty);
                 let da = ctx.addr_of_val(dst);
                 ctx.body.push_str("    tl_st_ptr(");
                 ctx.body.push_str(da.as_str());
@@ -10268,25 +11921,10 @@ fn lower_expr(
                 ctx.body.push_str("UL);\n");
                 dst
             }
-            LitAst::ByteStr(sp) => {
-                let bs = decode_byte_str_lit_bytes(src, *sp);
-                let blen = bs.len() as u64;
-                let ro_sym = mod_st.intern_rodata(bs);
-                let sl_ty = mod_st.wl.tys.intern(MonoTy::Slice(TY_U8));
-                let dst = match dst_opt { Option::Some(d) => d, Option::None => ctx.alloc_ty_val(mod_st, prog, sl_ty) };
-                let da = ctx.addr_of_val(dst);
-                ctx.body.push_str("    tl_st_ptr(");
-                ctx.body.push_str(da.as_str());
-                ctx.body.push_str(", (u8 *)(tl_usize)");
-                ctx.body.push_str(ro_sym.as_str());
-                ctx.body.push_str(");\n    tl_st_u64(");
-                ctx.body.push_str(da.as_str());
-                ctx.body.push_str(" + 8, ");
-                mono_push_u64_dec(&mut ctx.body, blen);
-                ctx.body.push_str("UL);\n");
-                dst
+            LitAst::FStr(_) => {
+                mod_st.record_err("C back end: format strings (`f\"..\"`) are not compiled");
+                CVal::unit()
             }
-            LitAst::FStr(_) => CVal::unit(),
         },
 
         ExprKind::Path(tp) => {
@@ -10304,7 +11942,7 @@ fn lower_expr(
                         Option::Some(et) => if mod_st.wl.tys.is_int(et) { et } else { TY_USIZE },
                         Option::None => TY_USIZE,
                     };
-                    let dst = match dst_opt { Option::Some(d) => d, Option::None => ctx.alloc_ty_val(mod_st, prog, ity) };
+                    let dst = ctx.dst_or_alloc(mod_st, prog, dst_opt, ity);
                     let ce = c_scalar_const_expr(&mod_st.wl.tys, ity, cv);
                     ctx.emit_store_scalar(mod_st, dst, ce.as_str());
                     return dst;
@@ -10313,7 +11951,7 @@ fn lower_expr(
 
             // 2. Expected-type unit enum variant
             if let Option::Some((ety, vidx)) = try_match_expected_enum_ctor(mod_st, prog, fidx, tp, expected_ty) {
-                let dst = match dst_opt { Option::Some(d) => d, Option::None => ctx.alloc_ty_val(mod_st, prog, ety) };
+                let dst = ctx.dst_or_alloc(mod_st, prog, dst_opt, ety);
                 emit_zero_agg(ctx, mod_st, prog, dst);
                 let discr = mod_st.wl.tys.layouts[ety as usize].variants[vidx].discr;
                 let da = ctx.addr_of_val(dst);
@@ -10329,7 +11967,7 @@ fn lower_expr(
             if let Option::Some((ety, vidx)) =
                 mod_st.wl.resolve_enum_variant(prog, fidx, tp, ctx.self_ty, &ctx.ty_subst, &ctx.const_subst)
             {
-                let dst = match dst_opt { Option::Some(d) => d, Option::None => ctx.alloc_ty_val(mod_st, prog, ety) };
+                let dst = ctx.dst_or_alloc(mod_st, prog, dst_opt, ety);
                 emit_zero_agg(ctx, mod_st, prog, dst);
                 let discr = mod_st.wl.tys.layouts[ety as usize].variants[vidx].discr;
                 let da = ctx.addr_of_val(dst);
@@ -10346,7 +11984,7 @@ fn lower_expr(
             for si in 0usize..tp.segs.len() {
                 segs.push(mono_path_seg_str(src, tp.segs[si].kind));
             }
-            if let Option::Some((cm, cn)) = prog.resolve_path_item(fidx, &segs) {
+            if let Option::Some((cm, cn)) = prog.resolve_path_item_under(&ctx.ty_subst, fidx, &segs) {
                 let fk = join_two(cm.as_str(), cn.as_str());
                 if let Option::Some((cf, ci)) = prog.consts.get(&fk) {
                     if let Option::Some(cit) = prog.file_arena(*cf).items.get(*ci) {
@@ -10354,7 +11992,7 @@ fn lower_expr(
                             let empty_t: Vec<(String, u32)> = Vec::new();
                             let empty_c: Vec<(String, u64)> = Vec::new();
                             let cty = resolve_type_ast(prog, &mut mod_st.wl.tys, *cf, c.ty, Option::None, &empty_t, &empty_c);
-                            return lower_const_value_in_ctx(ctx, mod_st, prog, *cf, c.value, Option::None, cty, dst_opt);
+                            return lower_const_value_in_ctx(ctx, mod_st, prog, *cf, c.value, Option::None, false, cty, dst_opt);
                         }
                     }
                 }
@@ -10369,6 +12007,7 @@ fn lower_expr(
             if tp.segs.len() >= 2usize {
                 let cname = segs[segs.len() - 1usize].as_str();
                 let mut prefix_ty_opt: Option<u32> = Option::None;
+                let mut generic = false;
                 let head = segs[0usize].as_str();
                 if tp.segs.len() == 2usize && head == "Self" {
                     prefix_ty_opt = ctx.self_ty;
@@ -10377,6 +12016,7 @@ fn lower_expr(
                         prefix_ty_opt = Option::Some(pt);
                     } else if let Option::Some(st) = lookup_ty_subst(&ctx.ty_subst, head) {
                         prefix_ty_opt = Option::Some(st);
+                        generic = true;
                     }
                 }
                 if prefix_ty_opt.is_none() {
@@ -10391,7 +12031,7 @@ fn lower_expr(
                 }
                 if let Option::Some(pty) = prefix_ty_opt {
                     let tkey = mod_st.wl.tys.type_key(pty);
-                    let ack = join_two(tkey.as_str(), cname);
+                    let ack = if generic { mono_join_three("#trait", tkey.as_str(), cname) } else { join_two(tkey.as_str(), cname) };
                     if let Option::Some((af, ai, ami)) = prog.assoc_consts.get(&ack) {
                         if let Option::Some(ait) = prog.file_arena(*af).items.get(*ai) {
                             if let ItemKind::Impl(imp) = &ait.kind {
@@ -10400,7 +12040,7 @@ fn lower_expr(
                                         let empty_t: Vec<(String, u32)> = Vec::new();
                                         let empty_c: Vec<(String, u64)> = Vec::new();
                                         let cty = resolve_type_ast(prog, &mut mod_st.wl.tys, *af, *ty, Option::Some(pty), &empty_t, &empty_c);
-                                        return lower_const_value_in_ctx(ctx, mod_st, prog, *af, *value, Option::Some(pty), cty, dst_opt);
+                                        return lower_const_value_in_ctx(ctx, mod_st, prog, *af, *value, Option::Some(pty), imp.generics.len() > 0usize, cty, dst_opt);
                                     }
                                 }
                             }
@@ -10431,7 +12071,7 @@ fn lower_expr(
                         }
                     }
                 } else if segs.len() >= 2usize {
-                    if let Option::Some(mp) = prog.resolve_mod_segs(fidx, &segs, segs.len() - 1usize) {
+                    if let Option::Some(mp) = prog.law_module(fidx, &segs) {
                         if let Option::Some(lfidx_ref) = prog.mod_to_file.get(&mp) {
                             let lfidx = *lfidx_ref;
                             let target_nm = segs[segs.len() - 1usize].as_str();
@@ -10467,10 +12107,7 @@ fn lower_expr(
                     path_text.push_str(segs[si].as_str());
                 }
                 let h = fnv1a_64(path_text.as_str()) | 1u64;
-                let dst = match dst_opt {
-                    Option::Some(d) => d,
-                    Option::None => ctx.alloc_ty_val(mod_st, prog, lty),
-                };
+                let dst = ctx.dst_or_alloc(mod_st, prog, dst_opt, lty);
                 if c_ty_kind(prog, &mut mod_st.wl.tys, lty) == CK_SCALAR {
                     let ce = c_scalar_const_expr(&mod_st.wl.tys, lty, h);
                     ctx.emit_store_scalar(mod_st, dst, ce.as_str());
@@ -10484,6 +12121,14 @@ fn lower_expr(
                 }
                 return dst;
             }
+            // Nothing this back end knows: compiling it as `()` would compute another program.
+            let mut what = String::from_str("C back end: cannot compile the path `");
+            for si in 0usize..segs.len() {
+                if si > 0usize { what.push_str("::"); }
+                what.push_str(segs[si].as_str());
+            }
+            what.push_str("`");
+            mod_st.record_err(what.as_str());
             CVal::unit()
         }
 
@@ -10494,7 +12139,13 @@ fn lower_expr(
             if qp.segs.len() > 0usize {
                 let cname = mono_path_seg_str(src, qp.segs[qp.segs.len() - 1usize].kind);
                 let tkey = mod_st.wl.tys.type_key(sty);
-                let ack = join_two(tkey.as_str(), cname.as_str());
+                let ack = match &qp.as_trait {
+                    Option::Some(tr) if tr.segs.len() > 0usize => {
+                        let tn = mono_path_seg_str(src, tr.segs[tr.segs.len() - 1usize].kind);
+                        mono_join_three(tn.as_str(), tkey.as_str(), cname.as_str())
+                    }
+                    _ => join_two(tkey.as_str(), cname.as_str()),
+                };
                 if let Option::Some((af, ai, ami)) = prog.assoc_consts.get(&ack) {
                     if let Option::Some(ait) = prog.file_arena(*af).items.get(*ai) {
                         if let ItemKind::Impl(imp) = &ait.kind {
@@ -10503,13 +12154,14 @@ fn lower_expr(
                                     let empty_t: Vec<(String, u32)> = Vec::new();
                                     let empty_c: Vec<(String, u64)> = Vec::new();
                                     let cty = resolve_type_ast(prog, &mut mod_st.wl.tys, *af, *ty, Option::Some(sty), &empty_t, &empty_c);
-                                    return lower_const_value_in_ctx(ctx, mod_st, prog, *af, *value, Option::Some(sty), cty, dst_opt);
+                                    return lower_const_value_in_ctx(ctx, mod_st, prog, *af, *value, Option::Some(sty), imp.generics.len() > 0usize, cty, dst_opt);
                                 }
                             }
                         }
                     }
                 }
             }
+            mod_st.record_err("C back end: cannot compile a `<T as Trait>::..` path that is not an associated const");
             CVal::unit()
         }
 
@@ -10537,18 +12189,16 @@ fn lower_expr(
             for i in 0usize..non_g.len() {
                 let v = lower_expr(ctx, mod_st, prog, non_g[i], exp_elems[i], Option::None);
                 if v.is_never { return CVal::never(); }
-                let cv = match exp_elems[i] {
+                let mut cv = match exp_elems[i] {
                     Option::Some(et) => ctx.coerce_val(mod_st, prog, v, et, Option::None),
                     Option::None => v,
                 };
+                if c_any_may_write(arena, &non_g, i + 1usize) { cv = ctx.snapshot_val(mod_st, prog, cv); }
                 elem_tys.push(cv.ty);
                 vals.push(cv);
             }
             let tup_ty = mod_st.wl.tys.intern(MonoTy::Tuple(elem_tys));
-            let dst = match dst_opt {
-                Option::Some(d) => d,
-                Option::None => ctx.alloc_ty_val(mod_st, prog, tup_ty),
-            };
+            let dst = ctx.dst_or_alloc(mod_st, prog, dst_opt, tup_ty);
             mod_st.wl.tys.ensure_layout(prog, tup_ty);
             emit_zero_agg(ctx, mod_st, prog, dst);
             for i in 0usize..vals.len() {
@@ -10593,7 +12243,7 @@ fn lower_expr(
                         let mut bytes: Vec<u8> = Vec::with_capacity(es.len() * (esz as usize));
                         let mut all_const = true;
                         for i in 0usize..es.len() {
-                            if let Option::Some(v) = eval_const_expr(prog, fidx, es[i], ctx.self_ty, &ctx.const_subst) {
+                            if let Option::Some(v) = c_eval_exact(prog, fidx, es[i], ctx.self_ty, &ctx.const_subst) {
                                 for bi in 0u32..esz {
                                     bytes.push(u8::truncate(v >> (bi * 8u32)));
                                 }
@@ -10630,8 +12280,11 @@ fn lower_expr(
             }
             let mut vals: Vec<CVal> = Vec::with_capacity(es.len());
             for i in 0usize..es.len() {
-                let v = lower_expr(ctx, mod_st, prog, es[i], elem_hint, Option::None);
+                let mut v = lower_expr(ctx, mod_st, prog, es[i], elem_hint, Option::None);
                 if v.is_never { return CVal::never(); }
+                for j in (i + 1usize)..es.len() {
+                    if c_may_write(arena, es[j]) { v = ctx.snapshot_val(mod_st, prog, v); break; }
+                }
                 if elem_hint.is_none() { elem_hint = Option::Some(v.ty); }
                 vals.push(v);
             }
@@ -10640,12 +12293,9 @@ fn lower_expr(
             let esz = mod_st.wl.tys.size_of(prog, ety);
             let eal = mod_st.wl.tys.align_of(prog, ety);
             let stride = mono_align_up(esz, eal);
-            let dst = match dst_opt {
-                Option::Some(d) => d,
-                Option::None => ctx.alloc_ty_val(mod_st, prog, aty),
-            };
+            let dst = ctx.dst_or_alloc(mod_st, prog, dst_opt, aty);
             for i in 0usize..vals.len() {
-                let edst = project_val_field(ctx, mod_st, prog, dst, u32::truncate(i) * stride, ety);
+                let edst = project_val_field(ctx, mod_st, prog, dst, u32::truncate(i).wrapping_mul(stride), ety);
                 let cv = ctx.coerce_val(mod_st, prog, vals[i], ety, Option::Some(edst));
                 ctx.emit_copy_val_to_dst(mod_st, prog, cv, edst);
             }
@@ -10655,15 +12305,21 @@ fn lower_expr(
         ExprKind::Repeat { elem, count } => {
             let mut elem_hint: Option<u32> = Option::None;
             if let Option::Some(et) = expected_ty {
-                if let MonoTy::Array(e, _) = mod_st.wl.tys.get(et) {
-                    elem_hint = Option::Some(*e);
+                match mod_st.wl.tys.get(et) {
+                    MonoTy::Array(e, _) | MonoTy::Slice(e) | MonoTy::MutSlice(e) => {
+                        elem_hint = Option::Some(*e);
+                    }
+                    _ => {}
                 }
             }
-            let n = match eval_const_expr(prog, fidx, *count, ctx.self_ty, &ctx.const_subst) {
+            let n = match eval_const_expr_at(prog, fidx, *count, TY_USIZE, ctx.self_ty, &ctx.const_subst) {
                 Option::Some(v) => v,
-                Option::None => 0u64,
+                Option::None => {
+                    mod_st.record_err("C back end: a repeat count that cannot be evaluated is not supported");
+                    0u64
+                }
             };
-            if let Option::Some(0u64) = eval_const_expr(prog, fidx, *elem, ctx.self_ty, &ctx.const_subst) {
+            if let Option::Some(0u64) = c_eval_exact(prog, fidx, *elem, ctx.self_ty, &ctx.const_subst) {
                 let mut zero_ety_opt = elem_hint;
                 if zero_ety_opt.is_none() {
                     if let Option::Some(ee) = arena.exprs.get(*elem) {
@@ -10679,10 +12335,7 @@ fn lower_expr(
                 }
                 if let Option::Some(ety) = zero_ety_opt {
                     let aty = mod_st.wl.tys.intern(MonoTy::Array(ety, n));
-                    let dst = match dst_opt {
-                        Option::Some(d) => d,
-                        Option::None => ctx.alloc_ty_val(mod_st, prog, aty),
-                    };
+                    let dst = ctx.dst_or_alloc(mod_st, prog, dst_opt, aty);
                     emit_zero_agg(ctx, mod_st, prog, dst);
                     return dst;
                 }
@@ -10696,10 +12349,7 @@ fn lower_expr(
             let esz = mod_st.wl.tys.size_of(prog, ety);
             let eal = mod_st.wl.tys.align_of(prog, ety);
             let stride = mono_align_up(esz, eal);
-            let dst = match dst_opt {
-                Option::Some(d) => d,
-                Option::None => ctx.alloc_ty_val(mod_st, prog, aty),
-            };
+            let dst = ctx.dst_or_alloc(mod_st, prog, dst_opt, aty);
             if n > 0u64 && esz > 0u32 {
                 let da = ctx.addr_of_val(dst);
                 let sa = ctx.addr_of_val(mv);
@@ -10727,10 +12377,7 @@ fn lower_expr(
             }
             if let Option::Some((ety, vidx)) = enum_var_opt {
                 mod_st.wl.tys.ensure_layout(prog, ety);
-                let dst = match dst_opt {
-                    Option::Some(d) => d,
-                    Option::None => ctx.alloc_ty_val(mod_st, prog, ety),
-                };
+                let dst = ctx.dst_or_alloc(mod_st, prog, dst_opt, ety);
                 emit_zero_agg(ctx, mod_st, prog, dst);
                 let discr = mod_st.wl.tys.layouts[ety as usize].variants[vidx].discr;
                 let da = ctx.addr_of_val(dst);
@@ -10753,7 +12400,10 @@ fn lower_expr(
                                     Option::Some(veid) => lower_expr(ctx, mod_st, prog, veid, Option::Some(fty), Option::Some(fdst)),
                                     Option::None => match ctx.lookup_local(fnm.as_str()) {
                                         Option::Some(lv) => lv,
-                                        Option::None => CVal::unit(),
+                                        Option::None => {
+                                            mod_st.record_err("C back end: a field shorthand that does not name a local is not compiled");
+                                            CVal::unit()
+                                        }
                                     },
                                 };
                                 if fv.is_never { return CVal::never(); }
@@ -10804,7 +12454,7 @@ fn lower_expr(
                 for si in 0usize..path.segs.len() {
                     segs.push(mono_path_seg_str(src, path.segs[si].kind));
                 }
-                if let Option::Some((dm, dn)) = prog.resolve_path_item(fidx, &segs) {
+                if let Option::Some((dm, dn)) = prog.resolve_path_item_under(&ctx.ty_subst, fidx, &segs) {
                     let dfk = join_two(dm.as_str(), dn.as_str());
                     let mut targs: Vec<u32> = Vec::new();
                     if let Option::Some(gargs) = &path.segs[path.segs.len() - 1usize].args {
@@ -10835,20 +12485,32 @@ fn lower_expr(
                             Option::Some(veid) => lower_expr(ctx, mod_st, prog, veid, Option::None, Option::None),
                             Option::None => match ctx.lookup_local(fnm.as_str()) {
                                 Option::Some(lv) => lv,
-                                Option::None => CVal::unit(),
+                                Option::None => {
+                                    mod_st.record_err("C back end: a field shorthand that does not name a local is not compiled");
+                                    CVal::unit()
+                                }
                             },
                         };
                         if fv.is_never { return CVal::never(); }
+                        let mut fv = fv;
+                        let mut later_writes = false;
+                        for fj in (fi + 1usize)..fields.len() {
+                            if let FieldInitAst::Field { value: Option::Some(later), .. } = &fields[fj] {
+                                if c_may_write(arena, *later) { later_writes = true; }
+                            }
+                        }
+                        if (base.is_some() || later_writes) && c_ty_kind(prog, &mut mod_st.wl.tys, fv.ty) != CK_ZST {
+                            let tmp = ctx.alloc_ty_val(mod_st, prog, fv.ty);
+                            ctx.emit_copy_val_to_dst(mod_st, prog, fv, tmp);
+                            fv = tmp;
+                        }
                         pre_tys.push((fnm.clone(), fv.ty));
                         pre_vals.push((fnm, fv));
                     }
                 }
                 sty = mod_st.wl.infer_struct_lit_ty(prog, sty, &pre_tys);
                 mod_st.wl.tys.ensure_layout(prog, sty);
-                let dst = match dst_opt {
-                    Option::Some(d) => d,
-                    Option::None => ctx.alloc_ty_val(mod_st, prog, sty),
-                };
+                let dst = ctx.dst_or_alloc(mod_st, prog, dst_opt, sty);
                 if let Option::Some(base_eid) = *base {
                     let bv = lower_expr(ctx, mod_st, prog, base_eid, Option::Some(sty), Option::Some(dst));
                     if bv.is_never { return CVal::never(); }
@@ -10874,18 +12536,14 @@ fn lower_expr(
                 return dst;
             }
             mod_st.wl.tys.ensure_layout(prog, sty);
-            let dst = match dst_opt {
-                Option::Some(d) => d,
-                Option::None => ctx.alloc_ty_val(mod_st, prog, sty),
-            };
-            if let Option::Some(base_eid) = *base {
-                let bv = lower_expr(ctx, mod_st, prog, base_eid, Option::Some(sty), Option::Some(dst));
-                if bv.is_never { return CVal::never(); }
-                ctx.emit_copy_val_to_dst(mod_st, prog, bv, dst);
-            } else {
+            let dst = ctx.dst_or_alloc(mod_st, prog, dst_opt, sty);
+            if base.is_none() {
                 emit_zero_agg(ctx, mod_st, prog, dst);
             }
             let n_f = mod_st.wl.tys.layouts[sty as usize].fields.len();
+            // The explicit fields are evaluated before `..base`, so with a base their values are
+            // held aside until it has been copied.
+            let mut held: Vec<(usize, CVal)> = Vec::new();
             for fi in 0usize..fields.len() {
                 if let FieldInitAst::Field { is_ghost, name, value, .. } = &fields[fi] {
                     if *is_ghost { continue; }
@@ -10894,20 +12552,41 @@ fn lower_expr(
                         if mod_st.wl.tys.layouts[sty as usize].fields[lfi].name.as_str() == fnm.as_str() {
                             let foff = mod_st.wl.tys.layouts[sty as usize].fields[lfi].offset;
                             let fty = mod_st.wl.tys.layouts[sty as usize].fields[lfi].ty;
-                            let fdst = project_val_field(ctx, mod_st, prog, dst, foff, fty);
+                            let hold = base.is_some() && c_ty_kind(prog, &mut mod_st.wl.tys, fty) != CK_ZST;
+                            let fdst = if hold {
+                                ctx.alloc_ty_val(mod_st, prog, fty)
+                            } else {
+                                project_val_field(ctx, mod_st, prog, dst, foff, fty)
+                            };
                             let fv = match *value {
                                 Option::Some(veid) => lower_expr(ctx, mod_st, prog, veid, Option::Some(fty), Option::Some(fdst)),
                                 Option::None => match ctx.lookup_local(fnm.as_str()) {
                                     Option::Some(lv) => lv,
-                                    Option::None => CVal::unit(),
+                                    Option::None => {
+                                        mod_st.record_err("C back end: a field shorthand that does not name a local is not compiled");
+                                        CVal::unit()
+                                    }
                                 },
                             };
                             if fv.is_never { return CVal::never(); }
                             let cv = ctx.coerce_val(mod_st, prog, fv, fty, Option::Some(fdst));
                             ctx.emit_copy_val_to_dst(mod_st, prog, cv, fdst);
+                            if hold { held.push((lfi, fdst)); }
                             break;
                         }
                     }
+                }
+            }
+            if let Option::Some(base_eid) = *base {
+                let bv = lower_expr(ctx, mod_st, prog, base_eid, Option::Some(sty), Option::Some(dst));
+                if bv.is_never { return CVal::never(); }
+                ctx.emit_copy_val_to_dst(mod_st, prog, bv, dst);
+                for hi in 0usize..held.len() {
+                    let (lfi, v) = held[hi];
+                    let foff = mod_st.wl.tys.layouts[sty as usize].fields[lfi].offset;
+                    let fty = mod_st.wl.tys.layouts[sty as usize].fields[lfi].ty;
+                    let fdst = project_val_field(ctx, mod_st, prog, dst, foff, fty);
+                    ctx.emit_copy_val_to_dst(mod_st, prog, v, fdst);
                 }
             }
             dst
@@ -10954,14 +12633,14 @@ fn lower_expr(
 
         ExprKind::Index { base, index } => {
             // Fast path: compile-time constant index into a `const` scalar array
-            if let Option::Some(c_idx) = eval_const_expr(prog, fidx, *index, ctx.self_ty, &ctx.const_subst) {
+            if let Option::Some(c_idx) = c_eval_exact(prog, fidx, *index, ctx.self_ty, &ctx.const_subst) {
                 if let Option::Some(be) = arena.exprs.get(*base) {
                     if let ExprKind::Path(tp) = &be.kind {
                         let mut csegs: Vec<String> = Vec::with_capacity(tp.segs.len());
                         for si in 0usize..tp.segs.len() {
                             csegs.push(mono_path_seg_str(src, tp.segs[si].kind));
                         }
-                        if let Option::Some((cm, cn)) = prog.resolve_path_item(fidx, &csegs) {
+                        if let Option::Some((cm, cn)) = prog.resolve_path_item_under(&ctx.ty_subst, fidx, &csegs) {
                             let fk = join_two(cm.as_str(), cn.as_str());
                             if let Option::Some((cf, ci)) = prog.consts.get(&fk) {
                                 if let Option::Some(cit) = prog.file_arena(*cf).items.get(*ci) {
@@ -10979,8 +12658,8 @@ fn lower_expr(
                                             if let Option::Some(ce) = prog.file_arena(*cf).exprs.get(c.value) {
                                                 if let ExprKind::Array(elems) = &ce.kind {
                                                     if (c_idx as usize) < elems.len() {
-                                                        if let Option::Some(val) = eval_const_expr(prog, *cf, elems[c_idx as usize], Option::None, &empty_c) {
-                                                            let dst = match dst_opt { Option::Some(d) => d, Option::None => ctx.alloc_ty_val(mod_st, prog, et) };
+                                                        if let Option::Some(val) = c_eval_exact(prog, *cf, elems[c_idx as usize], Option::None, &empty_c) {
+                                                            let dst = ctx.dst_or_alloc(mod_st, prog, dst_opt, et);
                                                             let ce_s = c_scalar_const_expr(&mod_st.wl.tys, et, val);
                                                             ctx.emit_store_scalar(mod_st, dst, ce_s.as_str());
                                                             return dst;
@@ -11009,8 +12688,8 @@ fn lower_expr(
                 MonoTy::Slice(e) | MonoTy::MutSlice(e) => { elem_ty = *e; base_kind = 0u8; }
                 MonoTy::Str => { elem_ty = TY_U8; base_kind = 0u8; }
                 MonoTy::Array(e, n) => { elem_ty = *e; arr_len = *n; base_kind = 1u8; }
-                MonoTy::Struct { name, targs, .. } => {
-                    if name.as_str() == "Vec" && targs.len() > 0usize {
+                MonoTy::Struct { mod_path, name, targs } => {
+                    if name.as_str() == "Vec" && targs.len() > 0usize && mod_path.as_str().starts_with("std::") {
                         elem_ty = targs[0usize];
                         base_kind = 2u8;
                     }
@@ -11048,6 +12727,12 @@ fn lower_expr(
                         let hv = lower_expr(ctx, mod_st, prog, he, Option::Some(TY_USIZE), Option::None);
                         if hv.is_never { return CVal::never(); }
                         let hse = ctx.load_scalar_expr(mod_st, prog, hv);
+                        if rinc {
+                            // `..=usize::MAX` has no end; stop before the `+ 1` wraps.
+                            ctx.body.push_str("    tl_bounds((u64)(");
+                            ctx.body.push_str(hse.as_str());
+                            ctx.body.push_str("), 18446744073709551615UL);\n");
+                        }
                         ctx.body.push_str("    ");
                         c_push_var(&mut ctx.body, end_vid);
                         ctx.body.push_str(" = (u64)(");
@@ -11109,8 +12794,16 @@ fn lower_expr(
                         }
                     }
                     let esz = mod_st.wl.tys.size_of(prog, elem_ty);
+                    let len_e = c_len_expr(ctx, mod_st, prog, cur, base_kind, arr_len);
+                    ctx.body.push_str("    tl_bounds_range(");
+                    c_push_var(&mut ctx.body, start_vid);
+                    ctx.body.push_str(", ");
+                    c_push_var(&mut ctx.body, end_vid);
+                    ctx.body.push_str(", ");
+                    ctx.body.push_str(len_e.as_str());
+                    ctx.body.push_str(");\n");
                     let sl_ty = if cur.ty == TY_STR { TY_STR } else { mod_st.wl.tys.intern(MonoTy::Slice(elem_ty)) };
-                    let dst = match dst_opt { Option::Some(d) => d, Option::None => ctx.alloc_ty_val(mod_st, prog, sl_ty) };
+                    let dst = ctx.dst_or_alloc(mod_st, prog, dst_opt, sl_ty);
                     let da = ctx.addr_of_val(dst);
                     ctx.body.push_str("    tl_st_ptr(");
                     ctx.body.push_str(da.as_str());
@@ -11141,6 +12834,12 @@ fn lower_expr(
             if base_kind == 255u8 {
                 let mut idx_args: Vec<u32> = Vec::with_capacity(1usize);
                 idx_args.push(iv.ty);
+                c_refuse_shadowed(mod_st, prog, cur.ty, "index");
+                // `[]` writes go through `index` here, which would skip an `IndexMut::update` of the type's own.
+                let key = mod_st.wl.tys.type_key(c_peel_refs(mod_st, cur.ty));
+                if !key.starts_with("std::") && prog.has_trait_method("IndexMut", key.as_str(), "update") {
+                    ctx.set_err("C back end: indexing a type with its own `IndexMut` is not supported");
+                }
                 if let Option::Some(rm) = mod_st.wl.resolve_method_call(
                     prog, fidx, cur.ty, "index", &Option::None,
                     ctx.self_ty, &ctx.ty_subst, &ctx.const_subst, &idx_args,
@@ -11160,6 +12859,7 @@ fn lower_expr(
             }
 
             let esz = mod_st.wl.tys.size_of(prog, elem_ty);
+            let len_e = c_len_expr(ctx, mod_st, prog, cur, base_kind, arr_len);
             let bp_vid = ctx.alloc_ptr_var();
             let ca = ctx.addr_of_val(cur);
             if base_kind == 0u8 {
@@ -11193,14 +12893,16 @@ fn lower_expr(
 
             if is_range_idx {
                 let sl_ty = if cur.ty == TY_STR { TY_STR } else { mod_st.wl.tys.intern(MonoTy::Slice(elem_ty)) };
-                let dst = match dst_opt { Option::Some(d) => d, Option::None => ctx.alloc_ty_val(mod_st, prog, sl_ty) };
+                let dst = ctx.dst_or_alloc(mod_st, prog, dst_opt, sl_ty);
                 let ia = ctx.addr_of_val(iv);
                 let da = ctx.addr_of_val(dst);
                 ctx.body.push_str("    { u64 _rs = tl_ld_u64(");
                 ctx.body.push_str(ia.as_str());
                 ctx.body.push_str("), _re = tl_ld_u64(");
                 ctx.body.push_str(ia.as_str());
-                ctx.body.push_str(" + 8); tl_st_ptr(");
+                ctx.body.push_str(" + 8); tl_bounds_range(_rs, _re, ");
+                ctx.body.push_str(len_e.as_str());
+                ctx.body.push_str("); tl_st_ptr(");
                 ctx.body.push_str(da.as_str());
                 ctx.body.push_str(", tl_ptr_add(");
                 c_push_var(&mut ctx.body, bp_vid);
@@ -11213,6 +12915,11 @@ fn lower_expr(
             }
 
             let ise = ctx.load_scalar_expr(mod_st, prog, iv);
+            ctx.body.push_str("    tl_bounds((u64)(");
+            ctx.body.push_str(ise.as_str());
+            ctx.body.push_str("), ");
+            ctx.body.push_str(len_e.as_str());
+            ctx.body.push_str(");\n");
             let pid = ctx.alloc_ptr_var();
             ctx.body.push_str("    ");
             c_push_var(&mut ctx.body, pid);
@@ -11302,9 +13009,25 @@ fn lower_expr(
 
         ExprKind::Unary { op, operand } => match op {
             UnOp::Neg => {
+                // A negated literal is one constant (`-128i8`), not a negation that could stop.
+                if let Option::Some(oe) = arena.exprs.get(*operand) {
+                    if let ExprKind::Lit(LitAst::Int { data, .. }) = &oe.kind {
+                        let ity = int_suffix_to_ty(data.suffix, expected_ty);
+                        if let Option::Some(raw) = data.value_u64 {
+                            let neg = 0u64.wrapping_sub(raw);
+                            if mod_st.wl.tys.is_signed(ity) && c_int_fits(ity, neg) {
+                                let dst = ctx.dst_or_alloc(mod_st, prog, dst_opt, ity);
+                                let ce = c_scalar_const_expr(&mod_st.wl.tys, ity, neg);
+                                ctx.emit_store_scalar(mod_st, dst, ce.as_str());
+                                return dst;
+                            }
+                        }
+                    }
+                }
                 let v = lower_expr(ctx, mod_st, prog, *operand, expected_ty, Option::None);
                 if v.is_never { return CVal::never(); }
-                let dst = match dst_opt { Option::Some(d) => d, Option::None => ctx.alloc_ty_val(mod_st, prog, v.ty) };
+                if !mod_st.wl.tys.is_int(v.ty) { ctx.set_err("C back end: operators on user types are not supported; call the method"); }
+                let dst = ctx.dst_or_alloc(mod_st, prog, dst_opt, v.ty);
                 let se = ctx.load_scalar_expr(mod_st, prog, v);
                 let suf = c_scalar_helper_suf(&mod_st.wl.tys, v.ty);
                 let mut e = String::from_str("tl_neg_");
@@ -11318,7 +13041,8 @@ fn lower_expr(
             UnOp::Not => {
                 let v = lower_expr(ctx, mod_st, prog, *operand, expected_ty, Option::None);
                 if v.is_never { return CVal::never(); }
-                let dst = match dst_opt { Option::Some(d) => d, Option::None => ctx.alloc_ty_val(mod_st, prog, v.ty) };
+                if v.ty != TY_BOOL && !mod_st.wl.tys.is_int(v.ty) { ctx.set_err("C back end: operators on user types are not supported; call the method"); }
+                let dst = ctx.dst_or_alloc(mod_st, prog, dst_opt, v.ty);
                 let se = ctx.load_scalar_expr(mod_st, prog, v);
                 let mut e = String::with_capacity(se.len() + 32usize);
                 if v.ty == TY_BOOL {
@@ -11347,14 +13071,23 @@ fn lower_expr(
                                 return adapt_method_receiver(ctx, mod_st, prog, v, 1u32, 0u8);
                             }
                         }
+                        if prog.has_trait_method("Deref", mod_st.wl.tys.type_key(v.ty).as_str(), "deref") { ctx.set_err("C back end: `*` on a type with a `Deref` impl is not supported"); }
                         v
                     }
                 }
             }
             UnOp::Ref | UnOp::RefMut => {
                 let is_mut = match op { UnOp::RefMut => true, _ => false };
+                let literal = match arena.exprs.get(*operand) {
+                    Option::Some(x) => match &x.kind { ExprKind::Array(_) | ExprKind::Repeat { .. } => true, _ => false },
+                    Option::None => false,
+                };
+                // `&[x, y]` where a `&[T]` is expected: its elements are `T`s.
                 let inner_exp: Option<u32> = match expected_ty {
-                    Option::Some(et) => mod_st.wl.tys.deref_inner(et),
+                    Option::Some(et) => match mod_st.wl.tys.get(et) {
+                        MonoTy::Slice(_) | MonoTy::MutSlice(_) if literal => Option::Some(et),
+                        _ => mod_st.wl.tys.deref_inner(et),
+                    },
                     Option::None => Option::None,
                 };
                 let v = lower_expr(ctx, mod_st, prog, *operand, inner_exp, Option::None);
@@ -11373,7 +13106,7 @@ fn lower_expr(
                     let n = *count;
                     if let Option::Some(et) = expected_ty {
                         if mod_st.wl.tys.is_fat_slice(et) {
-                            let dst = match dst_opt { Option::Some(d) => d, Option::None => ctx.alloc_ty_val(mod_st, prog, et) };
+                            let dst = ctx.dst_or_alloc(mod_st, prog, dst_opt, et);
                             let da = ctx.addr_of_val(dst);
                             if n == 0u64 {
                                 ctx.body.push_str("    tl_st_ptr(");
@@ -11401,7 +13134,7 @@ fn lower_expr(
                 } else {
                     mod_st.wl.tys.intern(MonoTy::Ref(v.ty))
                 };
-                let dst = match dst_opt { Option::Some(d) => d, Option::None => ctx.alloc_ty_val(mod_st, prog, ref_ty) };
+                let dst = ctx.dst_or_alloc(mod_st, prog, dst_opt, ref_ty);
                 let va = ctx.addr_of_val(v);
                 ctx.emit_store_scalar(mod_st, dst, va.as_str());
                 dst
@@ -11409,17 +13142,19 @@ fn lower_expr(
         },
 
         ExprKind::Binary { op, lhs, rhs } => {
-            if *op == BinOp::And {
-                let dst = match dst_opt { Option::Some(d) => d, Option::None => ctx.alloc_ty_val(mod_st, prog, TY_BOOL) };
+            if *op == BinOp::And || *op == BinOp::Or {
+                // Short circuit: `&&` skips `rhs` on false, `||` on true, with that value.
+                let and = *op == BinOp::And;
+                let dst = ctx.dst_or_alloc(mod_st, prog, dst_opt, TY_BOOL);
                 let lv = lower_expr(ctx, mod_st, prog, *lhs, Option::Some(TY_BOOL), Option::None);
                 if lv.is_never { return CVal::never(); }
-                let false_lbl = ctx.alloc_lbl();
+                let skip_lbl = ctx.alloc_lbl();
                 let end_lbl = ctx.alloc_lbl();
                 let le = ctx.load_scalar_expr(mod_st, prog, lv);
                 ctx.body.push_str("    if ((");
                 ctx.body.push_str(le.as_str());
-                ctx.body.push_str(") == 0u) goto ");
-                c_push_lbl(&mut ctx.body, false_lbl);
+                ctx.body.push_str(if and { ") == 0u) goto " } else { ") != 0u) goto " });
+                c_push_lbl(&mut ctx.body, skip_lbl);
                 ctx.body.push_str(";\n");
                 let rv = lower_expr(ctx, mod_st, prog, *rhs, Option::Some(TY_BOOL), Option::None);
                 if !rv.is_never {
@@ -11427,31 +13162,8 @@ fn lower_expr(
                     ctx.emit_store_scalar(mod_st, dst, re.as_str());
                 }
                 ctx.emit_goto(end_lbl);
-                ctx.emit_lbl(false_lbl);
-                ctx.emit_store_scalar(mod_st, dst, "(u8)0u");
-                ctx.emit_lbl(end_lbl);
-                return dst;
-            }
-            if *op == BinOp::Or {
-                let dst = match dst_opt { Option::Some(d) => d, Option::None => ctx.alloc_ty_val(mod_st, prog, TY_BOOL) };
-                let lv = lower_expr(ctx, mod_st, prog, *lhs, Option::Some(TY_BOOL), Option::None);
-                if lv.is_never { return CVal::never(); }
-                let true_lbl = ctx.alloc_lbl();
-                let end_lbl = ctx.alloc_lbl();
-                let le = ctx.load_scalar_expr(mod_st, prog, lv);
-                ctx.body.push_str("    if ((");
-                ctx.body.push_str(le.as_str());
-                ctx.body.push_str(") != 0u) goto ");
-                c_push_lbl(&mut ctx.body, true_lbl);
-                ctx.body.push_str(";\n");
-                let rv = lower_expr(ctx, mod_st, prog, *rhs, Option::Some(TY_BOOL), Option::None);
-                if !rv.is_never {
-                    let re = ctx.load_scalar_expr(mod_st, prog, rv);
-                    ctx.emit_store_scalar(mod_st, dst, re.as_str());
-                }
-                ctx.emit_goto(end_lbl);
-                ctx.emit_lbl(true_lbl);
-                ctx.emit_store_scalar(mod_st, dst, "(u8)1u");
+                ctx.emit_lbl(skip_lbl);
+                ctx.emit_store_scalar(mod_st, dst, if and { "(u8)0u" } else { "(u8)1u" });
                 ctx.emit_lbl(end_lbl);
                 return dst;
             }
@@ -11460,127 +13172,59 @@ fn lower_expr(
                 BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => true,
                 _ => false,
             };
-            let lhs_exp = if is_cmp { Option::None } else { expected_ty };
-            let lv = lower_expr(ctx, mod_st, prog, *lhs, lhs_exp, Option::None);
-            if lv.is_never { return CVal::never(); }
-            let rhs_exp = match op {
-                BinOp::Shl | BinOp::Shr => Option::Some(TY_U32),
-                _ => Option::Some(lv.ty),
+            let (lv, rv) = if is_cmp {
+                c_lower_cmp_operands(ctx, mod_st, prog, *lhs, *rhs)
+            } else {
+                let mut lv = lower_expr(ctx, mod_st, prog, *lhs, expected_ty, Option::None);
+                if lv.is_never { return CVal::never(); }
+                if c_may_write(arena, *rhs) { lv = ctx.snapshot_val(mod_st, prog, lv); }
+                let rhs_exp = match op {
+                    BinOp::Shl | BinOp::Shr => Option::Some(TY_U32),
+                    _ => Option::Some(lv.ty),
+                };
+                (lv, lower_expr(ctx, mod_st, prog, *rhs, rhs_exp, Option::None))
             };
-            let rv = lower_expr(ctx, mod_st, prog, *rhs, rhs_exp, Option::None);
-            if rv.is_never { return CVal::never(); }
+            if lv.is_never || rv.is_never { return CVal::never(); }
 
+            // Comparisons see through references, and aggregates compare structurally; only words,
+            // raw pointers and fieldless enum tags compare as scalars.
+            let mut sa = lv;
+            let mut sb = rv;
+            if is_cmp {
+                let (x, y) = c_strip_ref_pair(ctx, mod_st, prog, lv, rv);
+                sa = x;
+                sb = y;
+            }
             if *op == BinOp::Eq || *op == BinOp::Ne {
-                let mut a_val = lv;
-                let mut b_val = rv;
-                if let Option::Some(ia) = mod_st.wl.tys.deref_inner(a_val.ty) {
-                    if let Option::Some(ib) = mod_st.wl.tys.deref_inner(b_val.ty) {
-                        if ia == ib {
-                            a_val = deref_val_once(ctx, mod_st, prog, a_val, ia);
-                            b_val = deref_val_once(ctx, mod_st, prog, b_val, ib);
-                        }
-                    }
+                if let Option::Some(res) = c_lower_eq(ctx, mod_st, prog, *op, sa, sb, *lhs, *rhs, dst_opt) {
+                    return res;
                 }
-                if a_val.ty == TY_STR {
-                    let dst = match dst_opt { Option::Some(d) => d, Option::None => ctx.alloc_ty_val(mod_st, prog, TY_BOOL) };
-                    let aa = ctx.addr_of_val(a_val);
-                    let ba = ctx.addr_of_val(b_val);
-                    let mut ce = String::with_capacity(aa.len() + ba.len() + 32usize);
-                    if *op == BinOp::Eq {
-                        ce.push_str("tl_str_eq(");
-                        ce.push_str(aa.as_str());
-                        ce.push_str(", ");
-                        ce.push_str(ba.as_str());
-                        ce.push(')');
-                    } else {
-                        ce.push_str("(u8)(tl_str_eq(");
-                        ce.push_str(aa.as_str());
-                        ce.push_str(", ");
-                        ce.push_str(ba.as_str());
-                        ce.push_str(") == 0u ? 1u : 0u)");
-                    }
-                    ctx.emit_store_scalar(mod_st, dst, ce.as_str());
-                    return dst;
-                }
-                let is_simple_scalar = is_c_scalar_ty(&mod_st.wl.tys, a_val.ty)
-                    || is_fieldless_enum(mod_st, prog, a_val.ty);
-                if !is_simple_scalar {
-                    let ref_ty = mod_st.wl.tys.intern(MonoTy::Ref(a_val.ty));
-                    let mut eq_args: Vec<u32> = Vec::with_capacity(1usize);
-                    eq_args.push(ref_ty);
-                    if let Option::Some(rm) = mod_st.wl.resolve_method_call(
-                        prog, fidx, a_val.ty, "eq", &Option::None,
-                        ctx.self_ty, &ctx.ty_subst, &ctx.const_subst, &eq_args,
-                    ) {
-                        let pa = adapt_method_receiver(ctx, mod_st, prog, a_val, rm.deref_steps, rm.auto_ref);
-                        let pb = adapt_method_receiver(ctx, mod_st, prog, b_val, rm.deref_steps, 1u8);
-                        let call_args: [CVal; 2] = [pa, pb];
-                        let eq_res = emit_inst_call(ctx, mod_st, prog, rm.inst_idx, call_args.as_slice(), dst_opt);
-                        if *op == BinOp::Ne {
-                            let se = ctx.load_scalar_expr(mod_st, prog, eq_res);
-                            let mut ne = String::from_str("(u8)((");
-                            ne.push_str(se.as_str());
-                            ne.push_str(") == 0u ? 1u : 0u)");
-                            ctx.emit_store_scalar(mod_st, eq_res, ne.as_str());
-                        }
-                        return eq_res;
-                    }
+            } else if is_cmp {
+                if let Option::Some(res) = c_lower_ord(ctx, mod_st, prog, *op, sa, sb, dst_opt) {
+                    return res;
                 }
             }
 
-            if *op == BinOp::Lt || *op == BinOp::Le || *op == BinOp::Gt || *op == BinOp::Ge {
-                let mut a_val = lv;
-                let mut b_val = rv;
-                if let Option::Some(ia) = mod_st.wl.tys.deref_inner(a_val.ty) {
-                    if let Option::Some(ib) = mod_st.wl.tys.deref_inner(b_val.ty) {
-                        if ia == ib {
-                            a_val = deref_val_once(ctx, mod_st, prog, a_val, ia);
-                            b_val = deref_val_once(ctx, mod_st, prog, b_val, ib);
-                        }
-                    }
-                }
-                let is_simple_scalar = is_c_scalar_ty(&mod_st.wl.tys, a_val.ty)
-                    || is_fieldless_enum(mod_st, prog, a_val.ty);
-                if !is_simple_scalar {
-                    let ref_ty = mod_st.wl.tys.intern(MonoTy::Ref(a_val.ty));
-                    let mut cmp_args: Vec<u32> = Vec::with_capacity(1usize);
-                    cmp_args.push(ref_ty);
-                    if let Option::Some(rm) = mod_st.wl.resolve_method_call(
-                        prog, fidx, a_val.ty, "cmp", &Option::None,
-                        ctx.self_ty, &ctx.ty_subst, &ctx.const_subst, &cmp_args,
-                    ) {
-                        let pa = adapt_method_receiver(ctx, mod_st, prog, a_val, rm.deref_steps, rm.auto_ref);
-                        let pb = adapt_method_receiver(ctx, mod_st, prog, b_val, rm.deref_steps, 1u8);
-                        let call_args: [CVal; 2] = [pa, pb];
-                        let cmp_res = emit_inst_call(ctx, mod_st, prog, rm.inst_idx, call_args.as_slice(), Option::None);
-                        let dst = match dst_opt { Option::Some(d) => d, Option::None => ctx.alloc_ty_val(mod_st, prog, TY_BOOL) };
-                        let ce = ctx.load_scalar_expr(mod_st, prog, cmp_res);
-                        let mut be = String::from_str("(u8)((");
-                        be.push_str(ce.as_str());
-                        if *op == BinOp::Lt { be.push_str(") == 0u ? 1u : 0u)"); }
-                        else if *op == BinOp::Le { be.push_str(") != 2u ? 1u : 0u)"); }
-                        else if *op == BinOp::Gt { be.push_str(") == 2u ? 1u : 0u)"); }
-                        else { be.push_str(") != 0u ? 1u : 0u)"); }
-                        ctx.emit_store_scalar(mod_st, dst, be.as_str());
-                        return dst;
-                    }
-                }
+            if !is_cmp && sa.ty != TY_BOOL && !mod_st.wl.tys.is_int(sa.ty) {
+                ctx.set_err("C back end: operators on user types are not supported; call the method");
             }
-
+            if *op != BinOp::Shl && *op != BinOp::Shr && c_int_clash(&mod_st.wl.tys, sa.ty, sb.ty) {
+                ctx.set_slot_err(mod_st, "C back end: operands of different integer types; suffix the literal", sb.ty, sa.ty);
+            }
             let res_ty = if is_cmp { TY_BOOL } else { lv.ty };
-            let dst = match dst_opt { Option::Some(d) => d, Option::None => ctx.alloc_ty_val(mod_st, prog, res_ty) };
-            let le = ctx.load_scalar_expr(mod_st, prog, lv);
-            let re = ctx.load_scalar_expr(mod_st, prog, rv);
-            let cmp_ty = if is_fieldless_enum(mod_st, prog, lv.ty) { TY_U32 } else { lv.ty };
+            let dst = ctx.dst_or_alloc(mod_st, prog, dst_opt, res_ty);
+            let le = ctx.load_scalar_expr(mod_st, prog, sa);
+            let re = ctx.load_scalar_expr(mod_st, prog, sb);
+            let cmp_ty = if is_fieldless_enum(mod_st, prog, sa.ty) { TY_U32 } else { sa.ty };
             let re_adj = if *op != BinOp::Shl && *op != BinOp::Shr
-                && is_c_scalar_ty(&mod_st.wl.tys, rv.ty)
-                && rv.ty != cmp_ty
+                && is_c_scalar_ty(&mod_st.wl.tys, sb.ty)
+                && sb.ty != cmp_ty
             {
-                c_scalar_cast_expr(&mod_st.wl.tys, rv.ty, cmp_ty, re.as_str())
+                c_scalar_cast_expr(&mod_st.wl.tys, sb.ty, cmp_ty, re.as_str())
             } else {
                 re
             };
-            let be = c_scalar_binop_expr(&mod_st.wl.tys, cmp_ty, *op, le.as_str(), re_adj.as_str());
+            let be = c_scalar_binop_expr(&mod_st.wl.tys, cmp_ty, *op, false, le.as_str(), re_adj.as_str());
             ctx.emit_store_scalar(mod_st, dst, be.as_str());
             dst
         }
@@ -11588,14 +13232,12 @@ fn lower_expr(
         ExprKind::Cast { expr, target } => {
             let v = lower_expr(ctx, mod_st, prog, *expr, Option::None, Option::None);
             if v.is_never { return CVal::never(); }
-            let target_name = if target.segs.len() > 0usize {
-                mono_path_seg_str(src, target.segs[target.segs.len() - 1usize])
-            } else { String::new() };
-            let to_ty = match prim_prefix_to_ty(target_name.as_str()) {
+            // Keeping the operand's type would skip the conversion an alias asks for.
+            let to_ty = match c_cast_target(prog, ctx.file_idx, &target.segs) {
                 Option::Some(pt) => pt,
-                Option::None => v.ty,
+                Option::None => { ctx.set_err("C back end: cast to a type alias is not supported; name the primitive type"); v.ty }
             };
-            let dst = match dst_opt { Option::Some(d) => d, Option::None => ctx.alloc_ty_val(mod_st, prog, to_ty) };
+            let dst = ctx.dst_or_alloc(mod_st, prog, dst_opt, to_ty);
             let from_ty = if is_fieldless_enum(mod_st, prog, v.ty) { TY_U32 } else { v.ty };
             let se = ctx.load_scalar_expr(mod_st, prog, v);
             let ce = c_scalar_cast_expr(&mod_st.wl.tys, from_ty, to_ty, se.as_str());
@@ -11607,8 +13249,11 @@ fn lower_expr(
             let mut elem_ty = TY_USIZE;
             let lo_v = match *lo {
                 Option::Some(le) => {
-                    let v = lower_expr(ctx, mod_st, prog, le, Option::Some(TY_USIZE), Option::None);
+                    let mut v = lower_expr(ctx, mod_st, prog, le, Option::Some(TY_USIZE), Option::None);
                     elem_ty = v.ty;
+                    if let Option::Some(he) = *hi {
+                        if c_may_write(arena, he) { v = ctx.snapshot_val(mod_st, prog, v); }
+                    }
                     v
                 }
                 Option::None => CVal::unit(),
@@ -11629,7 +13274,7 @@ fn lower_expr(
                     mod_st.wl.tys.intern(MonoTy::Tuple(ts))
                 }
             };
-            let dst = match dst_opt { Option::Some(d) => d, Option::None => ctx.alloc_ty_val(mod_st, prog, rty) };
+            let dst = ctx.dst_or_alloc(mod_st, prog, dst_opt, rty);
             mod_st.wl.tys.ensure_layout(prog, rty);
             emit_zero_agg(ctx, mod_st, prog, dst);
             if mod_st.wl.tys.layouts[rty as usize].fields.len() >= 2usize {
@@ -11654,9 +13299,10 @@ fn lower_expr(
                 Option::None => CVal::unit(),
             };
             if !rv.is_never {
+                let kept = ctx.detach_from_defers(mod_st, prog, rv, 0usize);
                 ctx.emit_defers_down_to(mod_st, prog, 0usize);
                 ctx.emit_pop_all_fail_frames();
-                ctx.emit_return_val(mod_st, prog, rv);
+                ctx.emit_return_val(mod_st, prog, kept);
             }
             CVal::never()
         }
@@ -11699,7 +13345,8 @@ fn lower_expr(
                 decreases i
             {
                 i -= 1usize;
-                if target_lbl.is_empty() || ctx.loops[i].label.as_str() == target_lbl.as_str() {
+                let named = ctx.loops[i].label.as_str() == target_lbl.as_str();
+                if (target_lbl.is_empty() && !ctx.loops[i].is_block) || (!target_lbl.is_empty() && named) {
                     lidx_opt = Option::Some(i);
                     break;
                 }
@@ -11743,7 +13390,8 @@ fn lower_expr(
                 decreases i
             {
                 i -= 1usize;
-                if target_lbl.is_empty() || ctx.loops[i].label.as_str() == target_lbl.as_str() {
+                let named = ctx.loops[i].label.as_str() == target_lbl.as_str();
+                if (target_lbl.is_empty() && !ctx.loops[i].is_block) || (!target_lbl.is_empty() && named) {
                     lidx_opt = Option::Some(i);
                     break;
                 }
@@ -11777,6 +13425,9 @@ fn lower_expr(
                     }
                     ExprKind::For { pat, iter_expr, body: fbid, .. } => {
                         return lower_for_expr(ctx, mod_st, prog, lbl_s, *pat, *iter_expr, *fbid);
+                    }
+                    ExprKind::Block(bid) => {
+                        return lower_labeled_block(ctx, mod_st, prog, lbl_s, *bid, expected_ty, dst_opt);
                     }
                     _ => {}
                 }
@@ -11857,11 +13508,14 @@ fn lower_expr(
                 }
             }
 
+            // With no caller's slot and no complete type yet, the then-value waits for the else
+            // value to type the slot.
+            let join = dst_opt.is_none() && c_slot_ty_pending(prog, mod_st, eff_expected);
             let pre_res: Option<CVal> = match dst_opt {
                 Option::Some(d) => Option::Some(d),
                 Option::None => match eff_expected {
                     Option::Some(et) => {
-                        if c_ty_kind(prog, &mut mod_st.wl.tys, et) != CK_ZST {
+                        if !join && c_ty_kind(prog, &mut mod_st.wl.tys, et) != CK_ZST {
                             Option::Some(ctx.alloc_ty_val(mod_st, prog, et))
                         } else { Option::None }
                     }
@@ -11877,11 +13531,16 @@ fn lower_expr(
             let res_ty_opt: Option<u32> = if !then_v.is_never {
                 merge_inferred_tys(mod_st, prog, eff_expected, Option::Some(then_v.ty))
             } else { eff_expected };
+            let mut pending: Vec<(usize, CVal)> = Vec::new();
+            if join && !then_v.is_never && (*else_expr).is_some() && c_slot_ty_pending(prog, mod_st, res_ty_opt) {
+                pending.push((ctx.body.len(), then_v));
+            }
             let res_val_opt: Option<CVal> = match pre_res {
                 Option::Some(d) => Option::Some(d),
                 Option::None => match res_ty_opt {
                     Option::Some(rt) => {
-                        if c_ty_kind(prog, &mut mod_st.wl.tys, rt) != CK_ZST {
+                        let natural_else = join && then_v.is_never;
+                        if pending.len() == 0usize && !natural_else && c_ty_kind(prog, &mut mod_st.wl.tys, rt) != CK_ZST {
                             Option::Some(ctx.alloc_ty_val(mod_st, prog, rt))
                         } else { Option::None }
                     }
@@ -11908,7 +13567,21 @@ fn lower_expr(
             match *else_expr {
                 Option::Some(ee) => {
                     let ev = lower_expr(ctx, mod_st, prog, ee, res_ty_opt, res_val_opt);
-                    if !ev.is_never {
+                    if pending.len() > 0usize {
+                        if !ev.is_never {
+                            if let Option::Some(mt) = merge_inferred_tys(mod_st, prog, res_ty_opt, Option::Some(ev.ty)) {
+                                final_ty = mt;
+                            }
+                            pending.push((ctx.body.len(), ev));
+                        }
+                        if c_ty_kind(prog, &mut mod_st.wl.tys, final_ty) != CK_ZST {
+                            final_res = ctx.alloc_ty_val(mod_st, prog, final_ty);
+                            c_join_into_slot(ctx, mod_st, prog, &pending, final_ty, final_res);
+                        } else {
+                            c_check_dropped(ctx, mod_st, prog, &pending);
+                            final_res = CVal::zst(final_ty);
+                        }
+                    } else if !ev.is_never {
                         both_never = false;
                         if then_v.is_never {
                             final_ty = ev.ty;
@@ -11933,7 +13606,7 @@ fn lower_expr(
         }
 
         ExprKind::CondLet { pat, scrutinee } => {
-            let dst = match dst_opt { Option::Some(d) => d, Option::None => ctx.alloc_ty_val(mod_st, prog, TY_BOOL) };
+            let dst = ctx.dst_or_alloc(mod_st, prog, dst_opt, TY_BOOL);
             let sv = lower_expr(ctx, mod_st, prog, *scrutinee, Option::None, Option::None);
             if sv.is_never { return CVal::never(); }
             let fail_lbl = ctx.alloc_lbl();
@@ -11980,11 +13653,14 @@ fn lower_expr(
                     }
                 }
             }
+            // With no caller's slot and no complete type yet, arm values wait until they type the slot.
+            let join = dst_opt.is_none() && c_slot_ty_pending(prog, mod_st, res_ty_opt);
+            let mut pending: Vec<(usize, CVal)> = Vec::new();
             let mut res_val_opt: Option<CVal> = match dst_opt {
                 Option::Some(d) => Option::Some(d),
                 Option::None => match res_ty_opt {
                     Option::Some(et) => {
-                        if c_ty_kind(prog, &mut mod_st.wl.tys, et) != CK_ZST {
+                        if !join && c_ty_kind(prog, &mut mod_st.wl.tys, et) != CK_ZST {
                             Option::Some(ctx.alloc_ty_val(mod_st, prog, et))
                         } else { Option::None }
                     }
@@ -12048,20 +13724,54 @@ fn lower_expr(
                 };
                 if !av.is_never {
                     all_never = false;
-                    if res_ty_opt.is_none() { res_ty_opt = Option::Some(av.ty); }
-                    let rt = match res_ty_opt { Option::Some(t) => t, Option::None => TY_UNIT };
-                    if res_val_opt.is_none() && c_ty_kind(prog, &mut mod_st.wl.tys, rt) != CK_ZST {
-                        res_val_opt = Option::Some(ctx.alloc_ty_val(mod_st, prog, rt));
-                    }
-                    if let Option::Some(rs) = res_val_opt {
-                        let cv = ctx.coerce_val(mod_st, prog, av, rt, Option::Some(rs));
-                        ctx.emit_copy_val_to_dst(mod_st, prog, cv, rs);
+                    if join && res_val_opt.is_none() {
+                        res_ty_opt = merge_inferred_tys(mod_st, prog, res_ty_opt, Option::Some(av.ty));
+                        pending.push((ctx.body.len(), av));
+                        if let Option::Some(t) = res_ty_opt {
+                            if !ty_is_incomplete(prog, mod_st, t) && c_ty_kind(prog, &mut mod_st.wl.tys, t) != CK_ZST {
+                                let rs = ctx.alloc_ty_val(mod_st, prog, t);
+                                c_join_into_slot(ctx, mod_st, prog, &pending, t, rs);
+                                pending = Vec::new();
+                                res_val_opt = Option::Some(rs);
+                            }
+                        }
+                    } else {
+                        if res_ty_opt.is_none() { res_ty_opt = Option::Some(av.ty); }
+                        let rt = match res_ty_opt { Option::Some(t) => t, Option::None => TY_UNIT };
+                        if res_val_opt.is_none() && c_ty_kind(prog, &mut mod_st.wl.tys, rt) != CK_ZST {
+                            res_val_opt = Option::Some(ctx.alloc_ty_val(mod_st, prog, rt));
+                        }
+                        if let Option::Some(rs) = res_val_opt {
+                            let cv = ctx.coerce_val(mod_st, prog, av, rt, Option::Some(rs));
+                            ctx.emit_copy_val_to_dst(mod_st, prog, cv, rs);
+                        } else if mod_st.wl.tys.size_of(prog, av.ty) > 0u32 {
+                            ctx.set_err("C back end: a value would be dropped into a `()` slot; annotate the type");
+                        }
                     }
                 }
                 ctx.emit_defers_for_top(mod_st, prog);
                 ctx.pop_scope();
                 ctx.emit_goto(end_lbl);
                 ctx.emit_lbl(next_arm_lbl);
+            }
+            // Reached only when no arm matched. A match that owes a value must not go on with an
+            // unset one (the front end checks exhaustiveness for enum scrutinees only).
+            let owes_value = match res_ty_opt {
+                Option::Some(t) => c_ty_kind(prog, &mut mod_st.wl.tys, t) != CK_ZST,
+                Option::None => false,
+            };
+            if owes_value || all_never {
+                ctx.body.push_str("    tl_a64_trap(0UL);\n");
+            }
+            if pending.len() > 0usize {
+                let t = match res_ty_opt { Option::Some(x) => x, Option::None => TY_UNIT };
+                if c_ty_kind(prog, &mut mod_st.wl.tys, t) != CK_ZST {
+                    let rs = ctx.alloc_ty_val(mod_st, prog, t);
+                    c_join_into_slot(ctx, mod_st, prog, &pending, t, rs);
+                    res_val_opt = Option::Some(rs);
+                } else {
+                    c_check_dropped(ctx, mod_st, prog, &pending);
+                }
             }
             ctx.emit_lbl(end_lbl);
             if all_never && arms.len() > 0u32 {
@@ -12121,6 +13831,7 @@ fn lower_loop_expr(
         res_val,
         res_ty,
         scope_depth,
+        is_block: false,
     });
     ctx.emit_lbl(head_lbl);
     let _ = ctx.lower_block(mod_st, prog, body, Option::None, Option::None);
@@ -12134,6 +13845,56 @@ fn lower_loop_expr(
     } else {
         match entry.res_val { Option::Some(s) => s, Option::None => CVal::zst(entry.res_ty) }
     }
+}
+
+/// `'a: { .. }`: the value is the tail's, or the one a `break 'a` carries past the rest.
+fn lower_labeled_block(
+    ctx: &mut CFnCtx,
+    mod_st: &mut CModule,
+    prog: &MonoProgram,
+    label: String,
+    body: BlockId,
+    expected_ty: Option<u32>,
+    dst_opt: Option<CVal>,
+) -> CVal with Alloc + div {
+    let res_ty = match expected_ty { Option::Some(t) => t, Option::None => TY_UNIT };
+    let res_val: Option<CVal> = match dst_opt {
+        Option::Some(d) => Option::Some(d),
+        Option::None => {
+            if expected_ty.is_some() && c_ty_kind(prog, &mut mod_st.wl.tys, res_ty) != CK_ZST {
+                Option::Some(ctx.alloc_ty_val(mod_st, prog, res_ty))
+            } else { Option::None }
+        }
+    };
+    let break_lbl = ctx.alloc_lbl();
+    let scope_depth = ctx.defers.len();
+    ctx.loops.push(CLoop {
+        label,
+        cont_lbl: break_lbl,
+        break_lbl,
+        has_break: false,
+        res_val,
+        res_ty,
+        scope_depth,
+        is_block: true,
+    });
+    let tail = ctx.lower_block(mod_st, prog, body, expected_ty, Option::None);
+    let Option::Some(entry) = ctx.loops.pop() else {
+        return tail;
+    };
+    if !entry.has_break {
+        return tail;
+    }
+    if !tail.is_never {
+        if let Option::Some(rs) = entry.res_val {
+            let cv = if entry.res_ty != TY_UNIT {
+                ctx.coerce_val(mod_st, prog, tail, entry.res_ty, Option::Some(rs))
+            } else { tail };
+            ctx.emit_copy_val_to_dst(mod_st, prog, cv, rs);
+        }
+    }
+    ctx.emit_lbl(break_lbl);
+    match entry.res_val { Option::Some(s) => s, Option::None => CVal::zst(entry.res_ty) }
 }
 
 fn lower_while_expr(
@@ -12155,6 +13916,7 @@ fn lower_while_expr(
         res_val: Option::None,
         res_ty: TY_UNIT,
         scope_depth,
+        is_block: false,
     });
     ctx.emit_lbl(head_lbl);
     ctx.push_scope();
@@ -12186,11 +13948,11 @@ fn lower_for_expr(
             let lo_v = lower_expr(ctx, mod_st, prog, *lo_e, Option::None, Option::None);
             if lo_v.is_never { return CVal::never(); }
             let ity = lo_v.ty;
+            let idx_val = ctx.alloc_ty_val(mod_st, prog, ity);
+            ctx.emit_copy_val_to_dst(mod_st, prog, lo_v, idx_val);
             let hi_v = lower_expr(ctx, mod_st, prog, *hi_e, Option::Some(ity), Option::None);
             if hi_v.is_never { return CVal::never(); }
-            let idx_val = ctx.alloc_ty_val(mod_st, prog, ity);
             let hi_val = ctx.alloc_ty_val(mod_st, prog, ity);
-            ctx.emit_copy_val_to_dst(mod_st, prog, lo_v, idx_val);
             ctx.emit_copy_val_to_dst(mod_st, prog, hi_v, hi_val);
 
             let head_lbl = ctx.alloc_lbl();
@@ -12205,6 +13967,7 @@ fn lower_for_expr(
                 res_val: Option::None,
                 res_ty: TY_UNIT,
                 scope_depth,
+                is_block: false,
             });
 
             ctx.emit_lbl(head_lbl);
@@ -12237,7 +14000,7 @@ fn lower_for_expr(
                 ctx.body.push_str(";\n");
             }
             let one_e = c_scalar_const_expr(&mod_st.wl.tys, ity, 1u64);
-            let inc_e = c_scalar_binop_expr(&mod_st.wl.tys, ity, BinOp::Add, ie2.as_str(), one_e.as_str());
+            let inc_e = c_scalar_binop_expr(&mod_st.wl.tys, ity, BinOp::Add, true, ie2.as_str(), one_e.as_str());
             ctx.emit_store_scalar(mod_st, idx_val, inc_e.as_str());
             ctx.emit_goto(head_lbl);
             ctx.emit_lbl(break_lbl);
@@ -12284,8 +14047,8 @@ fn lower_for_expr(
             mono_push_u64_dec(&mut ctx.body, cnt);
             ctx.body.push_str("UL;\n");
         }
-        MonoTy::Struct { name, targs, .. } => {
-            if name.as_str() == "Vec" && targs.len() > 0usize {
+        MonoTy::Struct { mod_path, name, targs } => {
+            if name.as_str() == "Vec" && targs.len() > 0usize && mod_path.as_str().starts_with("std::") {
                 elem_ty_opt = Option::Some(targs[0usize]);
                 mod_st.wl.tys.ensure_layout(prog, cur.ty);
                 let mut poff: u32 = 0u32;
@@ -12333,6 +14096,7 @@ fn lower_for_expr(
             res_val: Option::None,
             res_ty: TY_UNIT,
             scope_depth,
+            is_block: false,
         });
 
         ctx.emit_lbl(head_lbl);
@@ -12394,6 +14158,8 @@ fn lower_for_expr(
             );
         }
     }
+    c_refuse_shadowed(mod_st, prog, iter_v.ty, "into_iter");
+    c_refuse_shadowed(mod_st, prog, active_iter_v.ty, "next");
     if let Option::Some(rm) = next_rm_opt {
         let iter_home = ctx.alloc_ty_val(mod_st, prog, active_iter_v.ty);
         ctx.emit_copy_val_to_dst(mod_st, prog, active_iter_v, iter_home);
@@ -12423,6 +14189,7 @@ fn lower_for_expr(
             res_val: Option::None,
             res_ty: TY_UNIT,
             scope_depth,
+            is_block: false,
         });
 
         ctx.emit_lbl(head_lbl);
@@ -13118,6 +14885,243 @@ fn emit_header_free_rt_c(entry_sym_name: &str) -> String with Alloc {
     s
 }
 
+// ---- Destructors ------------------------------------------------------------------------------------
+// The C back end calls no destructor at the end of a scope, nor when `drop(x)` consumes `x`, so a
+// `drop` that does more than release memory would be missing from the program.
+
+fn c_in_library(prog: &MonoProgram, fidx: usize) -> bool {
+    let krate = prog.files[fidx].crate_name.as_str();
+    krate == "std" || krate == "lang"
+}
+
+/// Whether `callee` names a function that only releases what it is given.
+fn c_is_release_callee(prog: &MonoProgram, fidx: usize, callee: ExprId) -> bool with Alloc + div {
+    let Option::Some(x) = prog.file_arena(fidx).exprs.get(callee) else {
+        return false;
+    };
+    let ExprKind::Path(tp) = &x.kind else {
+        return false;
+    };
+    let mut segs: Vec<String> = Vec::with_capacity(tp.segs.len());
+    for i in 0usize..tp.segs.len() {
+        segs.push(mono_path_seg_str(prog.file_src(fidx), tp.segs[i].kind));
+    }
+    if segs.len() == 0usize {
+        return false;
+    }
+    let Option::Some((m, n)) = prog.resolve_path_item(fidx, &segs) else {
+        // The prelude's `drop`.
+        return segs.len() == 1usize && segs[0usize].as_str() == "drop";
+    };
+    let key = join_two(m.as_str(), n.as_str());
+    // The compiler's foreign free of what its native library allocated.
+    if key.as_str() == "compiler::passes::precheck::pcb_native_free" {
+        return true;
+    }
+    let Option::Some(loc) = prog.fns.get(&key) else {
+        return false;
+    };
+    let (def_file, _) = *loc;
+    let name = n.as_str();
+    c_in_library(prog, def_file)
+        && (name == "drop" || name == "drop_in_place" || name == "drop_prefix" || name == "dealloc"
+            || name == "dealloc_array" || name == "dealloc_cell" || name == "dealloc_bytes"
+            || name == "stack_free_uninit_array")
+}
+
+fn c_args_only_release(prog: &MonoProgram, fidx: usize, args: &Vec<ArgAst>, calls_drop: &mut bool) -> bool with Alloc + div {
+    for i in 0usize..args.len() {
+        if !args[i].is_ghost && !c_expr_only_releases(prog, fidx, args[i].expr, calls_drop) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether running `e` in a destructor only takes values apart and frees memory, so that never
+/// running it merely leaks. Sets `calls_drop` when it calls some `x.drop()`.
+fn c_expr_only_releases(prog: &MonoProgram, fidx: usize, e: ExprId, calls_drop: &mut bool) -> bool with Alloc + div {
+    let arena = prog.file_arena(fidx);
+    let Option::Some(x) = arena.exprs.get(e) else {
+        return false;
+    };
+    match &x.kind {
+        ExprKind::Lit(_) | ExprKind::Path(_) | ExprKind::Return(Option::None) => true,
+        ExprKind::Tuple(args) => c_args_only_release(prog, fidx, args, calls_drop),
+        ExprKind::Field { base, .. } => c_expr_only_releases(prog, fidx, *base, calls_drop),
+        ExprKind::TupleIndex { base, .. } => c_expr_only_releases(prog, fidx, *base, calls_drop),
+        ExprKind::Unary { op, operand } => match op {
+            UnOp::Ref | UnOp::RefMut | UnOp::Deref => c_expr_only_releases(prog, fidx, *operand, calls_drop),
+            _ => false,
+        },
+        ExprKind::Block(b) => c_block_only_releases(prog, fidx, *b, calls_drop),
+        ExprKind::CondLet { scrutinee, .. } => c_expr_only_releases(prog, fidx, *scrutinee, calls_drop),
+        ExprKind::If { cond, then_block, else_expr } => {
+            let other = match else_expr {
+                Option::Some(el) => c_expr_only_releases(prog, fidx, *el, calls_drop),
+                Option::None => true,
+            };
+            other && c_expr_only_releases(prog, fidx, *cond, calls_drop)
+                && c_block_only_releases(prog, fidx, *then_block, calls_drop)
+        }
+        ExprKind::Match { scrutinee, arms } => {
+            for i in 0u32..arms.len() {
+                let Option::Some(MatchArm::Arm { guard, body, .. }) = arena.arms.get(arms.at(i)) else {
+                    return false;
+                };
+                if guard.is_some() {
+                    return false;
+                }
+                let ArmBody::Expr(be) = body else {
+                    return false;
+                };
+                if !c_expr_only_releases(prog, fidx, *be, calls_drop) {
+                    return false;
+                }
+            }
+            c_expr_only_releases(prog, fidx, *scrutinee, calls_drop)
+        }
+        ExprKind::MethodCall { receiver, method, args, .. } => {
+            let name = mono_span_ident(prog.file_src(fidx), *method);
+            if name.as_str() != "drop" || args.len() != 0usize {
+                return false;
+            }
+            *calls_drop = true;
+            c_expr_only_releases(prog, fidx, *receiver, calls_drop)
+        }
+        ExprKind::Call { callee, args } => {
+            c_is_release_callee(prog, fidx, *callee) && c_args_only_release(prog, fidx, args, calls_drop)
+        }
+        _ => false,
+    }
+}
+
+fn c_block_only_releases(prog: &MonoProgram, fidx: usize, b: BlockId, calls_drop: &mut bool) -> bool with Alloc + div {
+    let arena = prog.file_arena(fidx);
+    let Option::Some(blk) = arena.blocks.get(b) else {
+        return false;
+    };
+    let stmts = blk.stmts;
+    for si in 0u32..stmts.len() {
+        let Option::Some(st) = arena.stmts.get(stmts.at(si)) else {
+            return false;
+        };
+        let ok = match &st.kind {
+            StmtKind::Empty | StmtKind::GhostBlock(_) | StmtKind::GhostAssign { .. }
+            | StmtKind::GhostExpr { .. } | StmtKind::Assert { .. } => true,
+            StmtKind::Let { is_ghost, init, else_block, .. } => {
+                *is_ghost || (else_block.is_none() && c_expr_only_releases(prog, fidx, *init, calls_drop))
+            }
+            StmtKind::Expr { expr, .. } => c_expr_only_releases(prog, fidx, *expr, calls_drop),
+            _ => false,
+        };
+        if !ok {
+            return false;
+        }
+    }
+    match blk.tail {
+        Option::Some(t) => c_expr_only_releases(prog, fidx, t, calls_drop),
+        Option::None => true,
+    }
+}
+
+/// Whether every one of `methods` outside `std` and `lang` only releases.
+fn c_methods_only_release(
+    prog: &MonoProgram,
+    methods: Option<&Vec<(usize, ItemId, usize)>>,
+    calls_drop: &mut bool,
+) -> bool with Alloc + div {
+    let Option::Some(found) = methods else {
+        return true;
+    };
+    for i in 0usize..found.len() {
+        let (fidx, iid, mi) = found[i];
+        if c_in_library(prog, fidx) {
+            continue;
+        }
+        let Option::Some(it) = prog.file_arena(fidx).items.get(iid) else {
+            continue;
+        };
+        let ItemKind::Impl(imp) = &it.kind else {
+            continue;
+        };
+        if mi >= imp.members.len() {
+            continue;
+        }
+        let ImplMemberKind::Fn(f) = &imp.members[mi].kind else {
+            continue;
+        };
+        let Option::Some(body) = f.body else {
+            continue;
+        };
+        if !c_block_only_releases(prog, fidx, body, calls_drop) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether some type of the program has a destructor whose absence can be observed.
+fn c_skipped_drop_matters(mod_st: &CModule, prog: &MonoProgram) -> bool with Alloc + div {
+    // An inherent method named `drop` matters only if a destructor may be calling it.
+    let mut calls_drop = false;
+    let mut inherent_acts = false;
+    let mut unused = false;
+    for i in 0usize..mod_st.wl.tys.ty_arena.len() {
+        let key = match &mod_st.wl.tys.ty_arena[i] {
+            MonoTy::Struct { mod_path, name, targs: _ } => join_two(mod_path.as_str(), name.as_str()),
+            MonoTy::Enum { mod_path, name, targs: _ } => join_two(mod_path.as_str(), name.as_str()),
+            _ => continue,
+        };
+        let method_key = join_two(key.as_str(), "drop");
+        // Every trait's `drop`, as `Drop` may be imported under another name.
+        if !c_methods_only_release(prog, prog.trait_methods.get(&method_key), &mut calls_drop) {
+            return true;
+        }
+        if !c_methods_only_release(prog, prog.inherent_methods.get(&method_key), &mut unused) {
+            inherent_acts = true;
+        }
+    }
+    (calls_drop && inherent_acts) || c_alias_impl_acts(prog)
+}
+
+/// An impl written on a type alias is filed under the alias, which no value's type is named by.
+fn c_alias_impl_acts(prog: &MonoProgram) -> bool with Alloc + div {
+    let mut unused = false;
+    for fidx in 0usize..prog.files.len() {
+        if c_in_library(prog, fidx) {
+            continue;
+        }
+        let items = prog.files[fidx].items;
+        for i in 0u32..items.len() {
+            let Option::Some(it) = prog.file_arena(fidx).items.get(items.at(i)) else {
+                continue;
+            };
+            let ItemKind::Impl(imp) = &it.kind else {
+                continue;
+            };
+            let self_key = impl_self_type_key(prog, fidx, imp.self_ty, &imp.generics);
+            if imp.trait_ty.is_none() || !prog.type_aliases.contains_key(&self_key) {
+                continue;
+            }
+            for mi in 0usize..imp.members.len() {
+                let ImplMemberKind::Fn(f) = &imp.members[mi].kind else {
+                    continue;
+                };
+                let Option::Some(body) = f.body else {
+                    continue;
+                };
+                if mono_decl_ident(prog.file_src(fidx), f.name).as_str() == "drop"
+                    && !c_block_only_releases(prog, fidx, body, &mut unused)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 // ---- Public Multi-Crate C99 Compilation Entry Points ------------------------------------------------
 
 fn run_emit_worklist_c(
@@ -13138,9 +15142,25 @@ fn run_emit_worklist_c(
     };
     mod_st.entry_inst_idx = entry_idx;
 
-    while let Option::Some(inst_idx) = mod_st.wl.pop_next() {
+    let _ = mod_st.c_sym_for_inst(prog, entry_idx);
+    let mut next_used: usize = 0usize;
+    while next_used < mod_st.used.len()
+    {
+        let inst_idx = mod_st.used[next_used];
+        next_used += 1usize;
         let sym = mod_st.wl.insts[inst_idx].sym_name.clone();
         lower_mono_fn_inst_c(&mut mod_st, prog, inst_idx);
+        if mod_st.wl.tys.unknown_len {
+            mod_st.record_err("C back end: an array length that cannot be evaluated is not supported");
+        }
+        if mod_st.wl.tys.oversized {
+            mod_st.record_err("C back end: a type of 2 GiB or more is not supported");
+        }
+        if !mod_st.wl.ambiguous.is_empty() {
+            let mut why = String::from_str("C back end: ");
+            why.push_str(mod_st.wl.ambiguous.as_str());
+            mod_st.record_err(why.as_str());
+        }
         if !mod_st.first_err.is_empty() {
             let mut full = mod_st.first_err.clone();
             full.push_str(" [fn=");
@@ -13148,6 +15168,24 @@ fn run_emit_worklist_c(
             full.push_str("]");
             return Result::Err(full);
         }
+    }
+    // Tags are `u32` words: a discriminant outside them would be matched, ordered and cast wrongly.
+    for i in 0usize..mod_st.wl.tys.layouts.len() {
+        for vi in 0usize..mod_st.wl.tys.layouts[i].variants.len() {
+            if mod_st.wl.tys.layouts[i].variants[vi].discr > 4294967295u64 {
+                return Result::Err(String::from_str("C back end: an enum discriminant that is negative, above u32::MAX or not evaluable is not supported"));
+            }
+        }
+    }
+    if c_skipped_drop_matters(&mod_st, prog) {
+        return Result::Err(String::from_str("C back end: a destructor does more than release memory, and destructors are never called"));
+    }
+    // The checks above may lay out more types.
+    if mod_st.wl.tys.unknown_len {
+        return Result::Err(String::from_str("C back end: an array length that cannot be evaluated is not supported"));
+    }
+    if mod_st.wl.tys.oversized {
+        return Result::Err(String::from_str("C back end: a type of 2 GiB or more is not supported"));
     }
     Result::Ok(mod_st)
 }
@@ -13463,12 +15501,13 @@ pub fn compile_entry_to_c99(
     extra_file_path: &str,
     entry_full_path: &str,
     entry_sym_name: &str,
+    checked: Option<Checked>,
 ) -> Result<MultiC99Output, String> with World + Alloc + div {
     let t0 = c_now_ns();
     let prog = if extra_file_path.len() == 0usize {
-        load_mono_program(manifest_path)?
+        load_mono_program(manifest_path, checked)?
     } else {
-        load_mono_program_with_extra(manifest_path, extra_mod_path, extra_file_path)?
+        load_mono_program_with_extra(manifest_path, extra_mod_path, extra_file_path, checked)?
     };
     let t1 = c_now_ns();
     let mut mod_st = run_emit_worklist_c(&prog, entry_full_path, entry_sym_name)?;
@@ -13487,12 +15526,13 @@ pub fn compile_entry_to_c_dir(
     extra_file_path: &str,
     entry_full_path: &str,
     entry_sym_name: &str,
+    checked: Option<Checked>,
 ) -> Result<MultiC99DirOutput, String> with World + Alloc + div {
     let t0 = c_now_ns();
     let prog = if extra_file_path.len() == 0usize {
-        load_mono_program(manifest_path)?
+        load_mono_program(manifest_path, checked)?
     } else {
-        load_mono_program_with_extra(manifest_path, extra_mod_path, extra_file_path)?
+        load_mono_program_with_extra(manifest_path, extra_mod_path, extra_file_path, checked)?
     };
     let t1 = c_now_ns();
     let mut mod_st = run_emit_worklist_c(&prog, entry_full_path, entry_sym_name)?;

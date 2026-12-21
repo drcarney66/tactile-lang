@@ -10,33 +10,34 @@
 //! (`HashMap<String, usize>`) and filtered per-crate `SAMPLE` records with `file:line` locations.
 
 use crate::workspace::{
-    ExportKind, ExportVis, ExportedItem, LoadedCrate, LoadedWorkspace, is_manifest_path,
-    load_workspace, path_basename, validate_workspace_cross_refs,
+    ExportKind, ExportVis, ExportedItem, LoadedCrate, LoadedWorkspace, is_manifest_path, load_standalone_workspace,
+    load_workspace, workspace_syntax_error, path_basename, validate_workspace_cross_refs,
 };
-use compiler::front::borrow::BorrowChecker;
+use compiler::front::borrow::{mut_param_masks, once_param_masks, BorrowChecker};
 use compiler::front::check8::{Check8Config, run_check8};
 use compiler::front::hir::OpenScope as HirOpenScope;
 use compiler::front::lex::{FileId, LexErr, LexOutput, Span, lex};
 use compiler::front::loans::{
-    ExternOwnershipMap, FnLoanSig, LoanMode, LoanSolver, LoanTable, ParamPassing,
+    ExternOwnershipMap, FnLoanSig, LoanMode, LoanSolver, LoanTable, ParamPassing, impl_self_fixes_args,
 };
 use compiler::front::lower_hir::{
     ExternOpenEntry, ExternOpenMap, lower_crate_to_hir, lower_crate_to_hir_with_extern,
 };
 use compiler::front::parse::{
-    AstArena, AstFile, AttrArgAst, BoundAst, ConstArgAst, DeclIdent, ExprKind, GenericArgAst,
+    AstArena, AstFile, AttrArgAst, BlockId, BoundAst, ConstArgAst, DeclIdent, EffectRefAst, ExprId, ExprKind,
+    GenericArgAst,
     GenericParamAst, ImplMemberKind, Item, ItemKind, LitAst, OpenAst, ParseErr, Parser,
     PathSegKind, TraitMemberKind, TypeId, TypeKind, UseTree, UseTreeKind, VisAst, WherePredAst,
 };
 use compiler::front::resolve::{
-    BindingOrigin, CfgEnv, CrateId, DefId, DefKind, ModId, Namespace, OpenScope as ResOpenScope,
+    BindingOrigin, CrateId, DefId, DefKind, ModId, Namespace, OpenScope as ResOpenScope,
     PreludeTable, Resolution, ResolveMap, Resolver, ScopeEntry, TacticScope, VisScope,
 };
 use compiler::front::types::{
     ConstVal, EffectAtom, EffectRow, FnSigTy, GenericArgTy, IntTy, PrimTy, TraitRef, TyArena,
-    TyId, TyKind, TypeAliasSig, TypeChecker, TypeTable, WorkspaceTypeEnv,
+    NameIndex, PendingBind, PendingSuper, TyId, TyKind, TypeAliasSig, TypeChecker, TypeTable, WorkspaceTypeEnv,
 };
-use door::types::{DiagSeverity, Digest, SourceSpan};
+use door::types::{DiagSeverity, Diagnostic, Digest, SourceSpan};
 use ir::pass::Diag;
 use lang::bool::bool;
 use lang::copy::Copy;
@@ -63,7 +64,7 @@ const WS_EXPORT_DEF_BASE: u32 = 0x4000_0000u32;
 const WS_SYNTH_DEF_BASE: u32 = 0x2000_0000u32;
 const WS_SELF_MOD_DEF_BASE: u32 = 0x5800_0000u32;
 
-fn ws_export_def(d: DefId) -> DefId {
+pub fn ws_export_def(d: DefId) -> DefId {
     DefId::new(d.krate, d.index | WS_EXPORT_DEF_BASE)
 }
 
@@ -77,6 +78,8 @@ const WS_LANG_SEQ: u32 = 0x6000_0007u32;
 const WS_LANG_VIEW: u32 = 0x6000_0008u32;
 const WS_LANG_ITER: u32 = 0x6000_0009u32;
 const WS_LANG_DERIVE: u32 = 0x6000_000au32;
+/// The prelude's attributes and their fallback ids: `derive`, then `repr`, `allow`, `warn`, `deny`.
+const WS_PRELUDE_ATTRS: [&str; 5usize] = ["derive", "repr", "allow", "warn", "deny"];
 
 fn ws_lang_or_fallback(ws_langs: &HashMap<String, DefId>, key: &str, fallback: u32) -> DefId with Alloc {
     match ws_langs.get(&String::from_str(key)) {
@@ -102,7 +105,11 @@ fn ws_build_prelude_with_lang(ws_langs: &HashMap<String, DefId>) -> (PreludeTabl
     let _ = types.insert(String::from_str("Seq"), ScopeEntry { res: Resolution::Def(DefKind::Struct, ws_lang_or_fallback(ws_langs, "seq", WS_LANG_SEQ)), vis: VisScope::Pub, origin: BindingOrigin::Prelude, span: sp });
     let _ = types.insert(String::from_str("View"), ScopeEntry { res: Resolution::Def(DefKind::Trait, ws_lang_or_fallback(ws_langs, "view", WS_LANG_VIEW)), vis: VisScope::Pub, origin: BindingOrigin::Prelude, span: sp });
     let _ = types.insert(String::from_str("Iterator"), ScopeEntry { res: Resolution::Def(DefKind::Trait, ws_lang_or_fallback(ws_langs, "iter", WS_LANG_ITER)), vis: VisScope::Pub, origin: BindingOrigin::Prelude, span: sp });
-    let _ = attrs.insert(String::from_str("derive"), ScopeEntry { res: Resolution::Def(DefKind::LibraryAttr, ws_lang_or_fallback(ws_langs, "derive", WS_LANG_DERIVE)), vis: VisScope::Pub, origin: BindingOrigin::Prelude, span: sp });
+    for i in 0usize..WS_PRELUDE_ATTRS.len() {
+        let name = WS_PRELUDE_ATTRS[i];
+        let def = ws_lang_or_fallback(ws_langs, name, WS_LANG_DERIVE + u32::truncate(i));
+        let _ = attrs.insert(String::from_str(name), ScopeEntry { res: Resolution::Def(DefKind::LibraryAttr, def), vis: VisScope::Pub, origin: BindingOrigin::Prelude, span: sp });
+    }
 
     let mut pub_tactics = HashMap::<String, DefId>::new();
     let tac_names: [&str; 12usize] = [
@@ -141,7 +148,7 @@ pub fn ws_seed_lang_items(res_map: &mut ResolveMap) with Alloc {
 
 /// Seeds all discovered workspace `#[lang(..)]` entries into `res_map` without overwriting
 /// any `#[lang(..)]` item defined locally in the current file group.
-fn ws_seed_lang_items_with_ws(res_map: &mut ResolveMap, lang_pairs: &Vec<(String, DefId)>) with Alloc {
+pub fn ws_seed_lang_items_with_ws(res_map: &mut ResolveMap, lang_pairs: &Vec<(String, DefId)>) with Alloc {
     for i in 0usize..lang_pairs.len() {
         if !res_map.lang_items.contains_key(&lang_pairs[i].0) {
             let _ = res_map.lang_items.insert(lang_pairs[i].0.clone(), lang_pairs[i].1);
@@ -406,9 +413,25 @@ pub fn ws_populate_resolver_from_ws(
     }
 
     let sp = Span { file: FileId::from_raw(0u32), lo: 0u32, hi: 0u32 };
+    // Modules that a `pub use` names, by export id, and what each re-export stands for.
+    let reexports = ws_collect_reexport_aliases(ws);
+    let mut mod_items: HashMap<DefId, usize> = HashMap::new();
+    for i in 0usize..ws.exports.items.len() {
+        if ws.exports.items[i].kind == ExportKind::Module {
+            let _ = mod_items.insert(ws_export_def(ws.exports.items[i].def_id), i);
+        }
+    }
     for cidx in 0usize..nc {
         if !needed[cidx] {
             continue;
+        }
+        let mut mod_reexports: HashMap<DefId, usize> = HashMap::new();
+        if cidx < reexports.len() {
+            for r in 0usize..reexports[cidx].len() {
+                if let Option::Some(m) = mod_items.get(&reexports[cidx][r].1) {
+                    let _ = mod_reexports.insert(reexports[cidx][r].0, *m);
+                }
+            }
         }
         let dep_crate = &ws.crates[cidx];
         let ce = &ws.exports.crates[cidx];
@@ -418,6 +441,9 @@ pub fn ws_populate_resolver_from_ws(
         for ai in 0usize..dep_crate.aliases.len() {
             let aname = dep_crate.aliases[ai].as_str();
             resolver.register_extern_crate(aname, ce.crate_id);
+            if is_self_crate {
+                resolver.set_own_crate(aname);
+            }
             for mi in 0usize..ce.modules.len() {
                 resolver.register_extern_mod(aname, ce.modules[mi].mod_path.as_str());
             }
@@ -458,6 +484,26 @@ pub fn ws_populate_resolver_from_ws(
                 };
                 let iname = item.name.as_str();
                 let edef = ws_export_def(item.def_id);
+                if let Option::Some(m) = mod_reexports.get(&edef) {
+                    let target = &ws.exports.items[*m];
+                    let tk = target.def_id.krate;
+                    let full = ws_join_mod_path(target.mod_path.as_str(), target.name.as_str());
+                    for j in 0usize..nc {
+                        if ws.crates[j].crate_id != tk || ws.crates[j].aliases.len() == 0usize {
+                            continue;
+                        }
+                        let talias = ws.crates[j].aliases[0usize].as_str();
+                        resolver.register_extern_mod_alias(aname, mpath, iname, talias, full.as_str());
+                        if let Option::Some(pa) = &self_parent_alias {
+                            resolver.register_extern_mod_alias(aname, pa.as_str(), iname, talias, full.as_str());
+                        }
+                        if is_root_item {
+                            resolver.register_extern_mod_alias(aname, "", iname, talias, full.as_str());
+                        }
+                        break;
+                    }
+                    continue;
+                }
                 match item.kind {
                     ExportKind::ReExport => {
                         let e_ty = ScopeEntry {
@@ -849,7 +895,7 @@ fn ws_lookup_crate_export(
     cidx: usize,
     mod_path: &str,
     name: &str,
-) -> Option<&ExportedItem> with Alloc {
+) -> Option<&ExportedItem> from ws with Alloc {
     if name.is_empty() || cidx >= ws.exports.crates.len() {
         return Option::None;
     }
@@ -1076,9 +1122,9 @@ pub fn ws_collect_workspace_lang_items(
     (lang_map, lang_pairs)
 }
 
-struct WsAliasedUse {
-    segs: Vec<String>,
-    bound_name: String,
+pub struct WsAliasedUse {
+    pub segs: Vec<String>,
+    pub bound_name: String,
 }
 
 impl Drop for WsAliasedUse {
@@ -1089,7 +1135,7 @@ impl Drop for WsAliasedUse {
     }
 }
 
-fn ws_flatten_use_tree_aliased(
+pub fn ws_flatten_use_tree_aliased(
     src: &str,
     tree: &UseTree,
     prefix: &Vec<String>,
@@ -1283,7 +1329,7 @@ fn ws_collect_reexports_range(
 
 /// Collects resolved `pub use` re-export alias pairs `(reexport_def, canonical_target_def)`
 /// per crate in O(reexports), chasing transitive re-export chains up to 8 hops.
-fn ws_collect_reexport_aliases(ws: &LoadedWorkspace) -> Vec<Vec<(DefId, DefId)>> with Alloc + div {
+pub fn ws_collect_reexport_aliases(ws: &LoadedWorkspace) -> Vec<Vec<(DefId, DefId)>> with Alloc + div {
     let nc = ws.crates.len();
     let mut raw_edges: Vec<(usize, DefId, DefId)> = Vec::new();
     for cidx in 0usize..nc {
@@ -2030,7 +2076,7 @@ fn ws_prescan_collect_uses(
         let mkey = String::from_str(mod_path);
         if let Option::Some(midx_ref) = ws.exports.crates[cidx].mod_by_path.get(&mkey) {
             let m = &ws.exports.crates[cidx].modules[*midx_ref];
-            m.items.for_each(|nm, idx_ref| {
+            m.items.for_each(|nm, idx_ref: &usize| {
                 let it = &ws.exports.items[*idx_ref];
                 let cd = ext_type_env.canonical_def(ws_export_def(it.def_id));
                 let _ = name_map.insert(nm.clone(), cd);
@@ -2250,7 +2296,13 @@ fn ws_lower_prescan_ty(
             )?;
             Option::Some(ext_type_env.arena.alloc(TyKind::Ref {
                 is_mut: *is_mut,
-                is_static: label.is_some(),
+                is_static: match label {
+                    Option::Some(sp) => match src.get(sp.lo as usize, sp.hi as usize) {
+                        Option::Some(text) => text == "'static",
+                        Option::None => false,
+                    },
+                    Option::None => false,
+                },
                 fallback_lifetime: Option::None,
                 inner: inn,
             }))
@@ -2544,40 +2596,39 @@ fn ws_finish_crate_open_scope(
     }
 }
 
-fn ws_resolve_mod_path(res_map: &ResolveMap, mod_id: ModId) -> String with Alloc {
-    let mut parts: Vec<String> = Vec::new();
+/// The path under which the crate indexes module `mod_id` of the group starting at `group_lo`: that
+/// of the file holding it, then the inline modules down to it. The modules of the entry file's `mod`
+/// tree are not under the entry's own path.
+fn ws_def_mod_path(krate: &LoadedCrate, group_lo: usize, res_map: &ResolveMap, mod_id: ModId) -> String with Alloc {
+    let mut inline_names: Vec<String> = Vec::new();
     let mut cur = mod_id;
     let max_depth = res_map.mod_tree.nodes.len() + 1usize;
     for _ in 0usize..max_depth {
-        if cur == ModId::ROOT {
-            break;
-        }
         let idx = cur.index() as usize;
-        if idx >= res_map.mod_tree.nodes.len() {
-            break;
-        }
+        if cur == ModId::ROOT || idx >= res_map.mod_tree.nodes.len() { break; }
         let node = &res_map.mod_tree.nodes[idx];
-        parts.push(node.name.clone());
+        if !node.is_inline { break; }
+        inline_names.push(node.name.clone());
         match node.parent {
-            Option::Some(p) => {
-                if p == cur {
-                    break;
-                }
-                cur = p;
-            }
+            Option::Some(p) => { cur = p; }
             Option::None => break,
         }
     }
-    let mut out = String::new();
-    let mut i = parts.len();
+    let mut fi = group_lo;
+    let idx = cur.index() as usize;
+    if cur != ModId::ROOT && idx < res_map.mod_tree.nodes.len() {
+        let file = res_map.mod_tree.nodes[idx].file.index();
+        for k in group_lo..krate.files.len() {
+            if krate.files[k].file_id.index() == file { fi = k; break; }
+        }
+    }
+    let mut out = if fi < krate.files.len() { krate.files[fi].mod_path_str.clone() } else { String::new() };
+    let mut i = inline_names.len();
     while i > 0usize
         decreases i
     {
         i -= 1usize;
-        if !out.is_empty() {
-            out.push_str("::");
-        }
-        out.push_str(parts[i].as_str());
+        out = ws_join_mod_path(out.as_str(), inline_names[i].as_str());
     }
     out
 }
@@ -2601,17 +2652,9 @@ fn ws_build_group_def_remap(
     res_map.item_defs.for_each(|_, did| {
         let _ = top_item_defs.insert(*did, true);
     });
-    let base_mod = krate.files[group_lo].mod_path_str.as_str();
     for i in 0usize..res_map.defs.len() {
         let di = &res_map.defs[i];
-        let rel_mod = ws_resolve_mod_path(res_map, di.def_mod);
-        let full_mod = if base_mod.is_empty() {
-            rel_mod
-        } else if rel_mod.is_empty() {
-            String::from_str(base_mod)
-        } else {
-            ws_join_mod_path(base_mod, rel_mod.as_str())
-        };
+        let full_mod = ws_def_mod_path(krate, group_lo, res_map, di.def_mod);
         let mut target_opt: Option<DefId> = Option::None;
         if !di.name.is_empty() && top_item_defs.contains_key(&di.id) {
             if let Option::Some(exp) = ws_lookup_crate_export(ws, cidx, full_mod.as_str(), di.name.as_str()) {
@@ -2816,6 +2859,7 @@ fn ws_remap_effect_row_with_defs(
             EffectAtom::Div => atoms.push(EffectAtom::Div),
             EffectAtom::Trap => atoms.push(EffectAtom::Trap),
             EffectAtom::Infer(v) => atoms.push(EffectAtom::Infer(*v)),
+            EffectAtom::Written(n) => atoms.push(EffectAtom::Written(n.clone())),
         }
     }
     EffectRow { atoms }
@@ -2995,11 +3039,58 @@ fn ws_record_group_into_type_env(
         let k = table.assoc_ty_binding_keys[i];
         if let Option::Some(t) = table.assoc_ty_bindings.get(&k) {
             let mt = ws_remap_ty_with_defs(*t, &table.arena, &mut ext.arena, &mut cache, def_remap, 32u32);
-            let _ = ext.assoc_ty_bindings.insert(
-                (ws_remap_def(k.0, def_remap), ws_remap_def(k.1, def_remap), ws_remap_def(k.2, def_remap)),
-                mt,
-            );
+            let mk = (ws_remap_def(k.0, def_remap), ws_remap_def(k.1, def_remap), ws_remap_def(k.2, def_remap));
+            if !ext.assoc_ty_bindings.contains_key(&mk) {
+                ext.assoc_ty_binding_keys.push(mk);
+            }
+            let _ = ext.assoc_ty_bindings.insert(mk, mt);
         }
+    }
+    for i in 0usize..table.unbounded_fns.len() {
+        let _ = ext.unbounded_fns.insert(ws_remap_def(table.unbounded_fns[i], def_remap), true);
+    }
+    for i in 0usize..table.pending_binds.len() {
+        let pb = &table.pending_binds[i];
+        let mt = ws_remap_ty_with_defs(pb.ty, &table.arena, &mut ext.arena, &mut cache, def_remap, 32u32);
+        ext.pending_binds.push(PendingBind {
+            key: ws_remap_def(pb.key, def_remap),
+            own: ws_remap_def(pb.own, def_remap),
+            trait_ident: pb.trait_ident.clone(),
+            name: pb.name.clone(),
+            ty: mt,
+        });
+    }
+    for i in 0usize..table.pending_supers.len() {
+        let ps = &table.pending_supers[i];
+        let ty = ws_remap_ty_with_defs(ps.ty, &table.arena, &mut ext.arena, &mut cache, def_remap, 32u32);
+        let mut wheres: Vec<(TyId, String)> = Vec::with_capacity(ps.wheres.len());
+        for w in 0usize..ps.wheres.len() {
+            let t = ws_remap_ty_with_defs(ps.wheres[w].0, &table.arena, &mut ext.arena, &mut cache, def_remap, 32u32);
+            wheres.push((t, ps.wheres[w].1.clone()));
+        }
+        let mut caller: Vec<(u32, String)> = Vec::with_capacity(ps.caller.len());
+        for c in 0usize..ps.caller.len() { caller.push((ps.caller[c].0, ps.caller[c].1.clone())); }
+        let mut args: Option<Vec<TyId>> = Option::None;
+        if let Option::Some(a) = &ps.args {
+            let mut xs: Vec<TyId> = Vec::with_capacity(a.len());
+            for k in 0usize..a.len() { xs.push(ws_remap_ty_with_defs(a[k], &table.arena, &mut ext.arena, &mut cache, def_remap, 32u32)); }
+            args = Option::Some(xs);
+        }
+        let mut caller_args: Vec<(TyId, String, Vec<TyId>)> = Vec::with_capacity(ps.caller_args.len());
+        for c in 0usize..ps.caller_args.len() {
+            let t = ws_remap_ty_with_defs(ps.caller_args[c].0, &table.arena, &mut ext.arena, &mut cache, def_remap, 32u32);
+            let mut xs: Vec<TyId> = Vec::with_capacity(ps.caller_args[c].2.len());
+            for k in 0usize..ps.caller_args[c].2.len() {
+                xs.push(ws_remap_ty_with_defs(ps.caller_args[c].2[k], &table.arena, &mut ext.arena, &mut cache, def_remap, 32u32));
+            }
+            caller_args.push((t, ps.caller_args[c].1.clone(), xs));
+        }
+        let mut caller_eqs: Vec<(u32, String, TyId)> = Vec::with_capacity(ps.caller_eqs.len());
+        for c in 0usize..ps.caller_eqs.len() {
+            let t = ws_remap_ty_with_defs(ps.caller_eqs[c].2, &table.arena, &mut ext.arena, &mut cache, def_remap, 32u32);
+            caller_eqs.push((ps.caller_eqs[c].0, ps.caller_eqs[c].1.clone(), t));
+        }
+        ext.pending_supers.push(PendingSuper { ty, name: ps.name.clone(), span: ps.span, caller, wheres, args, caller_args, caller_eqs });
     }
     for i in 0usize..table.drop_impl_row_keys.len() {
         let d = table.drop_impl_row_keys[i];
@@ -3032,6 +3123,16 @@ fn ws_record_group_into_type_env(
         if let Option::Some(ft) = table.adt_named_fields.get(k) {
             let mft = ws_remap_ty_with_defs(*ft, &table.arena, &mut ext.arena, &mut cache, def_remap, 32u32);
             let _ = ext.adt_named_fields.insert((ws_remap_def(k.0, def_remap), k.1.clone()), mft);
+        }
+    }
+    for i in 0usize..table.struct_field_order_keys.len() {
+        let d = table.struct_field_order_keys[i];
+        if let Option::Some(order) = table.struct_field_order.get(&d) {
+            let md = ws_remap_def(d, def_remap);
+            if !ext.struct_field_order.contains_key(&md) {
+                ext.struct_field_order_keys.push(md);
+            }
+            let _ = ext.struct_field_order.insert(md, order.clone());
         }
     }
     for i in 0usize..table.adt_index_output_keys.len() {
@@ -3186,7 +3287,7 @@ fn ws_scan_group_items_for_copy(
                                 if ws_impl_has_cond_copy_bound(
                                     im.generics.as_slice(),
                                     im.where_preds.as_slice(),
-                                ) {
+                                ) || impl_self_fixes_args(im.self_ty, ast, res_map) {
                                     let _ = explicit_cond_copy.insert(*sd, true);
                                 } else {
                                     let _ = explicit_uncond_copy.insert(*sd, true);
@@ -3296,6 +3397,17 @@ fn ws_record_group_into_own_map(
         }
     }
 
+    let once = once_param_masks(files, ast, res_map, types, &*ext);
+    for i in 0usize..once.len() {
+        let (d, mask) = once[i];
+        let _ = ext.fn_once_args.insert(ws_remap_def(d, def_remap), mask);
+    }
+    let muts = mut_param_masks(types);
+    for i in 0usize..muts.len() {
+        let (d, mask) = muts[i];
+        let _ = ext.fn_mut_args.insert(ws_remap_def(d, def_remap), mask);
+    }
+
     loans.fn_sigs.for_each(|def, sig| {
         let cd = ws_remap_def(*def, def_remap);
         let mut cloned = sig.clone_sig();
@@ -3304,7 +3416,7 @@ fn ws_record_group_into_own_map(
     });
 }
 
-struct WsExternAssoc {
+pub struct WsExternAssoc {
     owner: DefId,
     name: String,
     kind: DefKind,
@@ -3414,6 +3526,18 @@ fn ws_record_group_assocs(
         }
     }
 
+    for i in 0usize..types.assoc_const_keys.len() {
+        let k = &types.assoc_const_keys[i];
+        if let Option::Some(cd) = types.assoc_consts.get(k) {
+            batch.push(WsExternAssoc {
+                owner: ws_remap_def(k.0, def_remap),
+                name: k.1.clone(),
+                kind: DefKind::AssocConst,
+                member_def: ws_remap_def(*cd, def_remap),
+            });
+        }
+    }
+
     for i in 0usize..batch.len() {
         let a = &batch[i];
         resolver.register_extern_assoc(a.owner, a.name.as_str(), a.kind, a.member_def);
@@ -3441,7 +3565,7 @@ fn ws_record_group_assocs(
 }
 
 /// Registers already-recorded associated members from all previously checked crates onto `resolver`.
-fn ws_register_all_extern_assocs(
+pub fn ws_register_all_extern_assocs(
     resolver: &mut Resolver,
     crate_assocs: &Vec<Vec<WsExternAssoc>>,
 ) with Alloc {
@@ -3504,6 +3628,23 @@ fn ws_bridge_reexports(
         };
         if let Option::Some(pv) = passing_opt {
             ext_own_map.register_fn_self_passing(src_def, pv);
+        }
+        let once_opt = match ext_own_map.fn_once_args.get(&canon) {
+            Option::Some(m) => Option::Some(*m),
+            Option::None => Option::None,
+        };
+        if let Option::Some(mask) = once_opt {
+            let _ = ext_own_map.fn_once_args.insert(src_def, mask);
+        }
+        let mut_opt = match ext_own_map.fn_mut_args.get(&canon) {
+            Option::Some(m) => Option::Some(*m),
+            Option::None => Option::None,
+        };
+        if let Option::Some(mask) = mut_opt {
+            let _ = ext_own_map.fn_mut_args.insert(src_def, mask);
+        }
+        if ext_own_map.fn_carried_only.contains_key(&canon) {
+            let _ = ext_own_map.fn_carried_only.insert(src_def, true);
         }
         if let Option::Some(sig) = ext_own_map.fn_loan_sigs.get(&canon) {
             let mut cloned = sig.clone_sig();
@@ -3690,6 +3831,12 @@ struct DiagCollector {
     filter_phase: String,
     filter_code: String,
     sample_limit: usize,
+    /// Every types, loans and borrow diagnostic of the crate named `unit` (see `ws_unit_library_error`).
+    unit_errors: Vec<WsUnitError>,
+    /// The call rows of the crate named `unit`, by the call's span.
+    unit_rows: WsUnitRows,
+    /// A certified dependency calls a function whose effects are not known.
+    unknown_deps: bool,
 }
 
 impl Drop for DiagCollector {
@@ -3703,8 +3850,10 @@ impl Drop for DiagCollector {
             filter_phase,
             filter_code,
             sample_limit: _,
+            unit_errors,
+            unit_rows,
         } = self;
-        let _ = (counts, keys, samples, filter_crate, filter_phase, filter_code);
+        let _ = (counts, keys, samples, filter_crate, filter_phase, filter_code, unit_errors, unit_rows);
     }
 }
 
@@ -3735,6 +3884,9 @@ impl DiagCollector {
             filter_phase: String::from_str(filter_phase),
             filter_code: String::from_str(filter_code),
             sample_limit,
+            unit_errors: Vec::new(),
+            unit_rows: WsUnitRows::new(),
+            unknown_deps: false,
         }
     }
 
@@ -4030,6 +4182,8 @@ fn ws_append_summary_line(
 fn ws_check_single_file(
     file_path: &str,
     collector: &mut DiagCollector,
+    target_x64: bool,
+    over_libs: bool,
 ) -> (String, u8) with Alloc + World + div {
     let t_all0 = ws_now_ns();
     let src_bytes = match fs_read(file_path) {
@@ -4058,6 +4212,7 @@ fn ws_check_single_file(
     let mut loan_errs: usize = 0usize;
     let mut brw_errs: usize = 0usize;
     let mut c8_errs: usize = 0usize;
+    let mut lib_error: Option<Result<Option<WsUnitError>, String>> = Option::None;
     let mut leaves: usize = 0usize;
 
     let mut resolve_us: u64 = 0u64;
@@ -4100,7 +4255,7 @@ fn ws_check_single_file(
             let pr: Result<AstFile, ParseErr> = handle {
                 let out = handle {
                     let mut parser = Parser::new(lex_out);
-                    parser.parse_source_file(&mut arena)
+                    parser.parse_source_file(&mut arena, src_bytes.as_slice())
                 } with {
                     Diag::report(d) => {
                         if d.severity == DiagSeverity::Error {
@@ -4150,15 +4305,17 @@ fn ws_check_single_file(
 
         let tr0 = ws_now_ns();
         let (prelude_tab, tactic_scope) = ws_build_prelude();
-        let cfg = CfgEnv {
-            target_arch: String::from_str("aarch64"),
-            target_os: String::from_str("macos"),
-            is_test: false,
-        };
-        let mut resolver = Resolver::new(CrateId::LOCAL, prelude_tab, tactic_scope, cfg);
+        let mut resolver = Resolver::new(CrateId::LOCAL, prelude_tab, tactic_scope);
         resolver.register_source(fid, src_str.clone());
         let mut tc = TypeChecker::new();
+        tc.orphan_home = Option::Some(CrateId::LOCAL);
         tc.register_source(fid, src_str.clone());
+        tc.unknowns_checked_elsewhere = crate::pcc_cli::pcc_library_root(file_path).is_some();
+        let mut assoc_effects: Vec<(String, String, Option<Vec<String>>)> = Vec::new();
+        ws_note_assoc_effects(&arena, fid, src_str.as_str(), &mut assoc_effects);
+        let mut renames: Vec<String> = Vec::new();
+        ws_note_renames(&arena, fid, src_str.as_str(), &mut renames);
+        tc.assoc_rows = ws_copy_assoc_effects(&assoc_effects, &renames);
         crate::pcc_cli::pcc_seed_standalone_extern_enums(
             file_path,
             src_str.as_str(),
@@ -4190,25 +4347,58 @@ fn ws_check_single_file(
         resolve_us = ws_now_ns().saturating_sub(tr0) / 1000u64;
 
         let tt0 = ws_now_ns();
-        let types = handle {
+        let mut types = handle {
             tc.check_crate(one_slice, &arena, &res_map)
         } with {
             Diag::report(d) => {
                 if d.severity == DiagSeverity::Error {
-                    ty_errs += 1usize;
+                    // What an `impl` must restate to be proven does not refuse an unproven build.
+                    let proof_only = d.code.as_str() == "trait-ensures" || d.code.as_str() == "trait-requires";
                     let line = ws_resolve_single_file_line("types", d.span, &starts);
-                    collector.record_with_loc(
-                        "types",
-                        krate_name.as_str(),
-                        file_path,
+                    collector.unit_errors.push(WsUnitError {
+                        code: d.code.clone(),
+                        msg: d.message.clone(),
                         line,
-                        d.code.as_str(),
-                        d.message.as_str(),
-                    );
+                        at: ws_diag_offset(&d),
+                        phase: String::from_str("types"),
+                    });
+                    if !proof_only {
+                        ty_errs += 1usize;
+                        collector.record_with_loc(
+                            "types",
+                            krate_name.as_str(),
+                            file_path,
+                            line,
+                            d.code.as_str(),
+                            d.message.as_str(),
+                        );
+                    }
                 }
                 resume
             }
         };
+        let method_errs = crate::pcc_cli::pcc_library_method_errors(file_path, &tc.unchecked_methods);
+        for mi in 0usize..method_errs.len() {
+            let (code, msg, sp) = &method_errs[mi];
+            ty_errs += 1usize;
+            let line = ws_line_from_starts(&starts, sp.lo);
+            collector.record_with_loc("types", krate_name.as_str(), file_path, line, code.as_str(), msg.as_str());
+        }
+        match crate::pcc_cli::pcc_missing_library_imports(file_path, src_str.as_str(), &arena, &one_slice[0usize]) {
+            Result::Ok(missing) => {
+                for mi in 0usize..missing.len() {
+                    res_errs += 1usize;
+                    let mut msg = String::from_str("unresolved import `");
+                    msg.push_str(missing[mi].as_str());
+                    msg.push_str("`");
+                    collector.record_with_loc("resolve", krate_name.as_str(), file_path, 0u32, "unknown-name", msg.as_str());
+                }
+            }
+            Result::Err(e) => {
+                res_errs += 1usize;
+                collector.record_with_loc("resolve", krate_name.as_str(), file_path, 0u32, "unknown-name", e.as_str());
+            }
+        }
         types_us = ws_now_ns().saturating_sub(tt0) / 1000u64;
 
         let tl0 = ws_now_ns();
@@ -4235,14 +4425,46 @@ fn ws_check_single_file(
         loans_us = ws_now_ns().saturating_sub(tl0) / 1000u64;
 
         let tb0 = ws_now_ns();
-        let mut bc = BorrowChecker::new();
+        // A value of an imported `Copy` type is copied, not moved. The check that
+        // `ws_unit_library_error` compares the workspace's with (`!over_libs`) does not know this:
+        // what it reports too is left to the caller's passes, which do.
+        let imports = if over_libs {
+            Option::Some(crate::pcc_cli::pcc_import_copy(
+                file_path,
+                src_str.as_str(),
+                &one_slice[0usize],
+                &arena,
+                &res_map,
+                &mut types,
+                tc.imported_copy.as_slice(),
+            ))
+        } else {
+            Option::None
+        };
+        let mut bc: BorrowChecker = BorrowChecker::new();
+        if crate::pcc_cli::pcc_library_root(file_path).is_some() {
+            bc.leave_libraries_to_their_check();
+        }
         let _brep = handle {
-            bc.check_crate(one_slice, &arena, &res_map, &types, &loans)
+            match &imports {
+                Option::Some(im) => {
+                    bc.know_copies(im.locals.as_slice());
+                    bc.check_crate_with_extern(one_slice, &arena, &res_map, &types, &loans, &im.ext)
+                }
+                Option::None => bc.check_crate(one_slice, &arena, &res_map, &types, &loans),
+            }
         } with {
             Diag::report(d) => {
                 if d.severity == DiagSeverity::Error {
                     brw_errs += 1usize;
                     let line = ws_resolve_single_file_line("borrow", d.span, &starts);
+                    collector.unit_errors.push(WsUnitError {
+                        code: d.code.clone(),
+                        msg: d.message.clone(),
+                        line,
+                        at: ws_diag_offset(&d),
+                        phase: String::from_str("borrow"),
+                    });
                     collector.record_with_loc(
                         "borrow",
                         krate_name.as_str(),
@@ -4256,6 +4478,21 @@ fn ws_check_single_file(
             }
         };
         borrow_us = ws_now_ns().saturating_sub(tb0) / 1000u64;
+
+        // Alone, a file does not say what the functions of `lang` and `std` do: the check over
+        // their sources does.
+        if over_libs && res_errs == 0usize && ty_errs == 0usize {
+            if let Option::Some(root) = crate::pcc_cli::pcc_library_root(file_path) {
+                let mut rows = WsUnitRows::new();
+                lib_error = Option::Some(ws_unit_library_error(file_path, root.as_str(), false, &mut rows));
+                ws_apply_call_rows(&rows, &arena, &mut types);
+            }
+        }
+
+        let mut effect_decls: Vec<(String, Option<Vec<String>>)> = Vec::new();
+        ws_note_effect_decls(&arena, fid, src_str.as_str(), &mut effect_decls);
+        ws_note_effect_names(&effect_decls, &mut types);
+        ws_note_assoc_names(&assoc_effects, &effect_decls, &mut types);
 
         let th0 = ws_now_ns();
         let mut hir = lower_crate_to_hir(
@@ -4298,6 +4535,38 @@ fn ws_check_single_file(
         check8_us = ws_now_ns().saturating_sub(tc80) / 1000u64;
     }
 
+    if over_libs && lex_errs == 0usize && parse_errs == 0usize && res_errs == 0usize && ty_errs == 0usize
+        && loan_errs == 0usize && brw_errs == 0usize && c8_errs == 0usize
+    {
+        // Without library sources nothing of `lang` or `std` passed the checks above.
+        if let Option::Some(found) = &lib_error {
+            match found {
+                Result::Ok(Option::None) => {}
+                Result::Ok(Option::Some(e)) => {
+                    if e.phase.as_str() == "types" {
+                        ty_errs += 1usize;
+                    } else if e.phase.as_str() == "loans" {
+                        loan_errs += 1usize;
+                    } else {
+                        brw_errs += 1usize;
+                    }
+                    collector.record_with_loc(
+                        e.phase.as_str(),
+                        krate_name.as_str(),
+                        file_path,
+                        e.line,
+                        e.code.as_str(),
+                        e.msg.as_str(),
+                    );
+                }
+                Result::Err(msg) => {
+                    brw_errs += 1usize;
+                    collector.record_with_loc("borrow", krate_name.as_str(), file_path, 0u32, "library-load", msg.as_str());
+                }
+            }
+        }
+    }
+
     let total_us = ws_now_ns().saturating_sub(t_all0) / 1000u64;
     let all_clean = lex_errs == 0usize
         && parse_errs == 0usize
@@ -4307,7 +4576,7 @@ fn ws_check_single_file(
         && brw_errs == 0usize
         && c8_errs == 0usize;
     let (status, verdict): (u8, &str) = if all_clean {
-        (0u8, "pass")
+        (0u8, "unverified")
     } else if lex_errs > 0usize || parse_errs > 0usize {
         (1u8, "parse_err")
     } else {
@@ -4367,6 +4636,310 @@ fn ws_check_single_file(
 
 // ---- Main Entrypoint (`tl.toml` Workspace or Standalone `.tl` File) ---------------------------------
 
+/// Resolver for crate `cidx`.  With `bind_mods`, the crate's modules are reachable by `crate::`
+/// paths as when the whole workspace is checked.  Also returns the crate's alias and the duplicate
+/// leaf module names, which `ws_bind_dup_leaves` binds for one file group at a time.
+pub fn ws_new_crate_resolver(
+    ws: &LoadedWorkspace,
+    cidx: usize,
+    crate_items: &Vec<Vec<usize>>,
+    bind_mods: bool,
+    mut prelude_tab: PreludeTable,
+    tactic_scope: TacticScope,
+) -> (Resolver, String, HashMap<String, Vec<(String, DefId)>>) with Alloc + div {
+    let krate = &ws.crates[cidx];
+    let (self_mod_bindings, dup_leaf_by_parent) = if bind_mods {
+        ws_register_self_crate_mod_prelude(ws, cidx, &mut prelude_tab)
+    } else {
+        (Vec::new(), HashMap::new())
+    };
+    let self_aname_str = if krate.aliases.len() > 0usize {
+        krate.aliases[0usize].clone()
+    } else {
+        krate.name.clone()
+    };
+    let mut resolver = Resolver::new(krate.crate_id, prelude_tab, tactic_scope);
+    ws_populate_resolver_from_ws(&mut resolver, ws, crate_items, cidx);
+    let sp_mod = Span { file: FileId::from_raw(0u32), lo: 0u32, hi: 0u32 };
+    for bi in 0usize..self_mod_bindings.len() {
+        let b = &self_mod_bindings[bi];
+        let entry = ScopeEntry {
+            res: Resolution::Def(DefKind::Mod, b.2),
+            vis: VisScope::Pub,
+            origin: BindingOrigin::LocalDecl,
+            span: sp_mod,
+        };
+        resolver.register_extern_binding_ns(
+            self_aname_str.as_str(),
+            b.0.as_str(),
+            Namespace::Type,
+            b.1.as_str(),
+            entry,
+        );
+    }
+    (resolver, self_aname_str, dup_leaf_by_parent)
+}
+
+/// Points duplicate sibling leaf module names at the siblings of the module `mod_path`.
+pub fn ws_bind_dup_leaves(
+    resolver: &mut Resolver,
+    self_alias: &str,
+    dup_leaves: &HashMap<String, Vec<(String, DefId)>>,
+    mod_path: &str,
+) with Alloc {
+    resolver.set_root_mod_path(mod_path);
+    let parent = ws_mod_path_parent(mod_path);
+    if parent.is_empty() {
+        return;
+    }
+    if let Option::Some(dlist) = dup_leaves.get(&parent) {
+        let sp_mod = Span { file: FileId::from_raw(0u32), lo: 0u32, hi: 0u32 };
+        for di in 0usize..dlist.len() {
+            let entry = ScopeEntry {
+                res: Resolution::Def(DefKind::Mod, dlist[di].1),
+                vis: VisScope::Pub,
+                origin: BindingOrigin::LocalDecl,
+                span: sp_mod,
+            };
+            resolver.register_extern_binding_ns(
+                self_alias,
+                parent.as_str(),
+                Namespace::Type,
+                dlist[di].0.as_str(),
+                entry,
+            );
+        }
+    }
+}
+
+/// Resolver for checking file `file_idx` of crate `cidx` on its own.
+pub fn ws_new_file_resolver(
+    ws: &LoadedWorkspace,
+    cidx: usize,
+    crate_items: &Vec<Vec<usize>>,
+    file_idx: usize,
+    prelude_tab: PreludeTable,
+    tactic_scope: TacticScope,
+) -> Resolver with Alloc + div {
+    let (mut resolver, self_alias, dup_leaves) =
+        ws_new_crate_resolver(ws, cidx, crate_items, true, prelude_tab, tactic_scope);
+    let krate = &ws.crates[cidx];
+    if file_idx < krate.files.len() {
+        ws_bind_dup_leaves(
+            &mut resolver,
+            self_alias.as_str(),
+            &dup_leaves,
+            krate.files[file_idx].mod_path_str.as_str(),
+        );
+    }
+    resolver
+}
+
+/// The prelude the workspace check uses, bound to the workspace's `#[lang]` items, and the lang
+/// items to seed with `ws_seed_lang_items_with_ws`.
+pub fn ws_workspace_prelude(ws: &LoadedWorkspace) -> (PreludeTable, TacticScope, Vec<(String, DefId)>) with Alloc + div {
+    let mut env = WorkspaceTypeEnv::new();
+    let mut own = ExternOwnershipMap::new();
+    let (lang_map, lang_pairs) = ws_collect_workspace_lang_items(ws, &mut env, &mut own);
+    let (prelude_tab, tactic_scope) = ws_build_prelude_with_lang(&lang_map);
+    (prelude_tab, tactic_scope, lang_pairs)
+}
+
+/// For checking file `file_idx` of crate `cidx` on its own: aliases its module-level items to the
+/// ids under which `ws_record_crate_decls` recorded them.
+pub fn ws_alias_module_items(
+    ws: &LoadedWorkspace,
+    cidx: usize,
+    file_idx: usize,
+    res_map: &ResolveMap,
+    ext_type_env: &WorkspaceTypeEnv,
+    tc: &mut TypeChecker,
+) with Alloc + div {
+    if cidx >= ws.crates.len() || file_idx >= ws.crates[cidx].files.len() {
+        return;
+    }
+    let krate = &ws.crates[cidx];
+    let mut next_synth_def: u32 = WS_SYNTH_DEF_BASE;
+    let remap = ws_build_group_def_remap(ws, cidx, krate, file_idx, res_map, &mut next_synth_def);
+    for di in 0usize..res_map.defs.len() {
+        let ldef = res_map.defs[di].id;
+        if let Option::Some(mapped) = remap.get(&ldef) {
+            if mapped.index >= WS_EXPORT_DEF_BASE {
+                tc.register_local_def_alias(ldef, ext_type_env.canonical_def(*mapped));
+            }
+        }
+    }
+}
+
+/// Where a function of the target crate is named, by the id its callers resolve it to.
+pub struct WsDefSite {
+    pub def: DefId,
+    pub file: FileId,
+    pub lo: u32,
+}
+
+impl Drop for WsDefSite {
+    effect E = Alloc;
+    fn drop(self) {
+        let WsDefSite { def, file, lo } = self;
+        let _ = (def, file, lo);
+    }
+}
+
+/// Front-end tables of the dependencies of crate `cidx` (and, with `include_target`, of `cidx`
+/// itself), built as the workspace check builds them, for tools that check files of crate `cidx`
+/// on their own: types, variants, fields and constant values are recorded into `ext_type_env`
+/// under the exported `DefId`s.  Returns the associated names (variants, methods, constants) to
+/// register on the resolver, the enums in `enum_defs`, and the target's functions in `def_sites`.
+pub fn ws_record_crate_decls(
+    ws: &LoadedWorkspace,
+    cidx: usize,
+    crate_items: &Vec<Vec<usize>>,
+    include_target: bool,
+    ext_type_env: &mut WorkspaceTypeEnv,
+    enum_defs: &mut Vec<DefId>,
+    def_sites: &mut Vec<WsDefSite>,
+) -> Vec<Vec<WsExternAssoc>> with Alloc + div {
+    let mut crate_assocs: Vec<Vec<WsExternAssoc>> = Vec::with_capacity(ws.crates.len());
+    for _ in 0usize..ws.crates.len() {
+        crate_assocs.push(Vec::new());
+    }
+    if cidx >= ws.crates.len() {
+        return crate_assocs;
+    }
+    let mut ext_own_map = ExternOwnershipMap::new();
+    let mut ext_open_map = ExternOpenMap::new();
+    let (ws_lang_map, ws_lang_pairs) = ws_collect_workspace_lang_items(ws, ext_type_env, &mut ext_own_map);
+    let crate_reexports = ws_collect_reexport_aliases(ws);
+    let crate_order = ws_compute_crate_topo_order(ws);
+    let mut owner_assocs: HashMap<DefId, Vec<(String, DefKind, DefId)>> = HashMap::new();
+    for ord_i in 0usize..crate_order.len() {
+        let ci = crate_order[ord_i];
+        if ci == cidx && !include_target {
+            break;
+        }
+        let krate = &ws.crates[ci];
+        if krate.name.as_str() == "std" {
+            ext_type_env.std_crate = Option::Some(krate.crate_id);
+        }
+        ws_bridge_reexports(
+            ci,
+            &crate_reexports[ci],
+            ext_type_env,
+            &mut ext_own_map,
+            &mut ext_open_map,
+            &owner_assocs,
+            &mut crate_assocs,
+        );
+        let mut tracked =
+            ws_prescan_crate_open_and_mods(ws, ci, ext_type_env, &mut ext_own_map, &mut ext_open_map);
+        ws_prescan_crate_type_aliases(ws, ci, &ws_lang_map, ext_type_env);
+        let nf = krate.files.len();
+        if nf > 0usize {
+            let mut ast_files: Vec<AstFile> = Vec::with_capacity(nf);
+            for fi in 0usize..nf {
+                ast_files.push(ws_clone_ast_file(&krate.files[fi].ast));
+            }
+            let explicit_cnt = ws_count_explicit_root_files(krate);
+            let (prelude_tab, tactic_scope) = ws_build_prelude_with_lang(&ws_lang_map);
+            let (mut resolver, self_alias, dup_leaves) = ws_new_crate_resolver(
+                ws,
+                ci,
+                crate_items,
+                explicit_cnt < nf,
+                prelude_tab,
+                tactic_scope,
+            );
+            ws_register_all_extern_assocs(&mut resolver, &crate_assocs);
+            for fi in 0usize..nf {
+                resolver.register_source(krate.files[fi].file_id, krate.files[fi].source.clone());
+            }
+            let group_order = ws_compute_group_topo_order(krate, explicit_cnt);
+            ext_type_env.pending_supers = Vec::new();
+            let mut next_synth_def: u32 = WS_SYNTH_DEF_BASE;
+            for gi in 0usize..group_order.len() {
+                let (group_lo, group_hi) = group_order[gi];
+                let group_slice = ast_files.as_slice().sub_slice(group_lo, group_hi);
+                ws_bind_dup_leaves(
+                    &mut resolver,
+                    self_alias.as_str(),
+                    &dup_leaves,
+                    krate.files[group_lo].mod_path_str.as_str(),
+                );
+                let mut res_map = handle {
+                    resolver.resolve_crate(group_slice, &krate.arena)
+                } with {
+                    Diag::report(_d) => { resume }
+                };
+                ws_seed_lang_items_with_ws(&mut res_map, &ws_lang_pairs);
+                let def_remap =
+                    ws_build_group_def_remap(ws, ci, krate, group_lo, &res_map, &mut next_synth_def);
+                let mut tc = TypeChecker::new();
+                tc.in_library = krate.name.as_str() == "std" || krate.name.as_str() == "lang";
+                tc.final_group = gi + 1usize == group_order.len();
+                if !tc.in_library { tc.orphan_home = Option::Some(krate.crate_id); }
+                for di in 0usize..res_map.defs.len() {
+                    let info = &res_map.defs[di];
+                    if let Option::Some(mapped) = def_remap.get(&info.id) {
+                        let canon = ext_type_env.canonical_def(*mapped);
+                        tc.register_local_def_alias(info.id, canon);
+                        if ci == cidx && info.kind == DefKind::Fn {
+                            def_sites.push(WsDefSite { def: canon, file: info.span.file, lo: info.span.lo });
+                        }
+                    }
+                }
+                for sfi in group_lo..group_hi {
+                    tc.register_source(krate.files[sfi].file_id, krate.files[sfi].source.clone());
+                }
+                let types = handle {
+                    tc.check_crate_with_env(group_slice, &krate.arena, &res_map, ext_type_env)
+                } with {
+                    Diag::report(_d) => { resume }
+                };
+                for vi in 0usize..types.enum_variant_keys.len() {
+                    let canon = ws_remap_def(types.enum_variant_keys[vi], &def_remap);
+                    let mut seen = false;
+                    for k in 0usize..enum_defs.len() {
+                        if enum_defs[k] == canon {
+                            seen = true;
+                            break;
+                        }
+                    }
+                    if !seen {
+                        enum_defs.push(canon);
+                    }
+                }
+                ws_record_group_into_type_env(ext_type_env, &res_map, &types, &def_remap);
+                ws_record_group_assocs(
+                    ci,
+                    &res_map,
+                    &types,
+                    &def_remap,
+                    &mut resolver,
+                    &mut ext_open_map,
+                    &mut tracked,
+                    &mut crate_assocs,
+                    &mut owner_assocs,
+                );
+            }
+        }
+        ws_finish_crate_open_scope(&mut ext_open_map, &tracked);
+        ws_bridge_reexports(
+            ci,
+            &crate_reexports[ci],
+            ext_type_env,
+            &mut ext_own_map,
+            &mut ext_open_map,
+            &owner_assocs,
+            &mut crate_assocs,
+        );
+        if ci == cidx {
+            break;
+        }
+    }
+    crate_assocs
+}
+
 /// Checks a `tl.toml` workspace (all loaded crates) or a standalone `.tl` file, returning formatted
 /// `WS_CRATE`, sorted descending `HIST`, filtered `SAMPLE`, and final `WS_CHECK` output + exit code.
 pub fn ws_check_entry(
@@ -4376,9 +4949,21 @@ pub fn ws_check_entry(
     filter_code: &str,
     sample_limit: usize,
 ) -> (String, u8) with Alloc + World + div {
+    ws_check_entry_for_target(manifest_path, filter_crate, filter_phase, filter_code, sample_limit, false)
+}
+
+/// `ws_check_entry` under the `#[cfg(..)]` environment of `--target`.
+pub fn ws_check_entry_for_target(
+    manifest_path: &str,
+    filter_crate: &str,
+    filter_phase: &str,
+    filter_code: &str,
+    sample_limit: usize,
+    target_x64: bool,
+) -> (String, u8) with Alloc + World + div {
     let mut collector = DiagCollector::new(filter_crate, filter_phase, filter_code, sample_limit);
     if !is_manifest_path(manifest_path) {
-        return ws_check_single_file(manifest_path, &mut collector);
+        return ws_check_single_file(manifest_path, &mut collector, target_x64, true);
     }
 
     let t_all0 = ws_now_ns();
@@ -4392,11 +4977,635 @@ pub fn ws_check_entry(
             return (s, 1u8);
         }
     };
+    ws_check_loaded(ws, manifest_path, &mut collector, t_all0, false, false)
+}
 
+/// The check of a `tl.toml` workspace that a certificate of its root crate stands on: every
+/// crate is checked, and calls whose effects are unknown are refused outside `lang` and `std`.
+pub fn ws_check_for_certification(manifest_path: &str, target_x64: bool) -> (String, u8) with Alloc + World + div {
+    let t_all0 = ws_now_ns();
+    let mut collector = DiagCollector::new("", "", "", 1usize);
+    let _ = target_x64;
+    let ws = match load_workspace(manifest_path) {
+        Result::Ok(w) => w,
+        Result::Err(err) => return (err, 1u8),
+    };
+    ws_check_loaded(ws, manifest_path, &mut collector, t_all0, false, true)
+}
+
+/// The bodies of the executable functions among `items`.
+fn ws_exec_bodies(items: IdRange<Item>, ast: &AstArena, depth: u32, out: &mut Vec<Span>) with Alloc
+    decreases depth
+{
+    if depth == 0u32 { return; }
+    for i in 0u32..items.len() {
+        let Option::Some(it) = ast.items.get(items.at(i)) else { continue; };
+        let mut bodies: Vec<BlockId> = Vec::new();
+        match &it.kind {
+            ItemKind::Fn(f) => {
+                if it.mods.ghost_span.is_none() {
+                    if let Option::Some(b) = f.body { bodies.push(b); }
+                }
+            }
+            ItemKind::Impl(im) => {
+                for mi in 0usize..im.members.len() {
+                    let m = &im.members[mi];
+                    if let ImplMemberKind::Fn(f) = &m.kind {
+                        if m.mods.ghost_span.is_none() {
+                            if let Option::Some(b) = f.body { bodies.push(b); }
+                        }
+                    }
+                }
+            }
+            ItemKind::Mod(md) => {
+                if let Option::Some(ib) = &md.inline_body {
+                    ws_exec_bodies(ib.items, ast, depth - 1u32, out);
+                }
+            }
+            _ => {}
+        }
+        for bi in 0usize..bodies.len() {
+            if let Option::Some(b) = ast.blocks.get(bodies[bi]) { out.push(b.span); }
+        }
+    }
+}
+
+/// A types, loans or borrow diagnostic of a standalone unit.
+pub struct WsUnitError {
+    pub code: String,
+    pub msg: String,
+    /// Zero when the diagnostic has no place in the unit.
+    pub line: u32,
+    /// `ws_diag_offset`.
+    pub at: u32,
+    pub phase: String,
+}
+
+/// A diagnostic's byte offset in its file, plus one; zero without a span.
+pub fn ws_diag_offset(d: &Diagnostic) -> u32 {
+    match &d.span {
+        Option::Some(sp) => sp.col,
+        Option::None => 0u32,
+    }
+}
+
+/// Adds the names the `use` tree renames to, which other imports may start with.
+fn ws_use_aliases(src: &str, tree: &UseTree, out: &mut HashMap<String, bool>) with Alloc + div {
+    match &tree.kind {
+        UseTreeKind::Alias { alias, .. } => { let _ = out.insert(ws_span_ident(src, *alias), true); }
+        UseTreeKind::Group(children) => for ci in 0usize..children.len() {
+            ws_use_aliases(src, &children[ci], out);
+        },
+        _ => {}
+    }
+}
+
+/// Whether the unit imports from a crate that the check over `lang` and `std` does not load, so
+/// that what it takes from there has no type. An import from something the file declares or
+/// imports, or from the prelude, takes nothing from another crate.
+fn ws_unit_imports_unloaded(krate: &LoadedCrate) -> bool with Alloc + div {
+    let lf = &krate.files[0usize];
+    let mut here: HashMap<String, bool> = HashMap::new();
+    let mut paths: Vec<Vec<String>> = Vec::new();
+    let no_prefix: Vec<String> = Vec::new();
+    let known: [&str; 14usize] = [
+        "lang", "std", "crate", "self", "super", "Copy", "Eq", "Clone", "Drop", "Option", "Result", "Seq",
+        "View", "Iterator",
+    ];
+    for k in 0usize..known.len() {
+        let _ = here.insert(String::from_str(known[k]), true);
+    }
+    for ii in 0u32..lf.ast.items.len() {
+        let Option::Some(it) = krate.arena.items.get(lf.ast.items.at(ii)) else { continue; };
+        let declared = match &it.kind {
+            ItemKind::Mod(m) => Option::Some(m.name),
+            ItemKind::Struct(s) => Option::Some(s.name),
+            ItemKind::Enum(e) => Option::Some(e.name),
+            ItemKind::TypeAlias(t) => Option::Some(t.name),
+            ItemKind::Trait(t) => Option::Some(t.name),
+            ItemKind::Effect(e) => Option::Some(e.name),
+            ItemKind::Use(ut) => {
+                ws_flatten_use_tree(lf.source.as_str(), ut, &no_prefix, &mut paths);
+                ws_use_aliases(lf.source.as_str(), ut, &mut here);
+                Option::None
+            }
+            _ => Option::None,
+        };
+        if let Option::Some(name) = declared {
+            let _ = here.insert(ws_decl_ident_str(lf.source.as_str(), name), true);
+        }
+    }
+    for pi in 0usize..paths.len() {
+        if paths[pi].len() >= 2usize {
+            let _ = here.insert(paths[pi][paths[pi].len() - 1usize].clone(), true);
+        }
+    }
+    for pi in 0usize..paths.len() {
+        if paths[pi].len() > 0usize && !here.contains_key(&paths[pi][0usize]) {
+            return true;
+        }
+    }
+    false
+}
+
+/// The first types, loans or borrow diagnostic that the workspace check of the standalone unit
+/// `file_path` over the `lang` and `std` of `lib_root` has and the check of the file alone does
+/// not: a file alone does not say what a library method returns or how it takes `self`.
+///
+/// Neither check loads the unit's other imports, so both may report moves of their `Copy` types.
+/// What the file alone reports is left to the caller's own borrow passes, which know those.
+pub fn ws_unit_library_error(file_path: &str, lib_root: &str, certifying: bool, rows: &mut WsUnitRows)
+    -> Result<Option<WsUnitError>, String> with Alloc + World + div
+{
+    let t_all0 = ws_now_ns();
+    let ws = load_standalone_workspace(file_path, lib_root)?;
+    let mut exec: Vec<Span> = Vec::new();
+    let mut unloaded_imports = false;
+    for ci in 0usize..ws.crates.len() {
+        let krate = &ws.crates[ci];
+        if krate.name.as_str() == "unit" && krate.files.len() > 0usize {
+            ws_exec_bodies(krate.files[0usize].ast.items, &krate.arena, 8u32, &mut exec);
+            unloaded_imports = ws_unit_imports_unloaded(krate);
+        }
+    }
+    let mut collector = DiagCollector::new("unit", "", "", 1usize);
+    let _ = ws_check_loaded(ws, file_path, &mut collector, t_all0, true, false);
+    for i in 0usize..collector.unit_rows.calls.len() {
+        let r = &collector.unit_rows.calls[i];
+        rows.calls.push((r.0, r.1, r.2.clone_row()));
+    }
+    for i in 0usize..collector.unit_rows.assoc.len() {
+        let r = &collector.unit_rows.assoc[i];
+        rows.assoc.push((r.0, r.1, r.2.clone_row()));
+    }
+    for i in 0usize..collector.unit_rows.assoc_names.len() {
+        rows.assoc_names.push(collector.unit_rows.assoc_names[i].clone());
+    }
+    for i in 0usize..collector.unit_rows.shared_effects.len() {
+        rows.shared_effects.push(collector.unit_rows.shared_effects[i].clone());
+    }
+    for i in 0usize..collector.unit_rows.absorbed.len() {
+        let r = &collector.unit_rows.absorbed[i];
+        let mut names: Vec<String> = Vec::new();
+        for k in 0usize..r.2.len() {
+            names.push(r.2[k].clone());
+        }
+        rows.absorbed.push((r.0, r.1, names));
+    }
+    let mut alone = DiagCollector::new("", "", "", 1usize);
+    if collector.unit_errors.len() > 0usize {
+        let _ = ws_check_single_file(file_path, &mut alone, false, false);
+    }
+    for i in 0usize..collector.unit_errors.len() {
+        let e = &collector.unit_errors[i];
+        // The check does not load the unit's other imports, so a type error outside executable
+        // code, or about a name, may be its own. An `impl` method that does not have its trait
+        // method's signature or `ensures`, or that declares effects its trait method does not (a
+        // library generic calls it on the trait's row alone), or a type that is wrongly `Copy`,
+        // is one wherever it is.
+        let for_proof = e.code.as_str() == "trait-ensures" || e.code.as_str() == "trait-requires";
+        if for_proof && !certifying { continue; }
+        // What the file takes from an import that is not loaded has no type here.
+        if unloaded_imports && (e.code.as_str() == "unknown-mutability" || e.code.as_str() == "for-item-unknown") { continue; }
+        let everywhere = e.code.as_str() == "trait-signature" || e.code.as_str() == "row-outgrows-boundary"
+            || e.code.as_str() == "copy-field" || e.code.as_str() == "copy-drop" || e.code.as_str() == "copy-linear"
+            || e.code.as_str() == "supertrait-unsatisfied" || e.code.as_str() == "unsupported-const-trait-param"
+            || e.code.as_str() == "ghost-linear-copy"
+            || e.code.as_str() == "orphan-impl" || e.code.as_str() == "impl-shadowed"
+            || e.code.as_str() == "drop-away-from-type" || e.code.as_str() == "method-not-for-type"
+            || e.code.as_str() == "ambiguous-method";
+        if e.phase.as_str() == "types" && !everywhere && !for_proof {
+            if e.code.as_str() == "unknown-name" { continue; }
+            let mut runs = false;
+            for k in 0usize..exec.len() {
+                if e.at > exec[k].lo && e.at <= exec[k].hi { runs = true; }
+            }
+            if !runs { continue; }
+        }
+        let mut known = false;
+        for j in 0usize..alone.unit_errors.len() {
+            let a = &alone.unit_errors[j];
+            if a.at == e.at && a.code.as_str() == e.code.as_str() && a.phase.as_str() == e.phase.as_str() {
+                known = true;
+            }
+        }
+        if !known {
+            return Result::Ok(Option::Some(WsUnitError {
+                code: e.code.clone(),
+                msg: e.msg.clone(),
+                line: e.line,
+                at: e.at,
+                phase: e.phase.clone(),
+            }));
+        }
+    }
+    // One in a library file has no entry, and refuses the unit as it refuses a workspace.
+    if collector.unit_errors.len() == 0usize {
+        for i in 0usize..collector.keys.len() {
+            let k = &collector.keys[i];
+            if k.phase.as_str() == "loans" || k.phase.as_str() == "borrow" {
+                return Result::Ok(Option::Some(WsUnitError {
+                    code: k.code.clone(),
+                    msg: String::from_str("in `lang` or `std`"),
+                    line: 0u32,
+                    at: 0u32,
+                    phase: k.phase.clone(),
+                }));
+            }
+        }
+    }
+    Result::Ok(Option::None)
+}
+
+/// Notes each `effect` declaration of `arena` named in file `file` (with source `src`): its name,
+/// and for an alias of plain paths the last segment of each member.
+fn ws_note_effect_decls(
+    arena: &AstArena,
+    file: FileId,
+    src: &str,
+    out: &mut Vec<(String, Option<Vec<String>>)>,
+) with Alloc {
+    let items = arena.items.as_slice();
+    for i in 0usize..items.len() {
+        match &items[i].kind {
+            ItemKind::Effect(e) => {
+                if let DeclIdent::Ident(sp) = e.name {
+                    if sp.file.index() == file.index() {
+                        out.push((ws_decl_ident_str(src, e.name), Option::None));
+                    }
+                }
+            }
+            ItemKind::EffectAlias(a) => {
+                if let DeclIdent::Ident(sp) = a.name {
+                    if sp.file.index() == file.index() {
+                        let mut members: Vec<String> = Vec::with_capacity(a.effects.len());
+                        let mut plain = true;
+                        for j in 0usize..a.effects.len() {
+                            if let EffectRefAst::Path(tp) = &a.effects[j] {
+                                if tp.segs.len() > 0usize {
+                                    if let PathSegKind::Ident(seg) = tp.segs[tp.segs.len() - 1usize].kind {
+                                        members.push(ws_span_ident(src, seg));
+                                        continue;
+                                    }
+                                }
+                            }
+                            plain = false;
+                        }
+                        let kept = if plain { Option::Some(members) } else { Option::None };
+                        out.push((ws_decl_ident_str(src, a.name), kept));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Gives `types` the aliases among `decls` whose name one declaration has, and the names two
+/// declarations share.
+fn ws_note_effect_names(decls: &Vec<(String, Option<Vec<String>>)>, types: &mut TypeTable) with Alloc {
+    let mut count: HashMap<String, u32> = HashMap::with_capacity(decls.len() * 2usize + 4usize);
+    for i in 0usize..decls.len() {
+        let n = match count.get(&decls[i].0) {
+            Option::Some(c) => *c,
+            Option::None => 0u32,
+        };
+        let _ = count.insert(decls[i].0.clone(), if n < 2u32 { n + 1u32 } else { n });
+    }
+    for i in 0usize..decls.len() {
+        let once = match count.get(&decls[i].0) {
+            Option::Some(c) => *c == 1u32,
+            Option::None => false,
+        };
+        if !once {
+            types.shared_effects.push(decls[i].0.clone());
+            continue;
+        }
+        if let Option::Some(members) = &decls[i].1 {
+            let mut ms: Vec<String> = Vec::with_capacity(members.len());
+            for j in 0usize..members.len() {
+                ms.push(members[j].clone());
+            }
+            types.effect_aliases.push((decls[i].0.clone(), ms));
+        }
+    }
+}
+
+/// Notes each `impl`'s `effect E = ..` of `arena` in file `file` as (self type, `E`, members);
+/// members that name an associated effect are `None`, as they depend on type arguments.
+fn ws_note_assoc_effects(
+    arena: &AstArena,
+    file: FileId,
+    src: &str,
+    out: &mut Vec<(String, String, Option<Vec<String>>)>,
+) with Alloc {
+    let items = arena.items.as_slice();
+    for i in 0usize..items.len() {
+        if items[i].span.file.index() != file.index() {
+            continue;
+        }
+        // An expansion may write `impl`s that are not listed here.
+        if let ItemKind::Comptime(_) | ItemKind::Splice(_) = &items[i].kind {
+            out.push((String::from_str("!expands"), String::new(), Option::None));
+        }
+        let ItemKind::Impl(im) = &items[i].kind else { continue; };
+        let mut self_ty = im.self_ty;
+        for _ in 0usize..4usize {
+            if let Option::Some(t) = arena.types.get(self_ty) {
+                if let TypeKind::Ref { inner, .. } = &t.kind { self_ty = *inner; }
+            }
+        }
+        let Option::Some(t) = arena.types.get(self_ty) else { continue; };
+        // The type as written; `*` where it may be any type.
+        let self_name = match &t.kind {
+            TypeKind::Path { path, .. } => {
+                if path.segs.len() == 0usize {
+                    continue;
+                }
+                let PathSegKind::Ident(nsp) = path.segs[path.segs.len() - 1usize].kind else { continue; };
+                let mut n = ws_span_ident(src, nsp);
+                for g in 0usize..im.generics.len() {
+                    if let GenericParamAst::Type { name, .. } = &im.generics[g] {
+                        if ws_span_ident(src, *name).as_str() == ws_span_ident(src, nsp).as_str() {
+                            n = String::from_str("*");
+                        }
+                    }
+                }
+                n
+            }
+            TypeKind::QualPath(_) => String::from_str("*"),
+            _ => continue,
+        };
+        for m in 0usize..im.members.len() {
+            let ImplMemberKind::AssocEffDef { name, effects, .. } = &im.members[m].kind else { continue; };
+            let mut members: Vec<String> = Vec::with_capacity(effects.len());
+            let mut plain = true;
+            for j in 0usize..effects.len() {
+                let EffectRefAst::Path(tp) = &effects[j] else {
+                    plain = false;
+                    continue;
+                };
+                let n = tp.segs.len();
+                if n == 0usize {
+                    continue;
+                }
+                let PathSegKind::Ident(lsp) = tp.segs[n - 1usize].kind else {
+                    plain = false;
+                    continue;
+                };
+                let last = ws_span_ident(src, lsp);
+                // Drop effects are not tracked.
+                if last.as_str() == "Drop" {
+                    continue;
+                }
+                let assoc = n >= 2usize && match tp.segs[0usize].kind {
+                    PathSegKind::SelfUpper(_) => true,
+                    PathSegKind::Ident(first) => {
+                        let head = ws_span_ident(src, first);
+                        let hb = head.as_bytes();
+                        hb.len() > 0usize && hb[0usize] >= b'A' && hb[0usize] <= b'Z'
+                    }
+                    _ => false,
+                };
+                if assoc {
+                    plain = false;
+                } else {
+                    members.push(last);
+                }
+            }
+            let kept = if plain { Option::Some(members) } else { Option::None };
+            out.push((self_name.clone(), ws_decl_ident_str(src, *name), kept));
+        }
+    }
+}
+
+fn ws_workspace_assoc_effects(ws: &LoadedWorkspace) -> (r: Vec<(String, String, Option<Vec<String>>)>) with Alloc {
+    let mut out: Vec<(String, String, Option<Vec<String>>)> = Vec::new();
+    for ci in 0usize..ws.crates.len() {
+        for fi in 0usize..ws.crates[ci].files.len() {
+            ws_note_assoc_effects(
+                &ws.crates[ci].arena,
+                ws.crates[ci].files[fi].file_id,
+                ws.crates[ci].files[fi].source.as_str(),
+                &mut out,
+            );
+        }
+    }
+    out
+}
+
+/// The names the `use .. as` of `tree` introduce.
+fn ws_note_use_renames(tree: &UseTree, src: &str, out: &mut Vec<String>, depth: u32) with Alloc
+    decreases depth
+{
+    if depth == 0u32 { return; }
+    match &tree.kind {
+        UseTreeKind::Alias { alias, .. } => out.push(ws_span_ident(src, *alias)),
+        UseTreeKind::Group(children) => {
+            for i in 0usize..children.len() {
+                ws_note_use_renames(&children[i], src, out, depth - 1u32);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The names that a `type` alias or a `use .. as` of `arena`'s file `file` introduces.
+fn ws_note_renames(arena: &AstArena, file: FileId, src: &str, out: &mut Vec<String>) with Alloc {
+    let items = arena.items.as_slice();
+    for i in 0usize..items.len() {
+        if items[i].span.file.index() != file.index() {
+            continue;
+        }
+        match &items[i].kind {
+            ItemKind::TypeAlias(t) => out.push(ws_decl_ident_str(src, t.name)),
+            ItemKind::Use(tree) => ws_note_use_renames(tree, src, out, 8u32),
+            _ => {}
+        }
+    }
+}
+
+fn ws_workspace_renames(ws: &LoadedWorkspace) -> (r: Vec<String>) with Alloc {
+    let mut out: Vec<String> = Vec::new();
+    for ci in 0usize..ws.crates.len() {
+        for fi in 0usize..ws.crates[ci].files.len() {
+            ws_note_renames(
+                &ws.crates[ci].arena,
+                ws.crates[ci].files[fi].file_id,
+                ws.crates[ci].files[fi].source.as_str(),
+                &mut out,
+            );
+        }
+    }
+    out
+}
+
+/// Gives `tc` what each `impl` of `ws` defines its associated effects as. Once `tc` has checked,
+/// `ws_note_workspace_effects` takes the result.
+pub fn ws_seed_assoc_rows(ws: &LoadedWorkspace, tc: &mut TypeChecker) -> (r: Vec<(String, String, Option<Vec<String>>)>) with Alloc {
+    let assoc = ws_workspace_assoc_effects(ws);
+    let renames = ws_workspace_renames(ws);
+    tc.assoc_rows = ws_copy_assoc_effects(&assoc, &renames);
+    assoc
+}
+
+/// A copy of `a` for the type checker. An `impl` written for a name in `renames` may be for any
+/// type, `*`.
+fn ws_copy_assoc_effects(a: &Vec<(String, String, Option<Vec<String>>)>, renames: &Vec<String>) -> (r: Vec<(String, String, Option<Vec<String>>)>) with Alloc {
+    let mut out: Vec<(String, String, Option<Vec<String>>)> = Vec::with_capacity(a.len());
+    for i in 0usize..a.len() {
+        let members = match &a[i].2 {
+            Option::Some(ms) => {
+                let mut c: Vec<String> = Vec::with_capacity(ms.len());
+                for j in 0usize..ms.len() {
+                    c.push(ms[j].clone());
+                }
+                Option::Some(c)
+            }
+            Option::None => Option::None,
+        };
+        let mut name = a[i].0.clone();
+        for k in 0usize..renames.len() {
+            if renames[k].as_str() == a[i].0.as_str() {
+                name = String::from_str("*");
+            }
+        }
+        out.push((name, a[i].1.clone(), members));
+    }
+    out
+}
+
+/// The names of `assoc` that no declaration of `decls` has.
+fn ws_note_assoc_names(
+    assoc: &Vec<(String, String, Option<Vec<String>>)>,
+    decls: &Vec<(String, Option<Vec<String>>)>,
+    types: &mut TypeTable,
+) with Alloc {
+    for i in 0usize..assoc.len() {
+        // `!expands` rows name no effect.
+        let mut declared = assoc[i].1.len() == 0usize;
+        for k in 0usize..decls.len() {
+            if decls[k].0.as_str() == assoc[i].1.as_str() {
+                declared = true;
+            }
+        }
+        for k in 0usize..types.assoc_names.len() {
+            if types.assoc_names[k].as_str() == assoc[i].1.as_str() {
+                declared = true;
+            }
+        }
+        if !declared {
+            types.assoc_names.push(assoc[i].1.clone());
+        }
+    }
+}
+
+/// Gives `types` the effect names every crate of `ws` declares.
+pub fn ws_note_workspace_effects(ws: &LoadedWorkspace, assoc: &Vec<(String, String, Option<Vec<String>>)>, types: &mut TypeTable) with Alloc {
+    let mut decls: Vec<(String, Option<Vec<String>>)> = Vec::new();
+    for ci in 0usize..ws.crates.len() {
+        for fi in 0usize..ws.crates[ci].files.len() {
+            ws_note_effect_decls(
+                &ws.crates[ci].arena,
+                ws.crates[ci].files[fi].file_id,
+                ws.crates[ci].files[fi].source.as_str(),
+                &mut decls,
+            );
+        }
+    }
+    ws_note_effect_names(&decls, types);
+    ws_note_assoc_names(assoc, &decls, types);
+}
+
+/// What the check over `lang` and `std` records of the unit's calls, by source span.
+pub struct WsUnitRows {
+    calls: Vec<(u32, u32, EffectRow)>,
+    assoc: Vec<(u32, u32, EffectRow)>,
+    assoc_names: Vec<String>,
+    /// Effect names both the unit and a library declare, or two libraries do.
+    shared_effects: Vec<String>,
+    /// Closures of the unit whose effects the callee handles.
+    absorbed: Vec<(u32, u32, Vec<String>)>,
+}
+
+impl WsUnitRows {
+    pub fn new() -> (r: WsUnitRows) with Alloc {
+        WsUnitRows {
+            calls: Vec::new(), assoc: Vec::new(), assoc_names: Vec::new(), shared_effects: Vec::new(),
+            absorbed: Vec::new(),
+        }
+    }
+}
+
+/// The rows of `rows` by the call of `ast` with the same span.
+fn ws_rows_by_call(rows: &Vec<(u32, u32, EffectRow)>, ast: &AstArena) -> HashMap<ExprId, EffectRow> with Alloc {
+    let mut by_span: HashMap<u64, usize> = HashMap::new();
+    for i in 0usize..rows.len() {
+        let _ = by_span.insert(((rows[i].0 as u64) << 32u64) | (rows[i].1 as u64), i);
+    }
+    let mut out: HashMap<ExprId, EffectRow> = HashMap::new();
+    for i in 0usize..ast.exprs.len() {
+        let e = &ast.exprs.as_slice()[i];
+        let is_call = match &e.kind {
+            // A path's row is that of the function it names.
+            ExprKind::Call { .. } | ExprKind::MethodCall { .. } | ExprKind::Path(_) => true,
+            _ => false,
+        };
+        if !is_call { continue; }
+        if let Option::Some(at) = by_span.get(&(((e.span.lo as u64) << 32u64) | (e.span.hi as u64))) {
+            let _ = out.insert(Id::from_raw(u32::truncate(i)), rows[*at].2.clone_row());
+        }
+    }
+    out
+}
+
+/// Gives each call of `ast` the row `rows` has for its span, and no other.
+pub fn ws_apply_call_rows(rows: &WsUnitRows, ast: &AstArena, table: &mut TypeTable) with Alloc {
+    table.call_rows = ws_rows_by_call(&rows.calls, ast);
+    table.assoc_call_rows = ws_rows_by_call(&rows.assoc, ast);
+    for i in 0usize..rows.assoc_names.len() {
+        table.assoc_names.push(rows.assoc_names[i].clone());
+    }
+    for i in 0usize..rows.shared_effects.len() {
+        table.shared_effects.push(rows.shared_effects[i].clone());
+    }
+    if rows.absorbed.len() == 0usize {
+        return;
+    }
+    let mut by_span: HashMap<u64, usize> = HashMap::new();
+    for i in 0usize..rows.absorbed.len() {
+        let _ = by_span.insert(((rows.absorbed[i].0 as u64) << 32u64) | (rows.absorbed[i].1 as u64), i);
+    }
+    for i in 0usize..ast.exprs.len() {
+        let e = &ast.exprs.as_slice()[i];
+        let ExprKind::Closure { .. } = &e.kind else { continue; };
+        if let Option::Some(at) = by_span.get(&(((e.span.lo as u64) << 32u64) | (e.span.hi as u64))) {
+            let mut names: Vec<String> = Vec::new();
+            for k in 0usize..rows.absorbed[*at].2.len() {
+                names.push(rows.absorbed[*at].2[k].clone());
+            }
+            let _ = table.absorbed.insert(Id::from_raw(u32::truncate(i)), names);
+        }
+    }
+}
+
+/// Checks the crates of `ws`. With `unit_only` the phases after the borrow check, which report
+/// nothing about ownership, are left out. With `certify` the verdict may certify the workspace, so
+/// a crate other than `lang` and `std` may call nothing whose effects are unknown.
+fn ws_check_loaded(
+    ws: LoadedWorkspace,
+    manifest_path: &str,
+    collector: &mut DiagCollector,
+    t_all0: u64,
+    unit_only: bool,
+    certify: bool,
+) -> (String, u8) with Alloc + World + div {
     let ws_xref = validate_workspace_cross_refs(&ws);
     let crate_items = ws_build_crate_item_index(&ws);
 
     let mut ext_type_env = WorkspaceTypeEnv::new();
+    // Variant and associated item names of every crate checked so far (and the current one).
+    let mut name_index = NameIndex::new();
     let mut ext_own_map = ExternOwnershipMap::new();
     let mut ext_open_map = ExternOpenMap::new();
     let (ws_lang_map, ws_lang_pairs) = ws_collect_workspace_lang_items(
@@ -4405,6 +5614,7 @@ pub fn ws_check_entry(
         &mut ext_own_map,
     );
     let crate_reexports = ws_collect_reexport_aliases(&ws);
+    let renames = ws_workspace_renames(&ws);
     let crate_order = ws_compute_crate_topo_order(&ws);
     let mut crate_assocs: Vec<Vec<WsExternAssoc>> = Vec::with_capacity(ws.crates.len());
     for _ in 0usize..ws.crates.len() {
@@ -4435,10 +5645,18 @@ pub fn ws_check_entry(
     if ws.total_parse_errors > 0usize {
         collector.bump_bucket("parse", "parse-error", ws.total_parse_errors);
     }
+    if let Option::Some(msg) = workspace_syntax_error(&ws) {
+        collector.push_sample("parse", ws.crates[ws.root_crate_idx].name.as_str(), manifest_path, 0u32, "syntax-error", msg.as_str());
+    }
 
+    let assoc_effects = ws_workspace_assoc_effects(&ws);
     for ord_i in 0usize..crate_order.len() {
         let cidx = crate_order[ord_i];
         let krate = &ws.crates[cidx];
+        // `std` comes before every crate that uses it.
+        if krate.name.as_str() == "std" {
+            ext_type_env.std_crate = Option::Some(krate.crate_id);
+        }
         let mut c_resolve_us: u64 = 0u64;
         let mut c_types_us: u64 = 0u64;
         let mut c_loans_us: u64 = 0u64;
@@ -4473,6 +5691,15 @@ pub fn ws_check_entry(
 
         if krate.files.len() > 0usize {
             let nf = krate.files.len();
+            {
+                let mut indexer = TypeChecker::new();
+                for fi in 0usize..nf {
+                    indexer.register_source(krate.files[fi].file_id, krate.files[fi].source.clone());
+                }
+                indexer.swap_name_index(&mut name_index);
+                indexer.index_names(&krate.arena);
+                indexer.swap_name_index(&mut name_index);
+            }
             let mut ast_files: Vec<AstFile> = Vec::with_capacity(nf);
             let mut file_id_to_idx: HashMap<u32, usize> = HashMap::with_capacity(nf * 2usize);
             let mut line_starts: Vec<Vec<u32>> = Vec::with_capacity(nf);
@@ -4495,12 +5722,7 @@ pub fn ws_check_entry(
             } else {
                 krate.name.clone()
             };
-            let cfg = CfgEnv {
-                target_arch: String::from_str("aarch64"),
-                target_os: String::from_str("macos"),
-                is_test: false,
-            };
-            let mut resolver = Resolver::new(krate.crate_id, prelude_tab, tactic_scope, cfg);
+            let mut resolver = Resolver::new(krate.crate_id, prelude_tab, tactic_scope);
             ws_populate_resolver_from_ws(&mut resolver, &ws, &crate_items, cidx);
             if self_mod_bindings.len() > 0usize {
                 let sp_mod = Span { file: FileId::from_raw(0u32), lo: 0u32, hi: 0u32 };
@@ -4528,6 +5750,7 @@ pub fn ws_check_entry(
             c_resolve_us += ws_now_ns().saturating_sub(t_res0) / 1000u64;
 
             let group_order = ws_compute_group_topo_order(krate, explicit_cnt);
+            ext_type_env.pending_supers = Vec::new();
             let mut next_synth_def: u32 = WS_SYNTH_DEF_BASE;
 
             for gi in 0usize..group_order.len() {
@@ -4558,6 +5781,8 @@ pub fn ws_check_entry(
                     }
                 }
 
+                resolver.set_root_mod_path(krate.files[group_lo].mod_path_str.as_str());
+
                 // 1. Resolve
                 let tr0 = ws_now_ns();
                 let mut res_map = handle {
@@ -4567,6 +5792,23 @@ pub fn ws_check_entry(
                         if d.severity == DiagSeverity::Error {
                             c_resolve_errs += 1usize;
                             collector.bump_bucket("resolve", d.code.as_str(), 1usize);
+                            if unit_only && krate.name.as_str() == "unit" {
+                                let (_, line) = ws_resolve_diag_loc(
+                                    "resolve",
+                                    d.span,
+                                    krate,
+                                    &file_id_to_idx,
+                                    &line_starts,
+                                    group_lo,
+                                );
+                                collector.unit_errors.push(WsUnitError {
+                                    code: d.code.clone(),
+                                    msg: d.message.clone(),
+                                    line,
+                                    at: ws_diag_offset(&d),
+                                    phase: String::from_str("resolve"),
+                                });
+                            }
                             if collector.wants_sample("resolve", krate.name.as_str(), d.code.as_str()) {
                                 let (fi, line) = ws_resolve_diag_loc(
                                     "resolve",
@@ -4603,6 +5845,10 @@ pub fn ws_check_entry(
                     &mut next_synth_def,
                 );
                 let mut tc = TypeChecker::new();
+                tc.assoc_rows = ws_copy_assoc_effects(&assoc_effects, &renames);
+                if krate.name.as_str() != "std" && krate.name.as_str() != "lang" {
+                    tc.orphan_home = Option::Some(krate.crate_id);
+                }
                 for di_i in 0usize..res_map.defs.len() {
                     let ldef = res_map.defs[di_i].id;
                     if let Option::Some(mapped) = def_remap.get(&ldef) {
@@ -4613,14 +5859,39 @@ pub fn ws_check_entry(
                 for sfi in group_lo..group_hi {
                     tc.register_source(krate.files[sfi].file_id, krate.files[sfi].source.clone());
                 }
-                let types = handle {
+                tc.swap_name_index(&mut name_index);
+                tc.in_library = krate.name.as_str() == "std" || krate.name.as_str() == "lang";
+                tc.final_group = gi + 1usize == group_order.len();
+                if !tc.in_library { tc.orphan_home = Option::Some(krate.crate_id); }
+                let mut types = handle {
                     tc.check_crate_with_env(group_slice, &krate.arena, &res_map, &ext_type_env)
                 } with {
                     Diag::report(d) => {
+                        // What an `impl` must restate to be proven does not refuse an unproven build.
+                        let proof_only = d.code.as_str() == "trait-ensures" || d.code.as_str() == "trait-requires";
                         if d.severity == DiagSeverity::Error {
-                            c_type_errs += 1usize;
-                            collector.bump_bucket("types", d.code.as_str(), 1usize);
-                            if collector.wants_sample("types", krate.name.as_str(), d.code.as_str()) {
+                            if !proof_only {
+                                c_type_errs += 1usize;
+                                collector.bump_bucket("types", d.code.as_str(), 1usize);
+                            }
+                            if unit_only && krate.name.as_str() == "unit" {
+                                let (_, line) = ws_resolve_diag_loc(
+                                    "types",
+                                    d.span,
+                                    krate,
+                                    &file_id_to_idx,
+                                    &line_starts,
+                                    group_lo,
+                                );
+                                collector.unit_errors.push(WsUnitError {
+                                    code: d.code.clone(),
+                                    msg: d.message.clone(),
+                                    line,
+                                    at: ws_diag_offset(&d),
+                                    phase: String::from_str("types"),
+                                });
+                            }
+                            if !proof_only && collector.wants_sample("types", krate.name.as_str(), d.code.as_str()) {
                                 let (fi, line) = ws_resolve_diag_loc(
                                     "types",
                                     d.span,
@@ -4642,7 +5913,36 @@ pub fn ws_check_entry(
                         resume
                     }
                 };
+                tc.swap_name_index(&mut name_index);
                 c_types_us += ws_now_ns().saturating_sub(tt0) / 1000u64;
+                ws_note_workspace_effects(&ws, &assoc_effects, &mut types);
+                if unit_only && krate.name.as_str() == "unit" {
+                    types.call_rows.for_each(|eid, row| {
+                        if let Option::Some(e) = krate.arena.exprs.get(*eid) {
+                            collector.unit_rows.calls.push((e.span.lo, e.span.hi, row.clone_row()));
+                        }
+                    });
+                    types.assoc_call_rows.for_each(|eid, row| {
+                        if let Option::Some(e) = krate.arena.exprs.get(*eid) {
+                            collector.unit_rows.assoc.push((e.span.lo, e.span.hi, row.clone_row()));
+                        }
+                    });
+                    for i in 0usize..types.assoc_names.len() {
+                        collector.unit_rows.assoc_names.push(types.assoc_names[i].clone());
+                    }
+                    for i in 0usize..types.shared_effects.len() {
+                        collector.unit_rows.shared_effects.push(types.shared_effects[i].clone());
+                    }
+                    types.absorbed.for_each(|eid, names| {
+                        if let Option::Some(e) = krate.arena.exprs.get(*eid) {
+                            let mut own: Vec<String> = Vec::new();
+                            for k in 0usize..names.len() {
+                                own.push(names[k].clone());
+                            }
+                            collector.unit_rows.absorbed.push((e.span.lo, e.span.hi, own));
+                        }
+                    });
+                }
 
                 // 3. Loans (with O(1) shared `ExternOwnershipMap`)
                 let tl0 = ws_now_ns();
@@ -4654,6 +5954,23 @@ pub fn ws_check_entry(
                         if d.severity == DiagSeverity::Error {
                             c_loan_errs += 1usize;
                             collector.bump_bucket("loans", d.code.as_str(), 1usize);
+                            if unit_only && krate.name.as_str() == "unit" {
+                                let (_, line) = ws_resolve_diag_loc(
+                                    "loans",
+                                    d.span,
+                                    krate,
+                                    &file_id_to_idx,
+                                    &line_starts,
+                                    group_lo,
+                                );
+                                collector.unit_errors.push(WsUnitError {
+                                    code: d.code.clone(),
+                                    msg: d.message.clone(),
+                                    line,
+                                    at: ws_diag_offset(&d),
+                                    phase: String::from_str("loans"),
+                                });
+                            }
                             if collector.wants_sample("loans", krate.name.as_str(), d.code.as_str()) {
                                 let (fi, line) = ws_resolve_diag_loc(
                                     "loans",
@@ -4680,7 +5997,7 @@ pub fn ws_check_entry(
 
                 // 4. Borrow Check (with O(1) shared `ExternOwnershipMap`)
                 let tb0 = ws_now_ns();
-                let mut bc = BorrowChecker::new();
+                let mut bc: BorrowChecker = BorrowChecker::new();
                 let _brep = handle {
                     bc.check_crate_with_extern(
                         group_slice,
@@ -4695,6 +6012,23 @@ pub fn ws_check_entry(
                         if d.severity == DiagSeverity::Error {
                             c_borrow_errs += 1usize;
                             collector.bump_bucket("borrow", d.code.as_str(), 1usize);
+                            if unit_only && krate.name.as_str() == "unit" {
+                                let (_, line) = ws_resolve_diag_loc(
+                                    "borrow",
+                                    d.span,
+                                    krate,
+                                    &file_id_to_idx,
+                                    &line_starts,
+                                    group_lo,
+                                );
+                                collector.unit_errors.push(WsUnitError {
+                                    code: d.code.clone(),
+                                    msg: d.message.clone(),
+                                    line,
+                                    at: ws_diag_offset(&d),
+                                    phase: String::from_str("borrow"),
+                                });
+                            }
                             if collector.wants_sample("borrow", krate.name.as_str(), d.code.as_str()) {
                                 let (fi, line) = ws_resolve_diag_loc(
                                     "borrow",
@@ -4720,7 +6054,8 @@ pub fn ws_check_entry(
                 c_borrow_us += ws_now_ns().saturating_sub(tb0) / 1000u64;
 
                 // 5. Per-file HIR lowering (with O(1) `ExternOpenMap`) + Check8
-                for fi in group_lo..group_hi {
+                let hir_hi = if unit_only { group_lo } else { group_hi };
+                for fi in group_lo..hir_hi {
                     let one_slice = ast_files.as_slice().sub_slice(fi, fi + 1usize);
                     let lf_bytes = krate.files[fi].source.as_bytes();
                     let lf_digest = Digest::ZERO;
@@ -4736,6 +6071,13 @@ pub fn ws_check_entry(
                         &types,
                         &ext_open_map,
                     );
+                    hir.certifying = certify && krate.name.as_str() != "std" && krate.name.as_str() != "lang";
+                    // A call whose effects are not known makes the proof `unproved`, after any other
+                    // refusal.
+                    hir.defer_unknown = certify;
+                    if hir.certifying && cidx != ws.root_crate_idx && hir.unknown_callees.len() > 0usize {
+                        collector.unknown_deps = true;
+                    }
                     c_hir_us += ws_now_ns().saturating_sub(th0) / 1000u64;
 
                     let tc80 = ws_now_ns();
@@ -4874,7 +6216,7 @@ pub fn ws_check_entry(
         && total_check8_errs == 0usize;
 
     let (status, verdict): (u8, &str) = if all_clean {
-        (0u8, "pass")
+        (0u8, "unverified")
     } else if ws.total_lex_errors > 0usize || ws.total_parse_errors > 0usize {
         (1u8, "parse_err")
     } else {
@@ -4920,5 +6262,7 @@ pub fn ws_check_entry(
         total_check8_errs,
         total_leaves,
     );
+    // Nothing wrong but calls whose effects are not known: the proof is refused, not the check.
+    let status = if certify && status == 0u8 && collector.unknown_deps { 5u8 } else { status };
     (out, status)
 }

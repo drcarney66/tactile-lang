@@ -22,14 +22,14 @@ use crate::parse::{
     ArmBody, AssertBy, AstArena, AstFile, AttrArgAst, AttrAst, AttrId, BlockId, BoundAst, CallJ,
     ClauseId, ClauseKind, ClosureBody, ConstArgAst, DeclIdent, EffectMemberKind, EffectRefAst,
     ExprId, ExprKind, ExprPathOrQual, FieldDeclAst, FieldInitAst, FieldPatAst, FnItem, FnTail,
-    GenericArgAst, GenericParamAst, GhostBy, ImplItem, ImplMemberKind, ItemId, ItemKind, JArgAst,
+    GenericArgAst, GenericParamAst, GhostBy, ImplItem, ImplMemberKind, Item, ItemId, ItemKind, JArgAst,
     LawBody, LawItem, LitAst, MatchArm, OpenAst, ParamsAst, PatElem, PatId, PatKind, PathSegKind,
-    QualPathAst, QuantBinder, QuotePayload, RangeEndAst, RetTypeAst, RowAst, StmtId, StmtKind,
+    QualPathAst, QuantBinder, QuotePayload, RangeEndAst, RetTypeAst, RowAst, StmtId, StmtKind, UnOp,
     StructBodyAst, StructItem, TraitItem, TraitMemberKind, TypeId, TypeKind, TypePathAst, UsePath,
     UseTree, UseTreeKind, VisAst, WherePredAst,
 };
 use derive::copy::derive;
-use door::types::{DiagSeverity, Diagnostic};
+use door::types::{DiagSeverity, Diagnostic, SourceSpan};
 use ir::pass::Diag;
 use lang::bool::bool;
 use lang::cmp::{Eq, Ord};
@@ -47,6 +47,7 @@ use std::alloc::string::String;
 use std::alloc::vec::Vec;
 use std::clone::Clone;
 use std::hash::{Hash, Hasher};
+use std::tools::blake3::Digest;
 use tactics_api::attrs::simp;
 
 // ---- Constants --------------------------------------------------------------------------------------
@@ -364,6 +365,158 @@ pub open(pub) fn is_binding_builtin_attr(attr: BuiltinAttr) -> bool {
     }
 }
 
+// ---- Attributes Nothing Reads -----------------------------------------------------------------------
+// An attribute that is silently ignored drops whatever it was written to say, so each one is
+// refused unless its name is known and something reads it where it is written, with its arguments.
+
+/// The kind of thing an attribute is written on.
+#[derive(Copy, Eq)]
+enum SiteKind {
+    Inner,
+    Fn,
+    AsmFn,
+    Law,
+    Struct,
+    Enum,
+    TypeAlias,
+    Trait,
+    Impl,
+    Effect,
+    EffectAlias,
+    Const,
+    Other,
+}
+
+#[derive(Copy, Eq)]
+struct AttrSite {
+    kind: SiteKind,
+    /// A `trait`, `impl` or `effect` member.
+    member: bool,
+    is_ghost: bool,
+    body: bool,
+}
+
+fn attr_site(kind: SiteKind, member: bool, is_ghost: bool, body: bool) -> AttrSite {
+    AttrSite { kind, member, is_ghost, body }
+}
+
+fn item_site(it: &crate::parse::Item) -> AttrSite {
+    let is_ghost = it.mods.ghost_span.is_some();
+    let (kind, body) = match &it.kind {
+        ItemKind::Fn(f) => (SiteKind::Fn, f.body.is_some()),
+        ItemKind::AsmFn(_) => (SiteKind::AsmFn, true),
+        ItemKind::Law(_) => (SiteKind::Law, true),
+        ItemKind::Struct(_) => (SiteKind::Struct, false),
+        ItemKind::Enum(_) => (SiteKind::Enum, false),
+        ItemKind::TypeAlias(_) => (SiteKind::TypeAlias, false),
+        ItemKind::Trait(_) => (SiteKind::Trait, false),
+        ItemKind::Impl(_) => (SiteKind::Impl, false),
+        ItemKind::Effect(_) => (SiteKind::Effect, false),
+        ItemKind::EffectAlias(_) => (SiteKind::EffectAlias, false),
+        ItemKind::Const(_) => (SiteKind::Const, false),
+        _ => (SiteKind::Other, false),
+    };
+    attr_site(kind, false, is_ghost, body)
+}
+
+/// Attributes the shipped libraries declare.  A file checked on its own does not load them.
+fn is_library_attr(name: &[u8]) -> bool {
+    match name {
+        b"test" | b"doc" | b"inline" | b"cold" | b"must_use" | b"dispatch_by" | b"repr" | b"simp"
+        | b"ext" | b"elim" | b"auto" | b"rule" | b"derive" | b"deriver" | b"quote_of" | b"lint"
+        | b"metric" | b"allow" | b"warn" | b"deny" | b"oracle" | b"run" => true,
+        _ => false,
+    }
+}
+
+/// Refuses `ghost` and `linear` where nothing reads them: `ghost` on `mod` or `use`, and `linear`
+/// on anything but a type.
+fn refuse_ignored_modifiers(it: &Item) with Diag + Alloc {
+    let import = match &it.kind {
+        ItemKind::Mod(_) | ItemKind::Use(_) => true,
+        _ => false,
+    };
+    let ty = match &it.kind {
+        ItemKind::Struct(_) | ItemKind::Enum(_) | ItemKind::TypeAlias(_) => true,
+        _ => false,
+    };
+    if import {
+        if let Option::Some(sp) = it.mods.ghost_span {
+            emit_resolve_error_at("misplaced-modifier", "nothing reads `ghost` here", sp);
+        }
+    }
+    if !ty {
+        if let Option::Some(sp) = it.mods.linear_span {
+            emit_resolve_error_at("misplaced-modifier", "nothing reads `linear` here", sp);
+        }
+    }
+}
+
+/// Traits `#[derive(..)]` implements itself; any other name must be a library deriver.
+fn is_builtin_derive(name: &[u8]) -> bool {
+    match name {
+        b"Eq" | b"Ord" | b"Clone" | b"Copy" | b"Hash" | b"Default" | b"Debug" => true,
+        _ => false,
+    }
+}
+
+/// Words of the contract clauses: a contract written as an attribute would be dropped.
+fn is_clause_word(name: &[u8]) -> bool {
+    match name {
+        b"requires" | b"ensures" | b"invariant" | b"decreases" | b"ok_if" | b"exits" | b"returns"
+        | b"recommends" | b"assert" | b"assume" => true,
+        _ => false,
+    }
+}
+
+/// Whether anything reads the attribute `name` (built-in or library) written at `site`.
+fn attr_read_at(name: &[u8], site: AttrSite) -> bool {
+    let k = site.kind;
+    if k == SiteKind::Inner {
+        return match name {
+            b"oracle" | b"run" | b"auto" | b"allow" | b"warn" | b"deny" => true,
+            _ => false,
+        };
+    }
+    let func = k == SiteKind::Fn;
+    let ty = k == SiteKind::Struct || k == SiteKind::Enum || k == SiteKind::TypeAlias;
+    if site.member {
+        match name {
+            b"attribute" | b"dict" | b"tactic" | b"target" | b"derive" | b"repr" | b"quote_of"
+            | b"dispatch_by" => return false,
+            _ => {}
+        }
+    }
+    match name {
+        b"prim" => (func && !site.body) || k == SiteKind::TypeAlias,
+        b"kernel" => k == SiteKind::Law || (func && (!site.body || site.is_ghost))
+            || (site.is_ghost && (ty || k == SiteKind::Trait || k == SiteKind::Const)),
+        b"ext_op" => func && !site.body && !site.is_ghost,
+        // Every item kind `collect_declarations` records a key for, and `fn` members.
+        b"lang" => func || ty || match k {
+            SiteKind::AsmFn | SiteKind::Law | SiteKind::Trait | SiteKind::Effect | SiteKind::EffectAlias
+            | SiteKind::Const => true,
+            _ => false,
+        },
+        b"ffi" => func || k == SiteKind::AsmFn,
+        // The back ends replace the body with the system call.
+        b"syscall" => func && !site.is_ghost && !site.body,
+        b"target" => k == SiteKind::AsmFn,
+        b"attribute" => func || k == SiteKind::Struct,
+        b"dict" | b"tactic" | b"test" | b"cold" | b"inline" | b"lint" | b"metric" | b"deriver" => func,
+        // The parser applies `cfg`, or refuses it.
+        b"cfg" | b"doc" | b"allow" | b"warn" | b"deny" => true,
+        b"must_use" => func || ty,
+        b"dispatch_by" => k == SiteKind::Effect,
+        b"repr" | b"quote_of" => k == SiteKind::Struct || k == SiteKind::Enum,
+        b"derive" => k == SiteKind::Struct || k == SiteKind::Enum || k == SiteKind::Effect,
+        b"simp" | b"ext" | b"elim" | b"rule" => k == SiteKind::Law,
+        b"auto" | b"oracle" | b"run" => false,
+        // Declared by the program: its expander sees items.
+        _ => !site.member && k != SiteKind::Other,
+    }
+}
+
 /// Whether `#[lang(key)]` belongs to L5 `door`'s six tactic keys:
 /// `goal`, `hint`, `term`, `tac`, `tac_result`, `prover`.
 pub open(pub) fn is_door_lang_key(key: &[u8]) -> bool {
@@ -395,6 +548,7 @@ pub enum AddsKind {
 // ---- Rust-Style Module Tree -------------------------------------------------------------------------
 
 /// Single module node in a crate's `ModTree`.
+#[derive(Clone)]
 pub struct ModNode {
     /// Module identifier.
     pub id: ModId,
@@ -415,6 +569,7 @@ pub struct ModNode {
 }
 
 /// Module tree of one crate following Rust's single-layout rule (`m.tl` + `m/`, never `m/mod.tl`).
+#[derive(Clone)]
 pub struct ModTree {
     /// Owning crate identifier.
     pub krate: CrateId,
@@ -827,16 +982,6 @@ pub struct TacticScope {
     pub public_tactics: HashMap<String, DefId>,
 }
 
-/// Active `#[cfg(..)]` target environment.
-pub struct CfgEnv {
-    /// Target architecture (`"aarch64"`, `"x86_64"`).
-    pub target_arch: String,
-    /// Target OS (`"linux"`, `"macos"`).
-    pub target_os: String,
-    /// Whether test configuration `#[cfg(test)]` is active.
-    pub is_test: bool,
-}
-
 /// Kind of lexical rib pushed during body, clause, and pattern resolution.
 #[derive(Copy, Eq)]
 pub enum RibKind {
@@ -894,6 +1039,8 @@ pub struct ResolveMap {
     pub expr_res: HashMap<ExprId, Resolution>,
     /// Type-site path resolutions.
     pub type_res: HashMap<TypeId, Resolution>,
+    /// Reference types written `&'static`; any other lifetime label borrows.
+    pub static_refs: HashMap<TypeId, bool>,
     /// Pattern-site binding/path/variant resolutions.
     pub pat_res: HashMap<PatId, Resolution>,
     /// Attribute resolutions (built-in or library `Attribute`/expander).
@@ -904,6 +1051,31 @@ pub struct ResolveMap {
     pub prelude_shadows: Vec<PreludeShadowWarning>,
     /// `#[lang("..")]` key -> `DefId` lookup index.
     pub lang_items: HashMap<String, DefId>,
+    /// Local named by a shorthand struct-literal field (`S { x }`), or bound by a shorthand struct
+    /// pattern field, keyed by the name's span.
+    pub shorthand_res: HashMap<(u32, u32, u32), LocalId>,
+    /// The operation each handler arm names, by the span of its path.
+    pub arm_ops: HashMap<(u32, u32, u32), DefId>,
+    /// The trait each bound's path names, by its span; `None` where two differ.
+    pub bound_res: HashMap<(u32, u32, u32), Option<DefId>>,
+    /// Functions of a later `impl` named by a path. They stay unresolved in `expr_res` (the front
+    /// end treats forward references by name); arity checking reads them here.
+    pub late_fn_res: HashMap<ExprId, Resolution>,
+    /// Value paths whose first segment names nothing: calling one is an error.
+    pub unknown_roots: HashMap<ExprId, bool>,
+    /// Value paths whose first segment is a generic parameter in scope. Nothing outside the generic
+    /// may be looked up by their names, whatever else is so called.
+    pub generic_heads: HashMap<ExprId, bool>,
+    /// Unresolved value paths with every segment in lower case: a `fn` of another unit, not a
+    /// constructor or an effect operation.
+    pub external_fns: HashMap<ExprId, bool>,
+    /// `break 'l` / `continue 'l` -> the `'l: ..` expression it names.
+    pub label_targets: HashMap<ExprId, ExprId>,
+    /// Items declared in a function body whose name also means something else. A use of one is
+    /// not resolved to it, so it would take the other meaning: lowering refuses them.
+    pub shadowing_items: HashMap<ItemId, String>,
+    /// The local `self` names in the method with this body, whether or not the body mentions it.
+    pub self_locals: HashMap<BlockId, LocalId>,
 }
 
 impl ResolveMap {
@@ -1149,6 +1321,16 @@ struct PendingUse {
     settled: bool,
 }
 
+/// Where the imports that would bring a missing name into a module lead.
+enum ImportEnd {
+    /// Out of the unit, or to a module whose names cannot be listed.
+    Elsewhere,
+    /// To a module that has no such name.
+    Nothing,
+    /// Back to where they started: they only name each other.
+    Cycle,
+}
+
 /// Associated-item, trait-member, impl-member, and enum-variant index built during Pass 2.
 struct AssocIndex {
     /// `(owner_def, member_name) -> (DefKind, member_def)` for traits, enums, effects, structs, impls.
@@ -1204,6 +1386,15 @@ fn classify_prim_ty(name: &str) -> Option<PrimTyName> {
     }
 }
 
+/// Whether a user's `name` would be read as a primitive. `Seq` is left to the library type of that
+/// name: a specification's bare `Seq` is refused where it is unclear.
+fn is_primitive_name(name: &str) -> bool {
+    match name.as_bytes() {
+        b"Seq" => false,
+        _ => classify_prim_ty(name).is_some(),
+    }
+}
+
 /// Classifies built-in effects `div` and `trap`.
 fn classify_builtin_effect(name: &str) -> Option<BuiltinEffectKind> {
     match name.as_bytes() {
@@ -1240,6 +1431,36 @@ fn classify_adds_kind(name: &str) -> Option<AddsKind> {
     }
 }
 
+/// A resolver error at `sp`, with the file and offset encoded as the type checker does.
+fn emit_resolve_error_at(code: &str, message: &str, sp: Span) with Diag + Alloc {
+    let len = if sp.hi >= sp.lo { sp.hi - sp.lo } else { 0u32 };
+    let line = if sp.file.index() < u32::MAX { sp.file.index() + 1u32 } else { u32::MAX };
+    let col = if sp.lo < u32::MAX { sp.lo + 1u32 } else { u32::MAX };
+    Diag::report(Diagnostic {
+        code: String::from_str(code),
+        severity: DiagSeverity::Error,
+        message: String::from_str(message),
+        span: Option::Some(SourceSpan { file: Digest::ZERO, line, col, len }),
+        obligation: Option::None,
+        help: Option::None,
+    });
+}
+
+/// Refuses an attribute nothing declares, whose meaning would be dropped.
+fn refuse_unknown_attr(name: &str, sp: Span) with Diag + Alloc {
+    let mut msg = String::new();
+    if is_clause_word(name.as_bytes()) {
+        msg.push_str("`");
+        msg.push_str(name);
+        msg.push_str("` is a clause of the signature, not an attribute");
+    } else {
+        msg.push_str("unknown attribute `");
+        msg.push_str(name);
+        msg.push_str("`");
+    }
+    emit_resolve_error_at("unknown-attribute", msg.as_str(), sp);
+}
+
 /// Emits a structured resolver diagnostic through `effect Diag`.
 fn emit_resolve_diag(
     code: &str,
@@ -1267,7 +1488,6 @@ pub struct Resolver {
     krate: CrateId,
     prelude: PreludeTable,
     tactics: TacticScope,
-    cfg: CfgEnv,
     next_def: u32,
     next_local: u32,
     next_hygiene: u32,
@@ -1284,6 +1504,49 @@ pub struct Resolver {
     next_extern_mod_def: u32,
     current_hygiene: HygieneMark,
     current_self_def: Option<DefId>,
+    /// Associated-member paths that did not resolve when first seen (the member may be declared
+    /// by a later `impl`): `(expr, module, Self)`.
+    deferred_members: Vec<(ExprId, ModId, Option<DefId>)>,
+    /// Names bound by any `use` (whether or not its target is loaded), with the name each imports:
+    /// what an aliased attribute is checked as.
+    imported_names: HashMap<String, String>,
+    /// The names each module `use`s, whether or not their targets are loaded: what an unresolved
+    /// name there may still refer to.
+    mod_imports: HashMap<(ModId, String), bool>,
+    /// Modules with a glob import whose names cannot be listed (an unresolved glob, or one over a
+    /// partly loaded library), so an unresolved name there may be one of them.
+    open_mods: HashMap<ModId, bool>,
+    /// The local modules each module glob-imports, whose names it sees as well.
+    glob_sources: HashMap<ModId, Vec<ModId>>,
+    /// Whether the extern crates hold only some of their exports (a file checked on its own).
+    partial_externs: bool,
+    /// Whether an item generates others (`comptime`, a splice), which no pass here sees.
+    has_expansions: bool,
+    /// Modules declared without a body whose file was not given.
+    stub_mods: HashMap<ModId, bool>,
+    /// Set while resolving a pattern that has to match every value (a parameter, a plain `let`,
+    /// a `for` or quantifier binder), where a constant or variant name would not bind.
+    irrefutable: bool,
+    /// Set while resolving the arguments of a `by` call.
+    in_tactic_args: bool,
+    /// Binders no rib holds that contracts and proofs name: results of closures and effect
+    /// operations, and the variables of an asserted `forall` inside its `by`.
+    soft_names: Vec<String>,
+    /// Variant names of this crate's enums, which a bare constructor may be written as.
+    variant_names: HashMap<String, bool>,
+    /// The aliases without parameters and what each names, for `as` through them.
+    alias_targets: HashMap<DefId, (ModId, TypeId)>,
+    /// Set while resolving a `ghost { .. }` block.
+    in_ghost_code: bool,
+    /// The callee of a lemma call being resolved: a name nothing declares proves nothing there.
+    lemma_callee: Option<ExprId>,
+    /// The module path of the file at the root of the tree, when it is not the crate root: a
+    /// `crate::` path through it names this file's own items.
+    root_mod_path: String,
+    /// The name of the crate being resolved in `extern_crates`, or empty.
+    own_crate: String,
+    /// The `'l: ..` expressions enclosing the one being resolved, innermost last.
+    labels: Vec<(String, ExprId)>,
 }
 
 impl Resolver {
@@ -1302,12 +1565,11 @@ impl Resolver {
         self.old_ctx
     }
 
-    /// Creates a new `Resolver` for `krate` with the given prelude, `[proof] tactics` scope, and `cfg`.
+    /// Creates a new `Resolver` for `krate` with the given prelude and `[proof] tactics` scope.
     pub fn new(
         krate: CrateId,
         prelude: PreludeTable,
         tactics: TacticScope,
-        cfg: CfgEnv,
     ) -> (r: Resolver) with Alloc
         ensures r.crate_id() == krate && r.rib_count() == 0usize && r.old_context() == OldContext::Normal
     {
@@ -1315,7 +1577,6 @@ impl Resolver {
             krate,
             prelude,
             tactics,
-            cfg,
             next_def: 0u32,
             next_local: 0u32,
             next_hygiene: 1u32,
@@ -1329,9 +1590,446 @@ impl Resolver {
             extern_mod_defs: HashMap::new(),
             next_extern_crate: 100u32,
             next_extern_mod_def: 1u32,
+            root_mod_path: String::new(),
+            own_crate: String::new(),
+            labels: Vec::new(),
             current_hygiene: HygieneMark::ROOT,
             current_self_def: Option::None,
+            deferred_members: Vec::new(),
+            imported_names: HashMap::new(),
+            mod_imports: HashMap::new(),
+            open_mods: HashMap::new(),
+            glob_sources: HashMap::new(),
+            partial_externs: false,
+            has_expansions: false,
+            stub_mods: HashMap::new(),
+            irrefutable: false,
+            in_tactic_args: false,
+            soft_names: Vec::new(),
+            variant_names: HashMap::new(),
+            alias_targets: HashMap::new(),
+            in_ghost_code: false,
+            lemma_callee: Option::None,
         }
+    }
+
+    /// Records that the extern crates registered here hold only some of their exports.
+    pub fn mark_externs_partial(&mut self) {
+        self.partial_externs = true;
+    }
+
+    /// Whether the first segment of the value path `tp` names nothing at all: not a local, an item,
+    /// an import, a built-in or a library crate.
+    fn is_unknown_root(&self, mod_tree: &ModTree, mod_id: ModId, tp: &TypePathAst) -> bool with Alloc {
+        // Names in quoted code are resolved where the quotation is expanded.
+        if self.current_hygiene != HygieneMark::ROOT || tp.segs.len() == 0usize {
+            return false;
+        }
+        let PathSegKind::Ident(sp) = tp.segs[0usize].kind else { return false; };
+        let name = self.span_text(sp);
+        if self.soft_names.len() > 0usize {
+            for i in 0usize..self.soft_names.len() {
+                if self.soft_names[i].as_str() == name.as_str() {
+                    return false;
+                }
+            }
+        }
+        if name.is_empty()
+            || self.lookup_lexical(&name, self.current_hygiene).is_some()
+            || classify_prim_ty(name.as_str()).is_some()
+            || classify_builtin_effect(name.as_str()).is_some()
+        {
+            return false;
+        }
+        if tp.segs.len() >= 2usize {
+            let s = name.as_str();
+            if s == "lang" || s == "std" || self.extern_crates.contains_key(&name) {
+                return false;
+            }
+        }
+        !self.in_scope(mod_tree, mod_id, &name)
+    }
+
+    /// Whether `name` may mean something in `mod_id`: a declaration, a binding of the prelude or
+    /// an import, or a name a glob brings in that cannot be listed.
+    fn in_scope(&self, mod_tree: &ModTree, mod_id: ModId, name: &String) -> bool with Alloc {
+        let mods = self.glob_closure(mod_id);
+        for i in 0usize..mods.len() {
+            let m = mods[i];
+            if self.open_mods.contains_key(&m) || self.mod_imports.contains_key(&(m, name.clone())) {
+                return true;
+            }
+            match self.lookup_in_mod(mod_tree, m, mod_id, Namespace::Value, name) {
+                LookupOutcome::NotFound => {}
+                _ => return true,
+            }
+            match self.lookup_in_mod(mod_tree, m, mod_id, Namespace::Type, name) {
+                LookupOutcome::NotFound => {}
+                _ => return true,
+            }
+        }
+        false
+    }
+
+    /// `mod_id` and every local module whose names it sees through glob imports.
+    fn glob_closure(&self, mod_id: ModId) -> Vec<ModId> with Alloc {
+        let mut out: Vec<ModId> = Vec::new();
+        out.push(mod_id);
+        let mut i = 0usize;
+        while i < out.len() && out.len() < 4096usize decreases 4096usize - i {
+            if let Option::Some(srcs) = self.glob_sources.get(&out[i]) {
+                for k in 0usize..srcs.len() {
+                    let s = srcs[k];
+                    let mut seen = false;
+                    for j in 0usize..out.len() {
+                        if out[j] == s {
+                            seen = true;
+                            break;
+                        }
+                    }
+                    if !seen {
+                        out.push(s);
+                    }
+                }
+            }
+            i += 1usize;
+        }
+        out
+    }
+
+    fn is_open(&self, mod_id: ModId) -> bool with Alloc {
+        let mods = self.glob_closure(mod_id);
+        for i in 0usize..mods.len() {
+            if self.open_mods.contains_key(&mods[i]) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn imports_name(&self, mod_id: ModId, name: &String) -> bool with Alloc {
+        let mods = self.glob_closure(mod_id);
+        for i in 0usize..mods.len() {
+            if self.mod_imports.contains_key(&(mods[i], name.clone())) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Reports a value path whose first segment names nothing in scope. A bare name that nothing
+    /// imports is otherwise bound by name, to whichever item of that name comes first.
+    fn check_unknown_value(&self, mod_tree: &ModTree, mod_id: ModId, tp: &TypePathAst, sp: Span) with Diag + Alloc {
+        if self.has_expansions || self.in_tactic_args || !self.is_unknown_root(mod_tree, mod_id, tp) {
+            return;
+        }
+        let PathSegKind::Ident(first) = tp.segs[0usize].kind else { return; };
+        let name = self.span_text(first);
+        // `lang` variants are bare, `todo` is built in, and the specification elaborator knows the
+        // ghost collections by name.
+        let n = name.as_str();
+        if n == "Some" || n == "None" || n == "Ok" || n == "Err" || n == "todo" || n == "Map" || n == "Set" {
+            return;
+        }
+        // Like the prelude: `drop` means the libraries' unless this crate declares one.
+        if n == "drop" && tp.segs.len() == 1usize && !self.declares(&name) {
+            return;
+        }
+        // A bare constructor is left to the checkers, which refuse it, and an item of an enclosing
+        // module is in scope.
+        if tp.segs.len() == 1usize
+            && (self.enclosing_declares(mod_tree, mod_id, &name)
+                || (self.variant_names.contains_key(&name) && !self.declares(&name)))
+        {
+            return;
+        }
+        self.report_unknown_value(tp, sp);
+    }
+
+    /// Whether a module enclosing `mod_id` declares the value `name`.
+    fn enclosing_declares(&self, mod_tree: &ModTree, mod_id: ModId, name: &String) -> bool with Alloc {
+        let mut m = mod_id;
+        for _ in 0usize..mod_tree.nodes.len() {
+            let i = m.index() as usize;
+            if i >= mod_tree.nodes.len() {
+                return false;
+            }
+            let Option::Some(p) = mod_tree.nodes[i].parent else { return false; };
+            m = p;
+            let pi = p.index() as usize;
+            if pi < self.mod_scopes.len() {
+                if let Option::Some(e) = self.mod_scopes[pi].values.get_direct(name) {
+                    if e.origin == BindingOrigin::LocalDecl {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Marks the callee of `eid` when it is a lemma call: a statement of ghost code.
+    fn note_lemma_call(&mut self, arena: &AstArena, eid: ExprId) {
+        if let Option::Some(e) = arena.exprs.get(eid) {
+            if let ExprKind::Call { callee, args: _ } = &e.kind {
+                self.lemma_callee = Option::Some(*callee);
+            }
+        }
+    }
+
+    /// Whether the unknown `tp` at `eid` is a lemma call of a name no module declares, which binds
+    /// nothing and so proves nothing (a build strips the laws but not the calls to them).
+    fn is_dangling_lemma(&self, eid: ExprId, tp: &TypePathAst) -> bool with Alloc {
+        let Option::Some(callee) = self.lemma_callee else { return false; };
+        if callee != eid || tp.segs.len() != 1usize {
+            return false;
+        }
+        let PathSegKind::Ident(sp) = tp.segs[0usize].kind else { return false; };
+        !self.declares(&self.span_text(sp))
+    }
+
+    /// Adds to `soft_names` the items declared in the block `bid`, which are in scope in all of it,
+    /// and records those whose name would otherwise mean something.
+    fn push_local_items(&mut self, mod_tree: &ModTree, mod_id: ModId, arena: &AstArena, bid: BlockId, map: &mut ResolveMap) with Alloc {
+        let Option::Some(blk) = arena.blocks.get(bid) else { return; };
+        let mut names: Vec<String> = Vec::new();
+        for i in 0u32..blk.stmts.len() {
+            let Option::Some(st) = arena.stmts.get(blk.stmts.at(i)) else { continue; };
+            let StmtKind::LocalItem(iid) = &st.kind else { continue; };
+            let Option::Some(it) = arena.items.get(*iid) else { continue; };
+            let name = match &it.kind {
+                ItemKind::Fn(f) => Option::Some(f.name),
+                ItemKind::Const(c) => Option::Some(c.name),
+                ItemKind::Struct(s) => Option::Some(s.name),
+                ItemKind::Enum(en) => Option::Some(en.name),
+                ItemKind::TypeAlias(ta) => Option::Some(ta.name),
+                ItemKind::Law(l) => Option::Some(l.name),
+                _ => Option::None,
+            };
+            if let Option::Some(n) = name {
+                let (text, _) = self.decl_ident_text(n);
+                if self.declares(&text)
+                    || self.in_scope(mod_tree, mod_id, &text)
+                    || self.lookup_lexical(&text, self.current_hygiene).is_some()
+                    || is_primitive_name(text.as_str())
+                {
+                    let _ = map.shadowing_items.insert(*iid, text.clone());
+                }
+                names.push(text);
+            }
+        }
+        for i in 0usize..names.len() {
+            self.soft_names.push(names[i].clone());
+        }
+    }
+
+    /// Whether some module of this crate declares an item called `name`.
+    fn declares(&self, name: &String) -> bool with Alloc {
+        for i in 0usize..self.mod_scopes.len() {
+            let sc = &self.mod_scopes[i];
+            for k in 0usize..3usize {
+                let tbl = if k == 0usize { &sc.types } else if k == 1usize { &sc.values } else { &sc.attrs };
+                if let Option::Some(e) = tbl.get_direct(name) {
+                    if e.origin == BindingOrigin::LocalDecl {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    fn report_unknown_value(&self, tp: &TypePathAst, sp: Span) with Diag + Alloc {
+        let mut msg = String::from_str("nothing in scope is named `");
+        for i in 0usize..tp.segs.len() {
+            if i > 0usize {
+                msg.push_str("::");
+            }
+            let (s, _) = self.path_seg_text(tp.segs[i].kind);
+            msg.push_str(s.as_str());
+        }
+        msg.push('`');
+        emit_resolve_error_at("unknown-name", msg.as_str(), sp);
+    }
+
+    /// Reports a type path that nothing declares, imports or builds in. Otherwise the type checker
+    /// silently gives it an error type, which both back ends lower as garbage.
+    fn check_unknown_type_name(&self, mod_tree: &ModTree, mod_id: ModId, tp: &TypePathAst) with Diag + Alloc {
+        // Names in quoted code are resolved where the quotation is expanded.
+        if self.current_hygiene != HygieneMark::ROOT || tp.segs.len() == 0usize {
+            return;
+        }
+        if tp.segs.len() > 1usize {
+            self.check_unknown_path(mod_tree, mod_id, tp, "unknown-type", "type");
+            return;
+        }
+        let PathSegKind::Ident(sp) = tp.segs[0usize].kind else { return; };
+        let name = self.span_text(sp);
+        if name.is_empty() || self.lookup_lexical(&name, self.current_hygiene).is_some() {
+            return;
+        }
+        // The specification elaborator knows the ghost collections by name.
+        if name.as_str() == "Map" || name.as_str() == "Set" {
+            return;
+        }
+        if self.in_scope(mod_tree, mod_id, &name) {
+            return;
+        }
+        let mut msg = String::from_str("unknown type `");
+        msg.push_str(name.as_str());
+        msg.push('`');
+        emit_resolve_diag("unknown-type", DiagSeverity::Error, msg.as_str(), Option::None);
+    }
+
+    /// Reports a multi-segment type or effect path that resolved to nothing, unless it may be a
+    /// projection from a type or generic parameter, or lies where the names cannot be listed.
+    fn check_unknown_path(&self, mod_tree: &ModTree, mod_id: ModId, tp: &TypePathAst, code: &str, what: &str) with Diag + Alloc {
+        let n = tp.segs.len();
+        match tp.segs[0usize].kind {
+            PathSegKind::SelfUpper(_) => return,
+            PathSegKind::Ident(sp) => {
+                let head = self.span_text(sp);
+                if self.lookup_lexical(&head, self.current_hygiene).is_some() {
+                    return;
+                }
+                if self.imports_name(mod_id, &head) && !self.import_is_local(mod_tree, mod_id, tp.segs[0usize].kind) {
+                    return;
+                }
+            }
+            _ => {
+                if !self.import_is_local(mod_tree, mod_id, tp.segs[0usize].kind) {
+                    return;
+                }
+            }
+        }
+        if !self.is_unknown_root(mod_tree, mod_id, tp) {
+            let mut segs: Vec<PathSegKind> = Vec::with_capacity(n);
+            for i in 0usize..n {
+                segs.push(tp.segs[i].kind);
+            }
+            match self.resolve_mod_target(mod_tree, mod_id, segs.as_slice(), n - 1usize) {
+                Option::Some(ModTarget::Local(m)) => {
+                    let (last, _) = self.path_seg_text(tp.segs[n - 1usize].kind);
+                    if self.is_unlisted(m) || self.is_open(m) || self.imports_name(m, &last) {
+                        return;
+                    }
+                }
+                // Part of a library may not be loaded.
+                Option::Some(ModTarget::Extern(_, _)) => {
+                    if self.partial_externs {
+                        return;
+                    }
+                }
+                Option::None => {
+                    // `S::Item`, or `a::S::Item`: a projection from a type.
+                    let mut owner: Vec<crate::parse::GenericPathSeg> = Vec::with_capacity(n - 1usize);
+                    for i in 0usize..(n - 1usize) {
+                        owner.push(crate::parse::GenericPathSeg { kind: tp.segs[i].kind, args: Option::None, span: tp.segs[i].span });
+                    }
+                    let otp = TypePathAst { segs: owner, span: tp.span };
+                    match self.resolve_type_path(mod_tree, mod_id, &otp, Namespace::Type) {
+                        Resolution::Def(k, _) => {
+                            if k != DefKind::Mod {
+                                return;
+                            }
+                        }
+                        Resolution::Err => {}
+                        _ => return,
+                    }
+                    if !self.import_is_local(mod_tree, mod_id, tp.segs[0usize].kind) {
+                        return;
+                    }
+                }
+            }
+        }
+        if self.has_expansions {
+            return;
+        }
+        let mut msg = String::from_str("unknown ");
+        msg.push_str(what);
+        msg.push_str(" `");
+        for i in 0usize..n {
+            if i > 0usize {
+                msg.push_str("::");
+            }
+            let (s, _) = self.path_seg_text(tp.segs[i].kind);
+            msg.push_str(s.as_str());
+        }
+        msg.push('`');
+        emit_resolve_error_at(code, msg.as_str(), tp.span);
+    }
+
+    /// Reports an effect row entry that names nothing: a misspelled effect would be dropped.
+    fn check_unknown_effect(&self, mod_tree: &ModTree, mod_id: ModId, tp: &TypePathAst) with Diag + Alloc {
+        if self.current_hygiene != HygieneMark::ROOT || tp.segs.len() == 0usize {
+            return;
+        }
+        if tp.segs.len() > 1usize {
+            self.check_unknown_path(mod_tree, mod_id, tp, "unknown-effect", "effect");
+            return;
+        }
+        let PathSegKind::Ident(sp) = tp.segs[0usize].kind else { return; };
+        let name = self.span_text(sp);
+        if name.is_empty() || self.imports_name(mod_id, &name) || self.is_open(mod_id) || self.has_expansions {
+            return;
+        }
+        // Effects of `lang` and `std` are matched by name; only a misspelling would be dropped.
+        match name.as_bytes() {
+            b"Abort" | b"Alloc" | b"Budget" | b"Fail" | b"Fresh" | b"Steps" | b"Store" | b"Trace" | b"World" => {
+                if !self.declares(&name) {
+                    return;
+                }
+            }
+            _ => {}
+        }
+        let mut msg = String::from_str("unknown effect `");
+        msg.push_str(name.as_str());
+        msg.push('`');
+        emit_resolve_error_at("unknown-effect", msg.as_str(), tp.span);
+    }
+
+    /// Whether `m` holds names this check was not given: a module of a file checked in another
+    /// group. A single file never loads its module files, so nothing may refer to them there.
+    fn is_unlisted(&self, m: ModId) -> bool {
+        self.stub_mods.contains_key(&m) && !self.partial_externs
+    }
+
+    /// Whether a path starting with `head`, written in `mod_id`, leads into this crate's modules
+    /// and items, all of which are loaded.
+    fn import_is_local(&self, mod_tree: &ModTree, mod_id: ModId, head: PathSegKind) -> bool with Alloc {
+        match head {
+            PathSegKind::SelfLower(_) => true,
+            // A member checked in groups reaches the other groups through its own exports.
+            PathSegKind::Crate(_) | PathSegKind::Super(_) => self.own_crate.len() == 0usize,
+            PathSegKind::Ident(sp) => {
+                let name = self.span_text(sp);
+                if self.find_mod_child(mod_tree, mod_id, &name).is_some() {
+                    return true;
+                }
+                match self.lookup_in_mod(mod_tree, mod_id, mod_id, Namespace::Type, &name) {
+                    LookupOutcome::Found(e) => match e.res {
+                        Resolution::Def(_, d) => d.krate == self.krate && d.index < self.next_def,
+                        _ => false,
+                    },
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
+    }
+
+    /// Refuses a generic bound naming nothing declared, imported or built in: no use of it could
+    /// be checked.
+    fn check_unknown_bound(&self, mod_tree: &ModTree, mod_id: ModId, tp: &TypePathAst) with Diag + Alloc {
+        if !self.is_unknown_root(mod_tree, mod_id, tp) { return; }
+        let PathSegKind::Ident(sp) = tp.segs[0usize].kind else { return; };
+        let name = self.span_text(sp);
+        if name.as_str() == "Sized" || name.as_str() == "Discard" || name.as_str() == "Fn" || name.as_str() == "FnMut" || name.as_str() == "FnOnce" {
+            return;
+        }
+        let mut msg = String::from_str("a generic bound names no trait in scope: ");
+        msg.push_str(name.as_str());
+        emit_resolve_diag("unknown-bound", DiagSeverity::Error, msg.as_str(), Option::None);
     }
 
     /// Registers source text for `file` so span-backed identifiers, attributes, and `#[cfg]` literals
@@ -1472,6 +2170,40 @@ impl Resolver {
         });
     }
 
+    /// Binds `name` in `crate_name::mod_path` to the module `target_crate::target_path`, for a
+    /// `pub use` of a module.
+    pub fn register_extern_mod_alias(
+        &mut self,
+        crate_name: &str,
+        mod_path: &str,
+        name: &str,
+        target_crate: &str,
+        target_path: &str,
+    ) with Alloc {
+        self.register_extern_mod(crate_name, mod_path);
+        let kkey = String::from_str(crate_name);
+        let ext_krate = match self.extern_crates.get(&kkey) {
+            Option::Some(ec) => ec.krate,
+            Option::None => return,
+        };
+        let md = DefId::new(ext_krate, self.next_extern_mod_def);
+        self.next_extern_mod_def = self.next_extern_mod_def.wrapping_add(1u32);
+        let _ = self.extern_mod_defs.insert(md, (String::from_str(target_crate), String::from_str(target_path)));
+        let entry = ScopeEntry {
+            res: Resolution::Def(DefKind::Mod, md),
+            vis: VisScope::Pub,
+            origin: BindingOrigin::LocalDecl,
+            span: Span::DUMMY,
+        };
+        let mkey = String::from_str(mod_path);
+        let ikey = String::from_str(name);
+        self.extern_crates.update(&kkey, |ec| {
+            ec.mods.update_or_insert(mkey.clone(), ExternModScope::new(), |ms| {
+                ms.insert(Namespace::Type, ikey.clone(), entry);
+            });
+        });
+    }
+
     /// Registers an external binding under `crate_name::mod_path`, inferring its `Namespace` from
     /// `entry.res` (`Type`, `Value`, or `Attr`).
     pub fn register_extern_binding(
@@ -1544,6 +2276,30 @@ impl Resolver {
                 span: d.span,
             };
             self.register_extern_binding(crate_name, mpath, d.name.as_str(), entry);
+        }
+    }
+
+    /// Records which `'l: ..` the `break 'l` or `continue 'l` at `eid` names. An empty name in
+    /// `labels` is a closure boundary.
+    fn resolve_jump_label(&self, eid: ExprId, label: Option<Span>, map: &mut ResolveMap) with Alloc {
+        let name = match label {
+            Option::Some(sp) => self.span_text(sp),
+            Option::None => return,
+        };
+        let mut i = self.labels.len();
+        while i > 0usize
+            invariant i <= self.labels.len()
+            decreases i
+        {
+            i -= 1usize;
+            let entry = &self.labels[i];
+            if entry.0.as_str() == "" {
+                return;
+            }
+            if entry.0.as_str() == name.as_str() {
+                let _ = map.label_targets.insert(eid, entry.1);
+                return;
+            }
         }
     }
 
@@ -1742,6 +2498,44 @@ impl Resolver {
         }
     }
 
+    /// A name that spells a primitive type would be taken for it wherever types are matched by name.
+    fn refuse_primitive_name(&self, name: &str, sp: Span) with Diag + Alloc {
+        let mut msg = String::from_str("`");
+        msg.push_str(name);
+        msg.push_str("` is a primitive type and cannot name anything else");
+        emit_resolve_error_at("reserved-name", msg.as_str(), sp);
+    }
+
+    fn check_use_aliases(&self, tree: &UseTree, limit: u32) with Diag + Alloc
+        decreases limit
+    {
+        if limit == 0u32 {
+            return;
+        }
+        match &tree.kind {
+            UseTreeKind::Group(children) => {
+                for i in 0usize..children.len() {
+                    self.check_use_aliases(&children[i], limit - 1u32);
+                }
+            }
+            UseTreeKind::Alias { alias, is_underscore } => {
+                let name = self.span_text(*alias);
+                let n = tree.prefix.segs.len();
+                if !*is_underscore && is_primitive_name(name.as_str()) {
+                    let mut same = false;
+                    if n > 0usize {
+                        let (last, _) = self.path_seg_text(tree.prefix.segs[n - 1usize]);
+                        same = last.as_str() == name.as_str();
+                    }
+                    if !same {
+                        self.refuse_primitive_name(name.as_str(), *alias);
+                    }
+                }
+            }
+            UseTreeKind::Simple | UseTreeKind::Glob => {}
+        }
+    }
+
     /// Declares a module-level local item in `(mod_id, ns)`, checking direct local prelude
     /// shadowing (emitting `PreludeShadowWarning` + lint diagnostic) and duplicate names.
     fn declare_local_in_mod(
@@ -1761,6 +2555,20 @@ impl Resolver {
         let idx = mod_id.index() as usize;
         if idx >= self.mod_scopes.len() {
             return;
+        }
+        // `lang` declares the primitives; modules share only the names of non-integers.
+        if ns == Namespace::Type && is_primitive_name(name.as_str()) {
+            let reserved = match res {
+                Resolution::Def(DefKind::PrimType, _) => false,
+                Resolution::Def(DefKind::Mod, _) => match name.as_bytes() {
+                    b"bool" | b"char" | b"str" => false,
+                    _ => true,
+                },
+                _ => true,
+            };
+            if reserved {
+                self.refuse_primitive_name(name.as_str(), span);
+            }
         }
         if self.prelude_entry(ns, &name).is_some() {
             map.prelude_shadows.push(PreludeShadowWarning {
@@ -1878,186 +2686,6 @@ impl Resolver {
         scope
     }
 
-    /// Evaluates a `#[cfg(..)]` predicate expression bounded by `limit`.
-    fn eval_cfg_expr(&self, arena: &AstArena, expr_id: ExprId, limit: u32) -> bool with Diag + Alloc
-        decreases limit
-    {
-        if limit == 0u32 {
-            return false;
-        }
-        match arena.exprs.get(expr_id) {
-            Option::None => false,
-            Option::Some(expr) => match &expr.kind {
-                ExprKind::Path(tp) => {
-                    if tp.segs.len() == 1usize {
-                        let (name, _) = self.path_seg_text(tp.segs[0usize].kind);
-                        if name.as_str() == "test" {
-                            return self.cfg.is_test;
-                        }
-                    }
-                    false
-                }
-                ExprKind::Call { callee, args } => {
-                    let head_name = match arena.exprs.get(*callee) {
-                        Option::Some(ce) => match &ce.kind {
-                            ExprKind::Path(tp) => {
-                                if tp.segs.len() == 1usize {
-                                    let (n, _) = self.path_seg_text(tp.segs[0usize].kind);
-                                    n
-                                } else {
-                                    String::new()
-                                }
-                            }
-                            _ => String::new(),
-                        },
-                        Option::None => String::new(),
-                    };
-                    match head_name.as_bytes() {
-                        b"all" => {
-                            for i in 0usize..args.len() {
-                                if !self.eval_cfg_expr(arena, args[i].expr, limit - 1u32) {
-                                    return false;
-                                }
-                            }
-                            true
-                        }
-                        b"any" => {
-                            for i in 0usize..args.len() {
-                                if self.eval_cfg_expr(arena, args[i].expr, limit - 1u32) {
-                                    return true;
-                                }
-                            }
-                            false
-                        }
-                        b"not" => {
-                            if args.len() == 1usize {
-                                !self.eval_cfg_expr(arena, args[0usize].expr, limit - 1u32)
-                            } else {
-                                emit_resolve_diag(
-                                    "cfg-arity",
-                                    DiagSeverity::Error,
-                                    "`cfg(not(..))` takes exactly one predicate",
-                                    Option::None,
-                                );
-                                false
-                            }
-                        }
-                        _ => false,
-                    }
-                }
-                ExprKind::Binary { op: crate::parse::BinOp::Eq, lhs, rhs } => {
-                    let key = match arena.exprs.get(*lhs) {
-                        Option::Some(le) => match &le.kind {
-                            ExprKind::Path(tp) => {
-                                if tp.segs.len() == 1usize {
-                                    let (n, _) = self.path_seg_text(tp.segs[0usize].kind);
-                                    n
-                                } else {
-                                    String::new()
-                                }
-                            }
-                            _ => String::new(),
-                        },
-                        Option::None => String::new(),
-                    };
-                    let val = match arena.exprs.get(*rhs) {
-                        Option::Some(re) => match &re.kind {
-                            ExprKind::Lit(LitAst::Str(sp)) => self.span_str_lit(*sp),
-                            _ => String::new(),
-                        },
-                        Option::None => String::new(),
-                    };
-                    match key.as_bytes() {
-                        b"target_arch" => val.as_str() == self.cfg.target_arch.as_str(),
-                        b"target_os" => val.as_str() == self.cfg.target_os.as_str(),
-                        _ => false,
-                    }
-                }
-                _ => false,
-            },
-        }
-    }
-
-    /// Evaluates a `#[cfg(..)]` attribute against `self.cfg`.
-    pub fn eval_cfg(
-        &self,
-        arena: &AstArena,
-        attr: AttrId,
-    ) -> (active: bool) with Diag + Alloc
-        ensures active || !active
-    {
-        match arena.attrs.get(attr) {
-            Option::None => true,
-            Option::Some(a) => match &a.args {
-                Option::None => {
-                    emit_resolve_diag(
-                        "cfg-empty",
-                        DiagSeverity::Error,
-                        "`#[cfg(..)]` requires a configuration predicate",
-                        Option::Some("write `#[cfg(test)]`, `#[cfg(target_arch = \"aarch64\")]`, or `#[cfg(target_os = \"linux\")]`"),
-                    );
-                    false
-                }
-                Option::Some(args) => {
-                    if args.len() == 0usize {
-                        return false;
-                    }
-                    for i in 0usize..args.len() {
-                        let ok = match &args[i] {
-                            AttrArgAst::Pos(eid) => self.eval_cfg_expr(arena, *eid, 16u32),
-                            AttrArgAst::Named { name, value, span: _ } => {
-                                let k = self.span_text(*name);
-                                let v = match arena.exprs.get(*value) {
-                                    Option::Some(ve) => match &ve.kind {
-                                        ExprKind::Lit(LitAst::Str(sp)) => self.span_str_lit(*sp),
-                                        _ => String::new(),
-                                    },
-                                    Option::None => String::new(),
-                                };
-                                match k.as_bytes() {
-                                    b"target_arch" => v.as_str() == self.cfg.target_arch.as_str(),
-                                    b"target_os" => v.as_str() == self.cfg.target_os.as_str(),
-                                    _ => {
-                                        emit_resolve_diag(
-                                            "cfg-unknown-key",
-                                            DiagSeverity::Error,
-                                            "unknown `#[cfg(..)]` key (only `target_arch`, `target_os`, and `test` are valid)",
-                                            Option::None,
-                                        );
-                                        false
-                                    }
-                                }
-                            }
-                        };
-                        if !ok {
-                            return false;
-                        }
-                    }
-                    true
-                }
-            },
-        }
-    }
-
-    /// Checks whether all `#[cfg(..)]` attributes in `attrs` evaluate to `true`.
-    fn item_cfg_active(&self, arena: &AstArena, attrs: IdRange<AttrAst>) -> bool with Diag + Alloc {
-        for i in 0u32..attrs.len() {
-            let aid = attrs.at(i);
-            match arena.attrs.get(aid) {
-                Option::Some(a) => {
-                    if a.path.segs.len() == 1usize {
-                        let (seg, _) = self.path_seg_text(a.path.segs[0usize]);
-                        if seg.as_str() == "cfg" && !self.eval_cfg(arena, aid) {
-                            return false;
-                        }
-                    }
-                }
-                Option::None => {}
-            }
-        }
-        true
-    }
-
     /// Pass 1 helper: collects items and builds module subtrees for `mod_id`.
     fn collect_mod_tree(
         &mut self,
@@ -2088,9 +2716,6 @@ impl Resolver {
             match arena.items.get(iid) {
                 Option::None => {}
                 Option::Some(it) => {
-                    if !self.item_cfg_active(arena, it.meta.attrs) {
-                        continue;
-                    }
                     if midx < self.mod_scopes.len() {
                         self.mod_scopes.update(midx, |sc| {
                             sc.items.push(iid);
@@ -2129,6 +2754,9 @@ impl Resolver {
                             );
                             let _ = self.mod_child_index.insert((mod_id, mname.clone()), child_mod);
                             self.mod_scopes.push(ModScope::new(child_mod));
+                            if m.inline_body.is_none() && child_file == map.mod_tree.nodes[midx].file {
+                                let _ = self.stub_mods.insert(child_mod, true);
+                            }
                             let mod_def = self.fresh_def();
                             let _ = map.item_defs.insert(iid, mod_def);
                             let _ = self.assoc.mod_defs.insert(mod_def, child_mod);
@@ -2339,10 +2967,14 @@ impl Resolver {
                         let vis = self.lower_vis(&it.mods.vis, mod_id);
                         let is_ghost = it.mods.ghost_span.is_some();
                         let is_linear = it.mods.linear_span.is_some();
+                        if !it.mods.family {
+                            refuse_ignored_modifiers(it);
+                        }
                         let (lang_key, attr_decl, is_tactic) = self.inspect_item_attrs(arena, it.meta.attrs);
                         match &it.kind {
                             ItemKind::Mod(_) => {}
-                            ItemKind::Use(_) => {
+                            ItemKind::Use(ut) => {
+                                self.check_use_aliases(ut, 16u32);
                                 pending_uses.push(PendingUse {
                                     mod_id,
                                     item_id: iid,
@@ -2616,6 +3248,7 @@ impl Resolver {
                                         lang_key: Option::None,
                                     });
                                     self.assoc.insert_member(def_id, vname.clone(), DefKind::Variant, vid);
+                                    let _ = self.variant_names.insert(vname.clone(), true);
                                     vlist.push((vname, vid));
                                 }
                                 let _ = self.assoc.enum_variants.insert(def_id, vlist);
@@ -2625,7 +3258,12 @@ impl Resolver {
                                 let def_id = self.fresh_def();
                                 let _ = map.item_defs.insert(iid, def_id);
                                 let dk = match ta.aliased {
-                                    Option::Some(_) => DefKind::TypeAlias,
+                                    Option::Some(t) => {
+                                        if ta.generics.len() == 0usize {
+                                            let _ = self.alias_targets.insert(def_id, (mod_id, t));
+                                        }
+                                        DefKind::TypeAlias
+                                    }
                                     Option::None => DefKind::PrimType,
                                 };
                                 match &lang_key {
@@ -2691,11 +3329,13 @@ impl Resolver {
                                     sp,
                                     map,
                                 );
+                                let mut seen_fns: Vec<String> = Vec::new();
                                 for mi in 0usize..tr.members.len() {
                                     let mem = &tr.members[mi];
                                     let (mname, msp, mkind, mghost) = match &mem.kind {
                                         TraitMemberKind::Fn(f) => {
                                             let (n, s) = self.decl_ident_text(f.name);
+                                            self.note_member(&n, s, &mut seen_fns);
                                             (n, s, DefKind::Fn, mem.mods.ghost_span.is_some())
                                         }
                                         TraitMemberKind::Law(l) => {
@@ -2704,6 +3344,9 @@ impl Resolver {
                                         }
                                         TraitMemberKind::AssocType { name: an, .. } => {
                                             let (n, s) = self.decl_ident_text(*an);
+                                            if is_primitive_name(n.as_str()) {
+                                                self.refuse_primitive_name(n.as_str(), s);
+                                            }
                                             (n, s, DefKind::AssocType, mem.mods.ghost_span.is_some())
                                         }
                                         TraitMemberKind::AssocConst { name: an, .. } => {
@@ -2871,7 +3514,10 @@ impl Resolver {
                                     map,
                                 );
                             }
-                            ItemKind::Impl(_) | ItemKind::Comptime(_) | ItemKind::Splice(_) | ItemKind::Error => {}
+                            ItemKind::Comptime(_) | ItemKind::Splice(_) => {
+                                self.has_expansions = true;
+                            }
+                            ItemKind::Impl(_) | ItemKind::Error => {}
                         }
                     }
                 }
@@ -2888,6 +3534,69 @@ impl Resolver {
         }
     }
 
+    /// Sets the module path of the file at the root of the tree being resolved.
+    pub fn set_root_mod_path(&mut self, path: &str) with Alloc {
+        self.root_mod_path = String::from_str(path);
+    }
+
+    /// Names the crate being resolved among `extern_crates`, which then holds all its modules.
+    pub fn set_own_crate(&mut self, name: &str) with Alloc {
+        self.own_crate = String::from_str(name);
+    }
+
+    /// The crate's module `name`, for `segs[i]` right after a `crate` head that no module in the
+    /// file's scope is called: `crate::str` beside `use lang::str::str;`, a primitive's name.
+    fn own_module(&self, head: PathSegKind, i: usize, name: &String) -> Option<(String, String)> with Alloc {
+        let PathSegKind::Crate(_) = head else { return Option::None; };
+        if i != 1usize {
+            return Option::None;
+        }
+        let Option::Some(ec) = self.extern_crates.get(&self.own_crate) else { return Option::None; };
+        if !ec.mods.contains_key(name) {
+            return Option::None;
+        }
+        Option::Some((self.own_crate.clone(), name.clone()))
+    }
+
+    /// How many segments after `crate` in `segs[0..end]` name the root file's own module, or 0.
+    fn own_path_segs(&self, mod_tree: &ModTree, segs: &[PathSegKind], end: usize) -> usize with Alloc {
+        let bs = self.root_mod_path.as_str().as_bytes();
+        if bs.len() == 0usize {
+            return 0usize;
+        }
+        let mut lo = 0usize;
+        let mut at = 1usize;
+        let mut i = 0usize;
+        while i <= bs.len()
+            decreases (bs.len() + 1usize) - i
+        {
+            let sep = i + 1usize < bs.len() && bs[i] == b':' && bs[i + 1usize] == b':';
+            if i == bs.len() || sep {
+                if at >= end || at >= segs.len() {
+                    return 0usize;
+                }
+                let PathSegKind::Ident(sp) = segs[at] else { return 0usize; };
+                let name = self.span_text(sp);
+                match self.root_mod_path.as_str().get(lo, i) {
+                    Option::Some(part) => if name.as_str() != part { return 0usize; },
+                    Option::None => return 0usize,
+                }
+                if at == 1usize && self.find_mod_child(mod_tree, ModId::ROOT, &name).is_some() {
+                    return 0usize;
+                }
+                at += 1usize;
+                if i == bs.len() {
+                    break;
+                }
+                i += 2usize;
+                lo = i;
+            } else {
+                i += 1usize;
+            }
+        }
+        at - 1usize
+    }
+
     /// Walks module segments `segs[0..end]` starting from `from_mod`, resolving both local crate
     /// modules and registered external dependency crate modules (`dep::mod::sub`) in O(end) time.
     fn resolve_mod_target(
@@ -2902,20 +3611,32 @@ impl Resolver {
         }
         let mut cur_mod = from_mod;
         let mut cur_ext: Option<(String, String)> = Option::None;
-        for i in 0usize..end {
-            match &cur_ext {
+        let mut start = 0usize;
+        if let PathSegKind::Crate(_) = segs[0usize] {
+            let own = self.own_path_segs(mod_tree, segs, end);
+            if own > 0usize {
+                cur_mod = ModId::ROOT;
+                start = own + 1usize;
+            }
+        }
+        for i in start..end {
+            let in_extern = match &cur_ext {
+                Option::Some((kname, mpath)) => Option::Some((kname.clone(), mpath.clone())),
+                Option::None => Option::None,
+            };
+            match in_extern {
                 Option::Some((kname, mpath)) => match segs[i] {
                     PathSegKind::Ident(sp) => {
                         let seg_name = self.span_text(sp);
-                        let mut next_path = mpath.clone();
+                        let mut next_path = mpath;
                         if !next_path.is_empty() {
                             next_path.push_str("::");
                         }
                         next_path.push_str(seg_name.as_str());
-                        match self.extern_crates.get(kname) {
+                        match self.extern_crates.get(&kname) {
                             Option::Some(ec) => {
                                 if ec.mods.contains_key(&next_path) {
-                                    cur_ext = Option::Some((kname.clone(), next_path));
+                                    cur_ext = Option::Some((kname, next_path));
                                 } else {
                                     return Option::None;
                                 }
@@ -2973,11 +3694,16 @@ impl Resolver {
                                             },
                                         }
                                     }
-                                    _ => return Option::None,
+                                    _ => match self.own_module(segs[0usize], i, &seg_name) {
+                                        Option::Some(own) => { cur_ext = Option::Some(own); }
+                                        Option::None => return Option::None,
+                                    },
                                 },
                                 _ => {
                                     if i == 0usize && self.extern_crates.contains_key(&seg_name) {
                                         cur_ext = Option::Some((seg_name, String::new()));
+                                    } else if let Option::Some(own) = self.own_module(segs[0usize], i, &seg_name) {
+                                        cur_ext = Option::Some(own);
                                     } else {
                                         return Option::None;
                                     }
@@ -3039,6 +3765,371 @@ impl Resolver {
         }
     }
 
+    /// The enum (or re-export of one) that `segs[0..end]` names.
+    fn enum_of_path(
+        &self,
+        mod_tree: &ModTree,
+        from_mod: ModId,
+        segs: &[PathSegKind],
+        end: usize,
+    ) -> Option<DefId> with Alloc {
+        if end == 0usize || end > segs.len() {
+            return Option::None;
+        }
+        let Option::Some(target) = self.resolve_mod_target(mod_tree, from_mod, segs, end - 1usize) else {
+            return Option::None;
+        };
+        let (name, _) = self.path_seg_text(segs[end - 1usize]);
+        match self.lookup_in_target(mod_tree, &target, from_mod, Namespace::Type, &name) {
+            LookupOutcome::Found(e) => match e.res {
+                Resolution::Def(DefKind::Enum | DefKind::TypeAlias, d) => Option::Some(d),
+                _ => Option::None,
+            },
+            _ => Option::None,
+        }
+    }
+
+    /// `use E::*;`: binds the variants of `owner`; returns whether anything is new.
+    fn glob_variants(&mut self, mod_id: ModId, owner: DefId, vis: VisScope, span: Span) -> bool with Alloc {
+        let midx = mod_id.index() as usize;
+        let mut to_add: Vec<(String, ScopeEntry)> = Vec::new();
+        match self.assoc.enum_variants.get(&owner) {
+            Option::Some(vs) => {
+                for i in 0usize..vs.len() {
+                    to_add.push((
+                        vs[i].0.clone(),
+                        ScopeEntry {
+                            res: Resolution::Def(DefKind::Variant, vs[i].1),
+                            vis,
+                            origin: BindingOrigin::GlobUse,
+                            span,
+                        },
+                    ));
+                }
+            }
+            // The variants of another crate's enum are not listed here.
+            Option::None => {
+                let _ = self.open_mods.insert(mod_id, true);
+            }
+        }
+        let mut changed = false;
+        if midx < self.mod_scopes.len() {
+            self.mod_scopes.update(midx, |sc| {
+                for i in 0usize..to_add.len() {
+                    if sc.values.insert_glob(to_add[i].0.clone(), to_add[i].1) {
+                        changed = true;
+                    }
+                }
+            });
+        }
+        changed
+    }
+
+    fn add_glob_source(&mut self, mod_id: ModId, source: ModId) with Alloc {
+        let mut list: Vec<ModId> = Vec::new();
+        if let Option::Some(old) = self.glob_sources.get(&mod_id) {
+            for i in 0usize..old.len() {
+                if old[i] == source {
+                    return;
+                }
+                list.push(old[i]);
+            }
+        }
+        list.push(source);
+        let _ = self.glob_sources.insert(mod_id, list);
+    }
+
+    /// Whether a path starting with `name` names a library or another crate.
+    fn names_crate(&self, name: &String) -> bool with Alloc {
+        name.as_str() == "lang" || name.as_str() == "std" || self.extern_crates.contains_key(name)
+    }
+
+    /// Records what each leaf of the `use` tree `tree` of `mod_id` reads: a module of this unit and
+    /// a name there, or something else.
+    fn import_sources(
+        &self,
+        mod_tree: &ModTree,
+        mod_id: ModId,
+        prefix: &[PathSegKind],
+        tree: &UseTree,
+        out: &mut HashMap<(ModId, String), Option<(ModId, String)>>,
+        limit: u32,
+    ) with Alloc
+        decreases limit
+    {
+        if limit == 0u32 {
+            return;
+        }
+        let mut full: Vec<PathSegKind> = Vec::with_capacity(prefix.len() + tree.prefix.segs.len());
+        for i in 0usize..prefix.len() {
+            full.push(prefix[i]);
+        }
+        for i in 0usize..tree.prefix.segs.len() {
+            full.push(tree.prefix.segs[i]);
+        }
+        let n = full.len();
+        let alias = match &tree.kind {
+            UseTreeKind::Group(children) => {
+                for i in 0usize..children.len() {
+                    self.import_sources(mod_tree, mod_id, full.as_slice(), &children[i], out, limit - 1u32);
+                }
+                return;
+            }
+            UseTreeKind::Glob => return,
+            UseTreeKind::Alias { alias, is_underscore: _ } => Option::Some(self.span_text(*alias)),
+            UseTreeKind::Simple => Option::None,
+        };
+        if n == 0usize {
+            return;
+        }
+        let (mut name, _) = self.path_seg_text(full[n - 1usize]);
+        // `use a::m::{self}` binds the module, which its own check covers.
+        let this_module = name.as_str() == "self" && n >= 2usize;
+        if this_module {
+            let (parent, _) = self.path_seg_text(full[n - 2usize]);
+            name = parent;
+        }
+        let from = match self.resolve_mod_target(mod_tree, mod_id, full.as_slice(), n - 1usize) {
+            Option::Some(ModTarget::Local(m)) => {
+                if this_module || (n == 1usize && self.names_crate(&name)) {
+                    Option::None
+                } else {
+                    Option::Some((m, name.clone()))
+                }
+            }
+            _ => Option::None,
+        };
+        let bound = match alias {
+            Option::Some(a) => a,
+            Option::None => name,
+        };
+        let _ = out.insert((mod_id, bound), from);
+    }
+
+    /// Follows the imports that would bring `name`, which `m` does not have, into it.
+    fn follow_import(
+        &self,
+        sources: &HashMap<(ModId, String), Option<(ModId, String)>>,
+        m: ModId,
+        name: &String,
+    ) -> ImportEnd with Alloc {
+        let mut cur = m;
+        let mut want = name.clone();
+        for _ in 0usize..(sources.len() + 1usize) {
+            let mut src = sources.get(&(cur, want.clone()));
+            if src.is_none() {
+                if self.is_unlisted(cur) || self.is_open(cur) {
+                    return ImportEnd::Elsewhere;
+                }
+                let mods = self.glob_closure(cur);
+                for i in 1usize..mods.len() {
+                    src = sources.get(&(mods[i], want.clone()));
+                    if src.is_some() {
+                        break;
+                    }
+                }
+            }
+            match src {
+                Option::None => return ImportEnd::Nothing,
+                Option::Some(Option::None) => return ImportEnd::Elsewhere,
+                Option::Some(Option::Some((next, from))) => {
+                    cur = *next;
+                    want = from.clone();
+                }
+            }
+        }
+        ImportEnd::Cycle
+    }
+
+    /// Reports the imports of `tree` that name nothing. A path that leaves this crate is for the
+    /// driver, which knows the other crates.
+    fn report_unresolved_use(
+        &mut self,
+        mod_tree: &ModTree,
+        mod_id: ModId,
+        prefix: &[PathSegKind],
+        tree: &UseTree,
+        sources: &HashMap<(ModId, String), Option<(ModId, String)>>,
+        limit: u32,
+    ) with Diag + Alloc
+        decreases limit
+    {
+        if limit == 0u32 {
+            return;
+        }
+        let mut full: Vec<PathSegKind> = Vec::with_capacity(prefix.len() + tree.prefix.segs.len());
+        for i in 0usize..prefix.len() {
+            full.push(prefix[i]);
+        }
+        for i in 0usize..tree.prefix.segs.len() {
+            full.push(tree.prefix.segs[i]);
+        }
+        let n = full.len();
+        let mut cycle = false;
+        match &tree.kind {
+            UseTreeKind::Group(children) => {
+                for i in 0usize..children.len() {
+                    self.report_unresolved_use(mod_tree, mod_id, full.as_slice(), &children[i], sources, limit - 1u32);
+                }
+                return;
+            }
+            UseTreeKind::Glob => {
+                if self.resolve_mod_target(mod_tree, mod_id, full.as_slice(), n).is_some()
+                    || self.enum_of_path(mod_tree, mod_id, full.as_slice(), n).is_some()
+                {
+                    return;
+                }
+                // Its names are unknown: report it once, not every use of them.
+                let _ = self.open_mods.insert(mod_id, true);
+            }
+            UseTreeKind::Simple | UseTreeKind::Alias { .. } => {
+                if n == 0usize {
+                    return;
+                }
+                let (name, _) = self.path_seg_text(full[n - 1usize]);
+                if name.as_str() == "self" {
+                    if self.resolve_mod_target(mod_tree, mod_id, full.as_slice(), n - 1usize).is_some()
+                        || self.enum_of_path(mod_tree, mod_id, full.as_slice(), n - 1usize).is_some()
+                    {
+                        return;
+                    }
+                } else if let Option::Some(target) = self.resolve_mod_target(mod_tree, mod_id, full.as_slice(), n - 1usize) {
+                    for k in 0usize..3usize {
+                        let ns = if k == 0usize { Namespace::Type } else if k == 1usize { Namespace::Value } else { Namespace::Attr };
+                        match self.lookup_in_target(mod_tree, &target, mod_id, ns, &name) {
+                            LookupOutcome::NotFound => {}
+                            _ => return,
+                        }
+                    }
+                    if let ModTarget::Local(m) = target {
+                        match self.follow_import(sources, m, &name) {
+                            ImportEnd::Elsewhere => return,
+                            ImportEnd::Cycle => {
+                                cycle = true;
+                            }
+                            ImportEnd::Nothing => {}
+                        }
+                    }
+                } else if let Option::Some(owner) = self.enum_of_path(mod_tree, mod_id, full.as_slice(), n - 1usize) {
+                    if self.assoc.lookup_member(owner, &name).is_some() || !self.assoc.enum_variants.contains_key(&owner) {
+                        return;
+                    }
+                }
+            }
+        }
+        if n == 0usize || self.has_expansions {
+            return;
+        }
+        // `use x;` names a crate or something of this unit.
+        let bare = n == 1usize && match full[0usize] {
+            PathSegKind::Ident(sp) => !self.names_crate(&self.span_text(sp)),
+            _ => false,
+        };
+        if !cycle && !bare && !self.leads_into_unit(mod_tree, mod_id, full[0usize]) {
+            return;
+        }
+        // A module whose file was not given holds names no one can list.
+        for k in 1usize..n {
+            if let Option::Some(ModTarget::Local(m)) = self.resolve_mod_target(mod_tree, mod_id, full.as_slice(), k) {
+                if self.is_unlisted(m) {
+                    return;
+                }
+            }
+        }
+        let mut msg = String::from_str("unresolved import `");
+        for i in 0usize..n {
+            if i > 0usize {
+                msg.push_str("::");
+            }
+            let (s, _) = self.path_seg_text(full[i]);
+            msg.push_str(s.as_str());
+        }
+        if let UseTreeKind::Glob = &tree.kind {
+            msg.push_str("::*");
+        }
+        msg.push('`');
+        emit_resolve_error_at("unknown-name", msg.as_str(), tree.span);
+    }
+
+    /// Whether an import starting with `head` can only mean something in this unit.
+    fn leads_into_unit(&self, mod_tree: &ModTree, mod_id: ModId, head: PathSegKind) -> bool with Alloc {
+        if self.import_is_local(mod_tree, mod_id, head) {
+            return true;
+        }
+        let PathSegKind::Ident(sp) = head else { return false; };
+        let name = self.span_text(sp);
+        if name.as_str() == "lang" || name.as_str() == "std" || self.extern_crates.contains_key(&name) {
+            return false;
+        }
+        // A module of this unit that the path does not reach from here.
+        for i in 0usize..mod_tree.len() {
+            if self.find_mod_child(mod_tree, ModId(u32::truncate(i)), &name).is_some() {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// The primitive an `as` target names, by its name, a path to its declaration, or an alias of
+    /// one: `type Wide = u64;` converts as `u64` does.
+    fn cast_target(&self, mod_tree: &ModTree, mod_id: ModId, arena: &AstArena, segs: &[PathSegKind], limit: u32) -> Option<PrimTyName> with Alloc
+        decreases limit
+    {
+        let n = segs.len();
+        if n == 0usize || limit == 0u32 {
+            return Option::None;
+        }
+        let (last, _) = self.path_seg_text(segs[n - 1usize]);
+        let found = match self.resolve_mod_target(mod_tree, mod_id, segs, n - 1usize) {
+            Option::Some(target) => self.lookup_in_target(mod_tree, &target, mod_id, Namespace::Type, &last),
+            Option::None => LookupOutcome::NotFound,
+        };
+        if let LookupOutcome::Found(e) = &found {
+            // A crate's own struct or enum is no cast target, even one named like a primitive.
+            if let Resolution::Def(DefKind::Struct | DefKind::Enum, _) = e.res {
+                if self.declares(&last) {
+                    return Option::None;
+                }
+            }
+            if let Resolution::Def(_, d) = e.res {
+                if let Option::Some(alias) = self.alias_targets.get(&d) {
+                    let (home, ty) = *alias;
+                    let Option::Some(t) = arena.types.get(ty) else { return Option::None; };
+                    let TypeKind::Path { path, index_expr: _ } = &t.kind else { return Option::None; };
+                    let mut body: Vec<PathSegKind> = Vec::with_capacity(path.segs.len());
+                    for i in 0usize..path.segs.len() {
+                        if path.segs[i].args.is_some() {
+                            return Option::None;
+                        }
+                        body.push(path.segs[i].kind);
+                    }
+                    return self.cast_target(mod_tree, home, arena, body.as_slice(), limit - 1u32);
+                }
+            }
+        }
+        if n > 1usize {
+            match found {
+                LookupOutcome::Found(e) => {
+                    // A library exports its primitives as types; a crate cannot declare one.
+                    let Resolution::Def(DefKind::PrimType | DefKind::TypeAlias, _) = e.res else { return Option::None; };
+                }
+                // A library may be only partly loaded.
+                LookupOutcome::NotFound => {
+                    if !(self.partial_externs && (self.span_is(segs[0usize], "lang") || self.span_is(segs[0usize], "std"))) {
+                        return Option::None;
+                    }
+                }
+                _ => return Option::None,
+            }
+        }
+        classify_prim_ty(last.as_str())
+    }
+
+    fn span_is(&self, seg: PathSegKind, name: &str) -> bool with Alloc {
+        let (s, _) = self.path_seg_text(seg);
+        s.as_str() == name
+    }
+
     /// Resolves one `UseTree` against local `mod_scopes` and registered `extern_crates`, inserting
     /// direct or glob bindings while enforcing visibility (`VisScope::Pub` across crates).
     fn apply_use_tree(
@@ -3086,13 +4177,18 @@ impl Resolver {
             }
             UseTreeKind::Glob => {
                 match self.resolve_mod_target(mod_tree, mod_id, full.as_slice(), full.len()) {
-                    Option::None => (false, false),
+                    // `use E::*;`: the variants of an enum.
+                    Option::None => match self.enum_of_path(mod_tree, mod_id, full.as_slice(), full.len()) {
+                        Option::Some(owner) => (self.glob_variants(mod_id, owner, vis, tree.span), true),
+                        Option::None => (false, false),
+                    },
                     Option::Some(ModTarget::Local(target_mod)) => {
                         let tidx = target_mod.index() as usize;
                         let midx = mod_id.index() as usize;
                         if tidx >= self.mod_scopes.len() || midx >= self.mod_scopes.len() {
                             return (false, false);
                         }
+                        self.add_glob_source(mod_id, target_mod);
                         let mut to_add_t: Vec<(String, ScopeEntry)> = Vec::new();
                         let mut to_add_v: Vec<(String, ScopeEntry)> = Vec::new();
                         let mut to_add_a: Vec<(String, ScopeEntry)> = Vec::new();
@@ -3178,6 +4274,9 @@ impl Resolver {
                         let midx = mod_id.index() as usize;
                         if midx >= self.mod_scopes.len() {
                             return (false, false);
+                        }
+                        if self.partial_externs {
+                            let _ = self.open_mods.insert(mod_id, true);
                         }
                         let mut to_add_t: Vec<(String, ScopeEntry)> = Vec::new();
                         let mut to_add_v: Vec<(String, ScopeEntry)> = Vec::new();
@@ -3268,16 +4367,47 @@ impl Resolver {
                 let (orig_name, last_sp) = self.path_seg_text(full[last_idx]);
                 let bind_name = match &tree.kind {
                     UseTreeKind::Alias { alias, is_underscore } => {
+                        // Binds nothing: what it names is checked with the unresolved imports.
                         if *is_underscore {
-                            return (false, true);
+                            return (false, false);
                         }
                         self.span_text(*alias)
                     }
                     _ => orig_name.clone(),
                 };
+                let _ = self.imported_names.insert(bind_name.clone(), orig_name.clone());
+                let _ = self.mod_imports.insert((mod_id, bind_name.clone()), true);
+                if orig_name.as_str() == "self" && last_idx > 0usize {
+                    let (parent_name, _) = self.path_seg_text(full[last_idx - 1usize]);
+                    let _ = self.mod_imports.insert((mod_id, parent_name.clone()), true);
+                    let _ = self.imported_names.insert(parent_name.clone(), parent_name);
+                }
                 let target = match self.resolve_mod_target(mod_tree, mod_id, full.as_slice(), last_idx) {
                     Option::Some(t) => t,
-                    Option::None => return (false, false),
+                    // `use E::A;`: one variant.
+                    Option::None => match self.enum_of_path(mod_tree, mod_id, full.as_slice(), last_idx) {
+                        Option::Some(owner) => match self.assoc.lookup_member(owner, &orig_name) {
+                            Option::Some((DefKind::Variant, v)) => {
+                                let imp = ScopeEntry {
+                                    res: Resolution::Def(DefKind::Variant, v),
+                                    vis,
+                                    origin: BindingOrigin::ExplicitUse,
+                                    span: last_sp,
+                                };
+                                let midx = mod_id.index() as usize;
+                                let mut changed = false;
+                                self.mod_scopes.update(midx, |sc| {
+                                    if sc.values.insert_direct(bind_name.clone(), imp) {
+                                        changed = true;
+                                    }
+                                });
+                                return (changed, true);
+                            }
+                            // The variants of another crate's enum are not listed here.
+                            _ => return (false, !self.assoc.enum_variants.contains_key(&owner)),
+                        },
+                        Option::None => return (false, false),
+                    },
                 };
                 let t_out = self.lookup_in_target(mod_tree, &target, mod_id, Namespace::Type, &orig_name);
                 let v_out = self.lookup_in_target(mod_tree, &target, mod_id, Namespace::Value, &orig_name);
@@ -3426,6 +4556,33 @@ impl Resolver {
                 break;
             }
         }
+        let mut unresolved: Vec<usize> = Vec::new();
+        for i in 0usize..pending_uses.len() {
+            if !pending_uses[i].settled {
+                unresolved.push(i);
+            }
+        }
+        if unresolved.is_empty() {
+            return;
+        }
+        let mut sources: HashMap<(ModId, String), Option<(ModId, String)>> = HashMap::new();
+        for i in 0usize..pending_uses.len() {
+            let mid = pending_uses[i].mod_id;
+            if let Option::Some(it) = arena.items.get(pending_uses[i].item_id) {
+                if let ItemKind::Use(ut) = &it.kind {
+                    self.import_sources(mod_tree, mid, empty_prefix.as_slice(), ut, &mut sources, 16u32);
+                }
+            }
+        }
+        for u in 0usize..unresolved.len() {
+            let i = unresolved[u];
+            let mid = pending_uses[i].mod_id;
+            if let Option::Some(it) = arena.items.get(pending_uses[i].item_id) {
+                if let ItemKind::Use(ut) = &it.kind {
+                    self.report_unresolved_use(mod_tree, mid, empty_prefix.as_slice(), ut, &sources, 16u32);
+                }
+            }
+        }
     }
 
     /// Resolves a `UsePath` in `Namespace::Attr` (closed 11 built-ins + library attributes/expanders).
@@ -3435,6 +4592,7 @@ impl Resolver {
         mod_id: ModId,
         arena: &AstArena,
         aid: AttrId,
+        site: AttrSite,
         map: &mut ResolveMap,
     ) with Diag + Alloc {
         match arena.attrs.get(aid) {
@@ -3442,9 +4600,27 @@ impl Resolver {
             Option::Some(a) => {
                 if a.path.segs.len() == 1usize {
                     let (name, _) = self.path_seg_text(a.path.segs[0usize]);
+                    // A contract written as an attribute is refused, whatever an import names so.
+                    if is_clause_word(name.as_bytes()) {
+                        let _ = map.attr_res.insert(aid, Resolution::Err);
+                        refuse_unknown_attr(name.as_str(), a.span);
+                        return;
+                    }
+                    // An aliased import is checked as what it imports.
+                    let known = match self.imported_names.get(&name) {
+                        Option::Some(orig) => orig.clone(),
+                        Option::None => name.clone(),
+                    };
+                    // Every later pass knows `derive` by name.
+                    if known.as_str() == "derive" && name.as_str() != "derive" {
+                        let _ = map.attr_res.insert(aid, Resolution::Err);
+                        emit_resolve_error_at("unknown-attribute", "`derive` is read only under its own name, not an alias", a.span);
+                        return;
+                    }
                     match classify_builtin_attr(name.as_bytes()) {
                         Option::Some(bi) => {
                             let _ = map.attr_res.insert(aid, Resolution::BuiltinAttr(bi));
+                            self.check_attr(arena, a, name.as_str(), site);
                             return;
                         }
                         Option::None => {}
@@ -3452,6 +4628,7 @@ impl Resolver {
                     match self.lookup_in_mod(mod_tree, mod_id, mod_id, Namespace::Attr, &name) {
                         LookupOutcome::Found(entry) => {
                             let _ = map.attr_res.insert(aid, entry.res);
+                            self.check_attr(arena, a, known.as_str(), site);
                         }
                         LookupOutcome::GlobAmbiguity { .. } => {
                             emit_resolve_diag(
@@ -3473,6 +4650,18 @@ impl Resolver {
                         }
                         LookupOutcome::NotFound => {
                             let _ = map.attr_res.insert(aid, Resolution::Err);
+                            // A file checked on its own does not load the libraries, so an
+                            // attribute one of them declares resolves to nothing here.  The test
+                            // runner's and prover's inner directives need no `use`.
+                            let directive = site.kind == SiteKind::Inner
+                                && match known.as_bytes() { b"oracle" | b"run" | b"auto" => true, _ => false };
+                            let imported = (self.imported_names.contains_key(&name) || self.is_open(mod_id))
+                                && is_library_attr(known.as_bytes());
+                            if directive || imported {
+                                self.check_attr(arena, a, known.as_str(), site);
+                            } else {
+                                refuse_unknown_attr(name.as_str(), a.span);
+                            }
                         }
                     }
                 } else {
@@ -3483,6 +4672,7 @@ impl Resolver {
                             match self.lookup_in_target(mod_tree, &target, mod_id, Namespace::Attr, &name) {
                                 LookupOutcome::Found(e) => {
                                     let _ = map.attr_res.insert(aid, e.res);
+                                    self.check_attr(arena, a, name.as_str(), site);
                                 }
                                 LookupOutcome::Private(_) => {
                                     emit_resolve_diag(
@@ -3495,15 +4685,28 @@ impl Resolver {
                                 }
                                 _ => {
                                     let _ = map.attr_res.insert(aid, Resolution::Err);
+                                    refuse_unknown_attr(name.as_str(), a.span);
                                 }
                             }
                         }
                         Option::None => {
                             let _ = map.attr_res.insert(aid, Resolution::Err);
+                            let (root, _) = self.path_seg_text(a.path.segs[0usize]);
+                            let library = match root.as_bytes() {
+                                b"std" | b"lang" | b"tactics_api" | b"derive" | b"tools" | b"compiler" => true,
+                                _ => false,
+                            };
+                            if library && is_library_attr(name.as_bytes()) {
+                                self.check_attr(arena, a, name.as_str(), site);
+                            } else {
+                                refuse_unknown_attr(name.as_str(), a.span);
+                            }
                         }
                     }
                 }
                 // Resolve positional path args (e.g. `#[derive(Copy, Eq)]`) in type namespace.
+                let derives = a.path.segs.len() > 0usize
+                    && self.path_seg_text(a.path.segs[a.path.segs.len() - 1usize]).0.as_str() == "derive";
                 if let Option::Some(args) = &a.args {
                     for gi in 0usize..args.len() {
                         if let AttrArgAst::Pos(eid) = &args[gi] {
@@ -3511,6 +4714,15 @@ impl Resolver {
                                 if let ExprKind::Path(p) = &ex.kind {
                                     if p.segs.len() == 1usize {
                                         let (tname, _) = self.path_seg_text(p.segs[0usize].kind);
+                                        // A library deriver is a name in scope; anything else derives nothing.
+                                        if derives && !self.has_expansions && !is_builtin_derive(tname.as_bytes())
+                                            && !self.in_scope(mod_tree, mod_id, &tname)
+                                        {
+                                            let mut msg = String::from_str("nothing derives `");
+                                            msg.push_str(tname.as_str());
+                                            msg.push('`');
+                                            emit_resolve_error_at("unknown-derive", msg.as_str(), ex.span);
+                                        }
                                         if let LookupOutcome::Found(e) =
                                             self.lookup_in_mod(mod_tree, mod_id, mod_id, Namespace::Type, &tname)
                                         {
@@ -3526,8 +4738,200 @@ impl Resolver {
         }
     }
 
+    /// Resolves and checks the attributes of a `trait`, `impl` or `effect` member.
+    fn resolve_member_attrs(
+        &self,
+        mod_tree: &ModTree,
+        mod_id: ModId,
+        arena: &AstArena,
+        attrs: IdRange<AttrAst>,
+        site: AttrSite,
+        map: &mut ResolveMap,
+    ) with Diag + Alloc {
+        for i in 0u32..attrs.len() {
+            self.resolve_attr_id(mod_tree, mod_id, arena, attrs.at(i), site, map);
+        }
+    }
+
+    /// Refuses the attribute `a`, known as `name`, unless something reads it at `site`.
+    fn check_attr(&self, arena: &AstArena, a: &AttrAst, name: &str, site: AttrSite) with Diag + Alloc {
+        if !attr_read_at(name.as_bytes(), site) {
+            let mut msg = String::from_str("nothing reads `#[");
+            msg.push_str(name);
+            msg.push_str("]` here");
+            emit_resolve_error_at("misplaced-attribute", msg.as_str(), a.span);
+        } else if !self.attr_args_read(arena, name.as_bytes(), a) {
+            let mut msg = String::from_str("nothing reads these arguments of `#[");
+            msg.push_str(name);
+            msg.push_str("]`");
+            emit_resolve_error_at("bad-attribute-args", msg.as_str(), a.span);
+        }
+    }
+
+    /// The expression of the positional argument `i` of `a`.
+    fn attr_arg(&self, arena: &AstArena, a: &AttrAst, i: usize) -> Option<ExprId> {
+        let Option::Some(args) = &a.args else { return Option::None; };
+        if i >= args.len() {
+            return Option::None;
+        }
+        match &args[i] {
+            AttrArgAst::Pos(e) => Option::Some(*e),
+            AttrArgAst::Named { .. } => Option::None,
+        }
+    }
+
+    fn attr_arg_is_str(&self, arena: &AstArena, a: &AttrAst, i: usize) -> bool {
+        let Option::Some(e) = self.attr_arg(arena, a, i) else { return false; };
+        let Option::Some(x) = arena.exprs.get(e) else { return false; };
+        match &x.kind {
+            ExprKind::Lit(LitAst::Str(_)) => true,
+            _ => false,
+        }
+    }
+
+    fn expr_is_path(&self, arena: &AstArena, e: ExprId) -> bool {
+        let Option::Some(x) = arena.exprs.get(e) else { return false; };
+        match &x.kind {
+            ExprKind::Path(_) => true,
+            _ => false,
+        }
+    }
+
+    /// The single identifier `e` names, or nothing.
+    fn expr_word(&self, arena: &AstArena, e: ExprId) -> String with Alloc {
+        let Option::Some(x) = arena.exprs.get(e) else { return String::new(); };
+        match &x.kind {
+            ExprKind::Path(tp) => if tp.segs.len() == 1usize {
+                let (n, _) = self.path_seg_text(tp.segs[0usize].kind);
+                n
+            } else {
+                String::new()
+            },
+            _ => String::new(),
+        }
+    }
+
+    fn attr_arg_word(&self, arena: &AstArena, a: &AttrAst, i: usize) -> String with Alloc {
+        match self.attr_arg(arena, a, i) {
+            Option::Some(e) => self.expr_word(arena, e),
+            Option::None => String::new(),
+        }
+    }
+
+    /// Whether something reads the arguments `a` gives the attribute `name`.
+    fn attr_args_read(&self, arena: &AstArena, name: &[u8], a: &AttrAst) -> bool with Alloc {
+        let n = match &a.args {
+            Option::Some(args) => args.len(),
+            Option::None => 0usize,
+        };
+        // How many of the arguments are positional paths.
+        let mut paths = 0usize;
+        let mut positional = 0usize;
+        for i in 0usize..n {
+            if let Option::Some(e) = self.attr_arg(arena, a, i) {
+                positional += 1usize;
+                if self.expr_is_path(arena, e) {
+                    paths += 1usize;
+                }
+            }
+        }
+        match name {
+            b"dict" | b"tactic" | b"test" | b"cold" | b"simp" | b"ext" | b"elim" | b"rule"
+            | b"lint" | b"metric" => n == 0usize,
+            b"prim" | b"lang" | b"syscall" | b"doc" => n == 1usize && self.attr_arg_is_str(arena, a, 0usize),
+            b"ext_op" => n == 1usize && (self.attr_arg_is_str(arena, a, 0usize) || paths == 1usize),
+            b"kernel" => self.attr_arg_is_str(arena, a, 0usize)
+                && (n == 1usize || (n == 2usize && self.attr_arg_word(arena, a, 1usize).as_str() == "contract")),
+            b"ffi" => {
+                if !self.attr_arg_is_str(arena, a, 0usize) || n > 2usize {
+                    return false;
+                }
+                if n == 1usize {
+                    return true;
+                }
+                let Option::Some(args) = &a.args else { return false; };
+                match &args[1usize] {
+                    AttrArgAst::Named { name: key, value, span: _ } =>
+                        self.span_text(*key).as_str() == "satisfied_by" && self.expr_is_path(arena, *value),
+                    AttrArgAst::Pos(_) => false,
+                }
+            }
+            b"attribute" => {
+                // The declared name must not be taken by a built-in or a clause.
+                let declared = self.attr_arg_word(arena, a, 0usize);
+                if declared.is_empty() || classify_builtin_attr(declared.as_bytes()).is_some()
+                    || is_clause_word(declared.as_bytes()) || n > 2usize
+                {
+                    return false;
+                }
+                if n == 1usize {
+                    return true;
+                }
+                let Option::Some(e) = self.attr_arg(arena, a, 1usize) else { return false; };
+                let Option::Some(x) = arena.exprs.get(e) else { return false; };
+                match &x.kind {
+                    ExprKind::Call { callee, .. } => self.expr_word(arena, *callee).as_str() == "adds",
+                    _ => false,
+                }
+            }
+            b"target" => n == 1usize && self.attr_arg_word(arena, a, 0usize).as_str() == "a64",
+            b"must_use" => n == 0usize || (n == 1usize && self.attr_arg_is_str(arena, a, 0usize)),
+            b"inline" => {
+                let word = self.attr_arg_word(arena, a, 0usize);
+                n == 0usize || (n == 1usize && (word.as_str() == "always" || word.as_str() == "never"))
+            }
+            b"deriver" | b"quote_of" | b"dispatch_by" => n == 1usize && paths == 1usize,
+            b"derive" => paths == n,
+            b"allow" | b"warn" | b"deny" | b"auto" => n > 0usize && paths == n,
+            b"repr" => n > 0usize && positional == n,
+            b"run" => {
+                let Option::Some(e) = self.attr_arg(arena, a, 0usize) else { return false; };
+                let Option::Some(x) = arena.exprs.get(e) else { return false; };
+                match &x.kind {
+                    ExprKind::Lit(LitAst::Int { .. }) => n == 1usize,
+                    _ => false,
+                }
+            }
+            _ => true,
+        }
+    }
+
+    /// Whether every segment of `tp` is an identifier starting in lower case.
+    fn all_lower_case(&self, tp: &TypePathAst) -> bool with Alloc {
+        for i in 0usize..tp.segs.len() {
+            let PathSegKind::Ident(sp) = tp.segs[i].kind else { return false; };
+            let name = self.span_text(sp);
+            if name.is_empty() {
+                return false;
+            }
+            let first = name.as_str().as_bytes()[0usize];
+            if !(first == b'_' || (first >= b'a' && first <= b'z')) {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Resolves a `TypePathAst` in `ns` (`Type` or `Value`), handling lexical ribs, `Self`,
     /// primitive types, built-in effects, associated items, enum variants, and generated `::` items.
+    /// Whether the first segment of `tp` names a type or `const` parameter in scope.
+    fn head_is_generic(&self, tp: &TypePathAst) -> bool with Alloc {
+        if tp.segs.len() == 0usize {
+            return false;
+        }
+        let PathSegKind::Ident(_) = tp.segs[0usize].kind else {
+            return false;
+        };
+        let (name, _) = self.path_seg_text(tp.segs[0usize].kind);
+        match self.lookup_lexical(&name, self.current_hygiene) {
+            Option::Some(r) => match r {
+                Resolution::Def(k, _) => k == DefKind::GenericTypeParam || k == DefKind::GenericConstParam,
+                _ => false,
+            },
+            Option::None => false,
+        }
+    }
+
     fn resolve_type_path(
         &self,
         mod_tree: &ModTree,
@@ -3790,6 +5194,9 @@ impl Resolver {
         }
         match &cj.args {
             Option::Some(args) => {
+                // A tactic's arguments name its combinators (`then`, `cases`, ..) without imports.
+                let saved = self.in_tactic_args;
+                self.in_tactic_args = true;
                 for i in 0usize..args.len() {
                     match args[i] {
                         JArgAst::Expr(eid) => {
@@ -3798,6 +5205,7 @@ impl Resolver {
                         JArgAst::Hole(_) => {}
                     }
                 }
+                self.in_tactic_args = saved;
             }
             Option::None => {}
         }
@@ -3824,6 +5232,9 @@ impl Resolver {
                 TypeKind::Path { path, index_expr } => {
                     let res = self.resolve_type_path(mod_tree, mod_id, path, Namespace::Type);
                     let _ = map.type_res.insert(tid, res);
+                    if res == Resolution::Err && index_expr.is_none() {
+                        self.check_unknown_type_name(mod_tree, mod_id, path);
+                    }
                     for i in 0usize..path.segs.len() {
                         match &path.segs[i].args {
                             Option::Some(args) => {
@@ -3844,8 +5255,16 @@ impl Resolver {
                     let res = self.resolve_qual_path(mod_tree, mod_id, arena, qp, Namespace::Type, map, limit - 1u32);
                     let _ = map.type_res.insert(tid, res);
                 }
-                TypeKind::Ref { inner, .. }
-                | TypeKind::RawPtr { inner, .. }
+                TypeKind::Ref { label, inner, .. } => {
+                    if let Option::Some(sp) = label {
+                        let text = self.span_text(*sp);
+                        if text.as_str() == "'static" {
+                            let _ = map.static_refs.insert(tid, true);
+                        }
+                    }
+                    self.resolve_type(mod_tree, mod_id, arena, *inner, map, limit - 1u32);
+                }
+                TypeKind::RawPtr { inner, .. }
                 | TypeKind::Slice(inner) => {
                     self.resolve_type(mod_tree, mod_id, arena, *inner, map, limit - 1u32);
                 }
@@ -3965,7 +5384,23 @@ impl Resolver {
                     let _ = self.resolve_type_path(mod_tree, mod_id, tp, Namespace::Type);
                 }
                 BoundAst::Trait { path, fn_sugar, .. } => {
-                    let _ = self.resolve_type_path(mod_tree, mod_id, path, Namespace::Type);
+                    if let Resolution::Def(_, d) = self.resolve_type_path(mod_tree, mod_id, path, Namespace::Type) {
+                        let at = (path.span.file.index(), path.span.lo, path.span.hi);
+                        let same = match map.bound_res.get(&at) {
+                            Option::Some(Option::Some(old)) => *old == d,
+                            Option::Some(Option::None) => false,
+                            Option::None => true,
+                        };
+                        let _ = map.bound_res.insert(at, if same { Option::Some(d) } else { Option::None });
+                    } else {
+                        self.check_unknown_bound(mod_tree, mod_id, path);
+                    }
+                    // `Tr<X = T>` and `Tr<T>` name types too.
+                    for si in 0usize..path.segs.len() {
+                        if let Option::Some(gargs) = &path.segs[si].args {
+                            self.resolve_generic_args(mod_tree, mod_id, arena, gargs.as_slice(), map, limit - 1u32);
+                        }
+                    }
                     match fn_sugar {
                         Option::Some(fs) => {
                             for j in 0usize..fs.params.len() {
@@ -4009,7 +5444,9 @@ impl Resolver {
         for i in 0usize..row.effects.len() {
             match &row.effects[i] {
                 EffectRefAst::Path(tp) => {
-                    let _ = self.resolve_type_path(mod_tree, mod_id, tp, Namespace::Type);
+                    if self.resolve_type_path(mod_tree, mod_id, tp, Namespace::Type) == Resolution::Err {
+                        self.check_unknown_effect(mod_tree, mod_id, tp);
+                    }
                 }
                 EffectRefAst::QualPath(qp) => {
                     let _ = self.resolve_qual_path(mod_tree, mod_id, arena, qp, Namespace::Type, map, limit - 1u32);
@@ -4032,10 +5469,15 @@ impl Resolver {
         if limit == 0u32 {
             return;
         }
+        let mut seen: Vec<String> = Vec::new();
         for i in 0usize..params.len() {
             match &params[i] {
                 GenericParamAst::Type { name, bounds, default_ty, span } => {
                     let nm = self.span_text(*name);
+                    self.note_member(&nm, *name, &mut seen);
+                    if is_primitive_name(nm.as_str()) {
+                        self.refuse_primitive_name(nm.as_str(), *name);
+                    }
                     let gid = self.fresh_def();
                     map.defs.push(DefInfo {
                         id: gid,
@@ -4061,6 +5503,10 @@ impl Resolver {
                 }
                 GenericParamAst::Const { name, ty, default_val: _, span } => {
                     let nm = self.span_text(*name);
+                    self.note_member(&nm, *name, &mut seen);
+                    if is_primitive_name(nm.as_str()) {
+                        self.refuse_primitive_name(nm.as_str(), *name);
+                    }
                     let gid = self.fresh_def();
                     map.defs.push(DefInfo {
                         id: gid,
@@ -4080,6 +5526,7 @@ impl Resolver {
                 }
                 GenericParamAst::Effect { name, span } => {
                     let nm = self.span_text(*name);
+                    self.note_member(&nm, *name, &mut seen);
                     let gid = self.fresh_def();
                     map.defs.push(DefInfo {
                         id: gid,
@@ -4097,6 +5544,191 @@ impl Resolver {
                     self.bind_in_top_rib(nm, Resolution::Def(DefKind::GenericEffectParam, gid), false);
                 }
                 GenericParamAst::Label(_) | GenericParamAst::Splice(_) => {}
+            }
+        }
+    }
+
+    /// The constant, variant or unit struct a bare pattern `name` means.
+    fn names_constant(&self, mod_tree: &ModTree, mod_id: ModId, name: &String) -> Option<Resolution> with Alloc {
+        match self.lookup_in_mod(mod_tree, mod_id, mod_id, Namespace::Value, name) {
+            LookupOutcome::Found(entry) => match entry.res {
+                Resolution::Def(DefKind::Const | DefKind::Variant | DefKind::Struct, _) => Option::Some(entry.res),
+                _ => Option::None,
+            },
+            _ => Option::None,
+        }
+    }
+
+    fn refuse_constant_binder(&self, name: &str, sp: Span) with Diag + Alloc {
+        let mut msg = String::from_str("`");
+        msg.push_str(name);
+        msg.push_str("` names a constant or variant here, so it cannot bind: rename it");
+        emit_resolve_error_at("shadows-constant", msg.as_str(), sp);
+    }
+
+    /// Resolves a pattern that must bind its names: a parameter, plain `let` or binder.
+    fn resolve_binder_pat(
+        &mut self,
+        mod_tree: &ModTree,
+        mod_id: ModId,
+        arena: &AstArena,
+        pat_id: PatId,
+        map: &mut ResolveMap,
+        limit: u32,
+    ) with Diag + Alloc
+        decreases limit
+    {
+        if limit == 0u32 {
+            return;
+        }
+        let saved = self.irrefutable;
+        self.irrefutable = true;
+        self.resolve_pat(mod_tree, mod_id, arena, pat_id, false, map, limit - 1u32);
+        self.irrefutable = saved;
+    }
+
+    /// `refuse_duplicate_binders` for a single pattern.
+    fn refuse_repeated_names(&self, arena: &AstArena, map: &ResolveMap, pid: PatId) with Diag + Alloc {
+        let mut seen: Vec<String> = Vec::new();
+        self.collect_binders(arena, map, pid, &mut seen, 64u32);
+    }
+
+    /// Refuses a name bound twice by the patterns `pats` of one parameter list or binder: the later
+    /// binding would hide the earlier one.
+    fn refuse_duplicate_binders(&self, arena: &AstArena, map: &ResolveMap, pats: &Vec<PatId>) with Diag + Alloc {
+        let mut seen: Vec<String> = Vec::new();
+        for i in 0usize..pats.len() {
+            self.collect_binders(arena, map, pats[i], &mut seen, 64u32);
+        }
+    }
+
+    fn collect_binders(&self, arena: &AstArena, map: &ResolveMap, pid: PatId, seen: &mut Vec<String>, limit: u32)
+        with Diag + Alloc
+        decreases limit
+    {
+        if limit == 0u32 {
+            return;
+        }
+        let Option::Some(p) = arena.pats.get(pid) else { return; };
+        match &p.kind {
+            PatKind::Ident { name, subpat, .. } => {
+                if let Option::Some(Resolution::Local(_)) = map.pat_res.get(&pid) {
+                    self.note_binder(*name, seen);
+                }
+                if let Option::Some(s) = subpat {
+                    self.collect_binders(arena, map, *s, seen, limit - 1u32);
+                }
+            }
+            PatKind::Ref { inner, .. } => self.collect_binders(arena, map, *inner, seen, limit - 1u32),
+            PatKind::Tuple(elems) | PatKind::Slice(elems) | PatKind::TupleStruct { elems, .. } => {
+                for i in 0usize..elems.len() {
+                    match &elems[i] {
+                        PatElem::Pat { pat: ep, .. } => self.collect_binders(arena, map, *ep, seen, limit - 1u32),
+                        PatElem::Rest { binding, .. } => {
+                            if let Option::Some(bsp) = binding {
+                                self.note_binder(*bsp, seen);
+                            }
+                        }
+                    }
+                }
+            }
+            PatKind::Struct { fields, .. } => {
+                for i in 0usize..fields.len() {
+                    if let FieldPatAst::Field { field_name, pat: fpat, .. } = &fields[i] {
+                        match fpat {
+                            Option::Some(fp) => self.collect_binders(arena, map, *fp, seen, limit - 1u32),
+                            Option::None => self.note_binder(*field_name, seen),
+                        }
+                    }
+                }
+            }
+            // Every alternative binds the same names: each is checked on its own.
+            PatKind::Or(alts) => {
+                let base = seen.len();
+                for i in 0usize..alts.len() {
+                    let mut local: Vec<String> = Vec::new();
+                    for k in 0usize..base {
+                        local.push(seen[k].clone());
+                    }
+                    self.collect_binders(arena, map, alts[i], &mut local, limit - 1u32);
+                    if i == 0usize {
+                        for k in base..local.len() {
+                            seen.push(local[k].clone());
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Generic parameters, fields, variants and trait functions are looked up by name, so a second
+    /// of one name would take the first's place.
+    fn note_member(&self, name: &String, sp: Span, seen: &mut Vec<String>) with Diag + Alloc {
+        if name.is_empty() {
+            return;
+        }
+        for i in 0usize..seen.len() {
+            if seen[i].as_str() == name.as_str() {
+                let mut msg = String::from_str("`");
+                msg.push_str(name.as_str());
+                msg.push_str("` is declared twice here: rename one");
+                emit_resolve_error_at("duplicate-def", msg.as_str(), sp);
+                return;
+            }
+        }
+        seen.push(name.clone());
+    }
+
+    fn note_fields(&self, body: &StructBodyAst) with Diag + Alloc {
+        let StructBodyAst::Record(fs) = body else { return; };
+        let mut seen: Vec<String> = Vec::new();
+        for i in 0usize..fs.len() {
+            if let FieldDeclAst::Field { name, span, .. } = &fs[i] {
+                let (nm, _) = self.decl_ident_text(*name);
+                self.note_member(&nm, *span, &mut seen);
+            }
+        }
+    }
+
+    fn note_binder(&self, sp: Span, seen: &mut Vec<String>) with Diag + Alloc {
+        let nm = self.span_text(sp);
+        for i in 0usize..seen.len() {
+            if seen[i].as_str() == nm.as_str() {
+                let mut msg = String::from_str("`");
+                msg.push_str(nm.as_str());
+                msg.push_str("` is bound twice here: rename one");
+                emit_resolve_error_at("duplicate-binding", msg.as_str(), sp);
+                return;
+            }
+        }
+        seen.push(nm);
+    }
+
+    /// Adds to `soft_names` the variables of a quantifier and of those its body ends in.
+    fn push_quant_names(&mut self, arena: &AstArena, eid: ExprId, limit: u32) with Alloc
+        decreases limit
+    {
+        if limit == 0u32 {
+            return;
+        }
+        let Option::Some(ex) = arena.exprs.get(eid) else { return; };
+        let ExprKind::Quant { binders, body, .. } = &ex.kind else { return; };
+        for i in 0usize..binders.len() {
+            let pid = match &binders[i] {
+                QuantBinder::Bounded { pat, .. } => *pat,
+                QuantBinder::Typed { pat, .. } => *pat,
+            };
+            if let Option::Some(p) = arena.pats.get(pid) {
+                if let PatKind::Ident { name, .. } = &p.kind {
+                    let nm = self.span_text(*name);
+                    self.soft_names.push(nm);
+                }
+            }
+        }
+        if let Option::Some(b) = arena.blocks.get(*body) {
+            if let Option::Some(tail) = b.tail {
+                self.push_quant_names(arena, tail, limit - 1u32);
             }
         }
     }
@@ -4145,15 +5777,12 @@ impl Resolver {
                 PatKind::Ident { is_mut, name, subpat } => {
                     let nm = self.span_text(*name);
                     if !(*is_mut) && subpat.is_none() {
-                        match self.lookup_in_mod(mod_tree, mod_id, mod_id, Namespace::Value, &nm) {
-                            LookupOutcome::Found(entry) => match entry.res {
-                                Resolution::Def(DefKind::Const | DefKind::Variant | DefKind::Struct, _) => {
-                                    let _ = map.pat_res.insert(pat_id, entry.res);
-                                    return;
-                                }
-                                _ => {}
-                            },
-                            _ => {}
+                        if let Option::Some(res) = self.names_constant(mod_tree, mod_id, &nm) {
+                            if !self.irrefutable {
+                                let _ = map.pat_res.insert(pat_id, res);
+                                return;
+                            }
+                            self.refuse_constant_binder(nm.as_str(), *name);
                         }
                         if allow_scrutinee_fallback && nm.len() > 0usize {
                             let b0 = nm.as_bytes()[0usize];
@@ -4211,6 +5840,7 @@ impl Resolver {
                                 Option::None => {
                                     let nm = self.span_text(*field_name);
                                     let lid = self.fresh_local();
+                                    let _ = map.shorthand_res.insert((field_name.file.index(), field_name.lo, field_name.hi), lid);
                                     self.bind_in_top_rib(nm, Resolution::Local(lid), false);
                                 }
                             },
@@ -4294,11 +5924,19 @@ impl Resolver {
             return;
         }
         let saved_old = self.old_ctx;
+        let mut decreases_seen = false;
         for i in 0u32..clauses.len() {
             let cid = clauses.at(i);
             match arena.clauses.get(cid) {
                 Option::None => {}
                 Option::Some(cl) => {
+                    // Only one measure is checked, so a second would be dropped.
+                    if cl.kind == ClauseKind::Decreases {
+                        if decreases_seen {
+                            emit_resolve_error_at("duplicate-clause", "a second `decreases` is not checked: write one, or a tuple", cl.span);
+                        }
+                        decreases_seen = true;
+                    }
                     self.old_ctx = if is_law {
                         OldContext::RefusedLaw
                     } else {
@@ -4354,6 +5992,8 @@ impl Resolver {
             return;
         }
         self.push_rib(RibKind::NormalBlock);
+        let soft = self.soft_names.len();
+        self.push_local_items(mod_tree, mod_id, arena, bid, map);
         match arena.blocks.get(bid) {
             Option::None => {}
             Option::Some(blk) => {
@@ -4362,12 +6002,16 @@ impl Resolver {
                 }
                 match blk.tail {
                     Option::Some(te) => {
+                        if self.in_ghost_code {
+                            self.note_lemma_call(arena, te);
+                        }
                         self.resolve_expr(mod_tree, mod_id, arena, te, map, limit - 1u32);
                     }
                     Option::None => {}
                 }
             }
         }
+        self.soft_names.truncate(soft);
         self.pop_rib();
     }
 
@@ -4390,6 +6034,11 @@ impl Resolver {
             Option::Some(st) => match &st.kind {
                 StmtKind::Empty => {}
                 StmtKind::LocalItem(iid) => {
+                    if let Option::Some(it) = arena.items.get(*iid) {
+                        if let ItemKind::Use(_) = &it.kind {
+                            emit_resolve_error_at("local-use", "`use` inside a function body is not supported; move it to the module", it.span);
+                        }
+                    }
                     self.resolve_item_body(mod_tree, mod_id, arena, *iid, map, limit - 1u32);
                 }
                 StmtKind::Let { pat, ty, init, else_block, .. } => {
@@ -4400,7 +6049,12 @@ impl Resolver {
                         }
                         Option::None => {}
                     }
-                    self.resolve_pat(mod_tree, mod_id, arena, *pat, else_block.is_some(), map, limit - 1u32);
+                    if else_block.is_some() {
+                        self.resolve_pat(mod_tree, mod_id, arena, *pat, true, map, limit - 1u32);
+                    } else {
+                        self.resolve_binder_pat(mod_tree, mod_id, arena, *pat, map, limit - 1u32);
+                    }
+                    self.refuse_repeated_names(arena, map, *pat);
                     match else_block {
                         Option::Some(eb) => {
                             self.resolve_block(mod_tree, mod_id, arena, *eb, map, limit - 1u32);
@@ -4413,18 +6067,21 @@ impl Resolver {
                     if saved == OldContext::Normal {
                         self.old_ctx = OldContext::Allowed;
                     }
+                    let in_ghost = self.in_ghost_code;
+                    self.in_ghost_code = true;
                     self.resolve_expr(mod_tree, mod_id, arena, *eid, map, limit - 1u32);
+                    self.in_ghost_code = in_ghost;
                     self.old_ctx = saved;
                 }
                 StmtKind::GhostAssign { lhs, rhs, .. } | StmtKind::Assign { lhs, rhs, .. } => {
-                    self.resolve_expr(mod_tree, mod_id, arena, *lhs, map, limit - 1u32);
-                    self.resolve_expr(mod_tree, mod_id, arena, *rhs, map, limit - 1u32);
+                    self.resolve_assign(mod_tree, mod_id, arena, *lhs, *rhs, map, limit - 1u32);
                 }
                 StmtKind::GhostExpr { expr, by_just } => {
                     let saved = self.old_ctx;
                     if saved == OldContext::Normal {
                         self.old_ctx = OldContext::Allowed;
                     }
+                    self.note_lemma_call(arena, *expr);
                     self.resolve_expr(mod_tree, mod_id, arena, *expr, map, limit - 1u32);
                     match by_just {
                         Option::Some(GhostBy::Call(cj)) => {
@@ -4443,6 +6100,9 @@ impl Resolver {
                         self.old_ctx = OldContext::Allowed;
                     }
                     self.resolve_expr(mod_tree, mod_id, arena, *pred, map, limit - 1u32);
+                    // An `assert forall ..` names its variables in its `by`.
+                    let soft = self.soft_names.len();
+                    self.push_quant_names(arena, *pred, limit - 1u32);
                     match by_just {
                         Option::Some(AssertBy::Call(cj)) => {
                             let _ = self.resolve_by_call(mod_tree, mod_id, arena, cj, map, limit - 1u32);
@@ -4455,6 +6115,7 @@ impl Resolver {
                         }
                         Option::None => {}
                     }
+                    self.soft_names.truncate(soft);
                     self.old_ctx = saved;
                     match label {
                         Option::Some(lsp) => {
@@ -4469,6 +6130,9 @@ impl Resolver {
                     self.resolve_block(mod_tree, mod_id, arena, *bid, map, limit - 1u32);
                 }
                 StmtKind::Expr { expr, by_just, .. } => {
+                    if self.in_ghost_code {
+                        self.note_lemma_call(arena, *expr);
+                    }
                     self.resolve_expr(mod_tree, mod_id, arena, *expr, map, limit - 1u32);
                     match by_just {
                         Option::Some(GhostBy::Call(cj)) => {
@@ -4482,6 +6146,39 @@ impl Resolver {
                 }
             },
         }
+    }
+
+    /// Both sides of an assignment. Only a place may be assigned: every back end drops an
+    /// assignment to anything else, such as `(x, y) = (y, x)`.
+    fn resolve_assign(
+        &mut self,
+        mod_tree: &ModTree,
+        mod_id: ModId,
+        arena: &AstArena,
+        lhs: ExprId,
+        rhs: ExprId,
+        map: &mut ResolveMap,
+        limit: u32,
+    ) with Diag + Alloc
+        decreases limit
+    {
+        if limit == 0u32 {
+            return;
+        }
+        if let Option::Some(target) = arena.exprs.get(lhs) {
+            match &target.kind {
+                ExprKind::Path(_) | ExprKind::Field { .. } | ExprKind::TupleIndex { .. } | ExprKind::Index { .. }
+                | ExprKind::Unary { op: UnOp::Deref, .. } | ExprKind::Splice(_) | ExprKind::Error => {}
+                _ => emit_resolve_diag(
+                    "invalid-assign-target",
+                    DiagSeverity::Error,
+                    "only a variable, field, index or `*` expression can be assigned; destructuring assignment is not supported",
+                    Option::None,
+                ),
+            }
+        }
+        self.resolve_expr(mod_tree, mod_id, arena, lhs, map, limit - 1u32);
+        self.resolve_expr(mod_tree, mod_id, arena, rhs, map, limit - 1u32);
     }
 
     fn resolve_expr(
@@ -4501,9 +6198,30 @@ impl Resolver {
         match arena.exprs.get(eid) {
             Option::None => {}
             Option::Some(expr) => match &expr.kind {
-                ExprKind::Lit(_) | ExprKind::Continue { .. } | ExprKind::Splice(_) | ExprKind::Error => {}
+                ExprKind::Lit(_) | ExprKind::Splice(_) | ExprKind::Error => {}
                 ExprKind::Path(tp) => {
-                    let res = self.resolve_type_path(mod_tree, mod_id, tp, Namespace::Value);
+                    let generic = self.head_is_generic(tp);
+                    if generic {
+                        let _ = map.generic_heads.insert(eid, true);
+                    }
+                    // `T::x` is never the item `x` of another `T`.
+                    let res = if generic && tp.segs.len() >= 2usize {
+                        Resolution::Err
+                    } else {
+                        self.resolve_type_path(mod_tree, mod_id, tp, Namespace::Value)
+                    };
+                    if res == Resolution::Err && tp.segs.len() >= 2usize && !generic {
+                        self.deferred_members.push((eid, mod_id, self.current_self_def));
+                    }
+                    if res == Resolution::Err && self.is_unknown_root(mod_tree, mod_id, tp) {
+                        let _ = map.unknown_roots.insert(eid, true);
+                        if !self.is_dangling_lemma(eid, tp) {
+                            self.check_unknown_value(mod_tree, mod_id, tp, expr.span);
+                        }
+                    }
+                    if res == Resolution::Err && !generic && self.all_lower_case(tp) {
+                        let _ = map.external_fns.insert(eid, true);
+                    }
                     let _ = map.expr_res.insert(eid, res);
                     for i in 0usize..tp.segs.len() {
                         match &tp.segs[i].args {
@@ -4535,6 +6253,9 @@ impl Resolver {
                 ExprKind::StructLit { path, fields, base } => {
                     let res = self.resolve_type_path(mod_tree, mod_id, path, Namespace::Type);
                     let _ = map.expr_res.insert(eid, res);
+                    if res == Resolution::Err {
+                        self.check_unknown_type_name(mod_tree, mod_id, path);
+                    }
                     for i in 0usize..fields.len() {
                         match &fields[i] {
                             FieldInitAst::Field { name, value, .. } => match value {
@@ -4543,7 +6264,9 @@ impl Resolver {
                                 }
                                 Option::None => {
                                     let nm = self.span_text(*name);
-                                    let _ = self.lookup_lexical(&nm, self.current_hygiene);
+                                    if let Option::Some(Resolution::Local(lid)) = self.lookup_lexical(&nm, self.current_hygiene) {
+                                        let _ = map.shorthand_res.insert((name.file.index(), name.lo, name.hi), lid);
+                                    }
                                 }
                             },
                             FieldInitAst::Splice(_) => {}
@@ -4559,9 +6282,14 @@ impl Resolver {
                 ExprKind::Field { base, .. }
                 | ExprKind::TupleIndex { base, .. }
                 | ExprKind::Try(base)
-                | ExprKind::Unary { operand: base, .. }
-                | ExprKind::Labeled { body: base, .. } => {
+                | ExprKind::Unary { operand: base, .. } => {
                     self.resolve_expr(mod_tree, mod_id, arena, *base, map, limit - 1u32);
+                }
+                ExprKind::Labeled { label, body } => {
+                    let name = self.span_text(*label);
+                    self.labels.push((name, eid));
+                    self.resolve_expr(mod_tree, mod_id, arena, *body, map, limit - 1u32);
+                    let _ = self.labels.pop();
                 }
                 ExprKind::Call { callee, args } => {
                     self.resolve_expr(mod_tree, mod_id, arena, *callee, map, limit - 1u32);
@@ -4591,14 +6319,12 @@ impl Resolver {
                 }
                 ExprKind::Cast { expr: inner, target } => {
                     self.resolve_expr(mod_tree, mod_id, arena, *inner, map, limit - 1u32);
-                    if target.segs.len() == 1usize {
-                        let (tn, _) = self.path_seg_text(target.segs[0usize]);
-                        match classify_prim_ty(tn.as_str()) {
-                            Option::Some(p) => {
-                                let _ = map.expr_res.insert(eid, Resolution::PrimTy(p));
-                            }
-                            Option::None => {}
+                    match self.cast_target(mod_tree, mod_id, arena, target.segs.as_slice(), 16u32) {
+                        Option::Some(p) => {
+                            let _ = map.expr_res.insert(eid, Resolution::PrimTy(p));
                         }
+                        // The checker would give the cast any type it is used at.
+                        Option::None => emit_resolve_error_at("invalid-cast", "`as` converts only to a primitive type", expr.span),
                     }
                 }
                 ExprKind::Range { lo, hi, .. } => {
@@ -4611,13 +6337,23 @@ impl Resolver {
                         Option::None => {}
                     }
                 }
-                ExprKind::Return(val) | ExprKind::Break { value: val, .. } | ExprKind::Resume(val) => {
+                ExprKind::Return(val) | ExprKind::Resume(val) => {
                     match val {
                         Option::Some(ve) => self.resolve_expr(mod_tree, mod_id, arena, *ve, map, limit - 1u32),
                         Option::None => {}
                     }
                 }
+                ExprKind::Break { label, value } => {
+                    self.resolve_jump_label(eid, *label, map);
+                    match value {
+                        Option::Some(ve) => self.resolve_expr(mod_tree, mod_id, arena, *ve, map, limit - 1u32),
+                        Option::None => {}
+                    }
+                }
+                ExprKind::Continue { label } => self.resolve_jump_label(eid, *label, map),
                 ExprKind::Closure { params, body, .. } => {
+                    // A closure body cannot jump out of itself: it sees no label around it.
+                    self.labels.push((String::new(), eid));
                     self.push_rib(RibKind::FnParams);
                     for i in 0usize..params.len() {
                         match params[i].ty {
@@ -4626,8 +6362,13 @@ impl Resolver {
                             }
                             Option::None => {}
                         }
-                        self.resolve_pat(mod_tree, mod_id, arena, params[i].pat, false, map, limit - 1u32);
+                        self.resolve_binder_pat(mod_tree, mod_id, arena, params[i].pat, map, limit - 1u32);
                     }
+                    let mut pats: Vec<PatId> = Vec::new();
+                    for i in 0usize..params.len() {
+                        pats.push(params[i].pat);
+                    }
+                    self.refuse_duplicate_binders(arena, map, &pats);
                     match body {
                         ClosureBody::TypedBlock { ret, row, clauses, body: bid } => {
                             self.resolve_ret_type(mod_tree, mod_id, arena, ret, map, limit - 1u32);
@@ -4636,7 +6377,15 @@ impl Resolver {
                                 Option::None => {}
                             }
                             self.push_rib(RibKind::ClauseLabels);
+                            let soft = self.soft_names.len();
+                            if let RetTypeAst::Named(parts, _) = ret {
+                                for k in 0usize..parts.len() {
+                                    let rname = self.span_text(parts[k].name);
+                                    self.soft_names.push(rname);
+                                }
+                            }
                             self.resolve_clauses(mod_tree, mod_id, arena, *clauses, false, false, map, limit - 1u32);
+                            self.soft_names.truncate(soft);
                             self.resolve_block(mod_tree, mod_id, arena, *bid, map, limit - 1u32);
                             self.pop_rib();
                         }
@@ -4644,11 +6393,11 @@ impl Resolver {
                             self.resolve_expr(mod_tree, mod_id, arena, *be, map, limit - 1u32);
                         }
                         ClosureBody::Assign { lhs, rhs, .. } => {
-                            self.resolve_expr(mod_tree, mod_id, arena, *lhs, map, limit - 1u32);
-                            self.resolve_expr(mod_tree, mod_id, arena, *rhs, map, limit - 1u32);
+                            self.resolve_assign(mod_tree, mod_id, arena, *lhs, *rhs, map, limit - 1u32);
                         }
                     }
                     self.pop_rib();
+                    let _ = self.labels.pop();
                 }
                 ExprKind::Block(bid) => {
                     self.resolve_block(mod_tree, mod_id, arena, *bid, map, limit - 1u32);
@@ -4668,6 +6417,7 @@ impl Resolver {
                 ExprKind::CondLet { pat, scrutinee } => {
                     self.resolve_expr(mod_tree, mod_id, arena, *scrutinee, map, limit - 1u32);
                     self.resolve_pat(mod_tree, mod_id, arena, *pat, true, map, limit - 1u32);
+                    self.refuse_repeated_names(arena, map, *pat);
                 }
                 ExprKind::Match { scrutinee, arms } => {
                     self.resolve_expr(mod_tree, mod_id, arena, *scrutinee, map, limit - 1u32);
@@ -4676,6 +6426,7 @@ impl Resolver {
                             Option::Some(MatchArm::Arm { pat, guard, body, .. }) => {
                                 self.push_rib(RibKind::MatchArm);
                                 self.resolve_pat(mod_tree, mod_id, arena, *pat, true, map, limit - 1u32);
+                                self.refuse_repeated_names(arena, map, *pat);
                                 match guard {
                                     Option::Some(ge) => {
                                         self.resolve_expr(mod_tree, mod_id, arena, *ge, map, limit - 1u32);
@@ -4687,8 +6438,7 @@ impl Resolver {
                                         self.resolve_expr(mod_tree, mod_id, arena, *be, map, limit - 1u32);
                                     }
                                     ArmBody::Assign { lhs, rhs, .. } => {
-                                        self.resolve_expr(mod_tree, mod_id, arena, *lhs, map, limit - 1u32);
-                                        self.resolve_expr(mod_tree, mod_id, arena, *rhs, map, limit - 1u32);
+                                        self.resolve_assign(mod_tree, mod_id, arena, *lhs, *rhs, map, limit - 1u32);
                                     }
                                 }
                                 self.pop_rib();
@@ -4716,12 +6466,20 @@ impl Resolver {
                     match iter_name {
                         Option::Some(isp) => {
                             let iname = self.span_text(*isp);
+                            if self.names_constant(mod_tree, mod_id, &iname).is_some() {
+                                self.refuse_constant_binder(iname.as_str(), *isp);
+                            }
                             let ilid = self.fresh_local();
                             self.bind_in_top_rib(iname, Resolution::Local(ilid), false);
                         }
                         Option::None => {}
                     }
-                    self.resolve_pat(mod_tree, mod_id, arena, *pat, false, map, limit - 1u32);
+                    self.resolve_binder_pat(mod_tree, mod_id, arena, *pat, map, limit - 1u32);
+                    let mut seen: Vec<String> = Vec::new();
+                    if let Option::Some(isp) = iter_name {
+                        seen.push(self.span_text(*isp));
+                    }
+                    self.collect_binders(arena, map, *pat, &mut seen, 64u32);
                     self.resolve_clauses(mod_tree, mod_id, arena, *clauses, false, true, map, limit - 1u32);
                     self.resolve_block(mod_tree, mod_id, arena, *body, map, limit - 1u32);
                     self.pop_rib();
@@ -4733,18 +6491,22 @@ impl Resolver {
                     for i in 0u32..arms.len() {
                         match arena.handler_arms.get(arms.at(i)) {
                             Option::Some(arm) => {
-                                let _ = self.resolve_type_path(mod_tree, mod_id, &arm.op_path, Namespace::Value);
+                                let op = self.resolve_type_path(mod_tree, mod_id, &arm.op_path, Namespace::Value);
+                                if let Resolution::Def(_, od) = op {
+                                    let at = arm.op_path.span;
+                                    let _ = map.arm_ops.insert((at.file.index(), at.lo, at.hi), od);
+                                }
                                 self.push_rib(RibKind::HandlerArm);
                                 for p in 0usize..arm.params.len() {
-                                    self.resolve_pat(mod_tree, mod_id, arena, arm.params[p], false, map, limit - 1u32);
+                                    self.resolve_binder_pat(mod_tree, mod_id, arena, arm.params[p], map, limit - 1u32);
                                 }
+                                self.refuse_duplicate_binders(arena, map, &arm.params);
                                 match &arm.body {
                                     ArmBody::Expr(be) => {
                                         self.resolve_expr(mod_tree, mod_id, arena, *be, map, limit - 1u32);
                                     }
                                     ArmBody::Assign { lhs, rhs, .. } => {
-                                        self.resolve_expr(mod_tree, mod_id, arena, *lhs, map, limit - 1u32);
-                                        self.resolve_expr(mod_tree, mod_id, arena, *rhs, map, limit - 1u32);
+                                        self.resolve_assign(mod_tree, mod_id, arena, *lhs, *rhs, map, limit - 1u32);
                                     }
                                 }
                                 self.pop_rib();
@@ -4756,18 +6518,22 @@ impl Resolver {
                 }
                 ExprKind::Quant { binders, body, .. } => {
                     self.push_rib(RibKind::QuantBinders);
+                    let mut pats: Vec<PatId> = Vec::new();
                     for i in 0usize..binders.len() {
                         match &binders[i] {
                             QuantBinder::Bounded { pat, domain, .. } => {
                                 self.resolve_expr(mod_tree, mod_id, arena, *domain, map, limit - 1u32);
-                                self.resolve_pat(mod_tree, mod_id, arena, *pat, false, map, limit - 1u32);
+                                self.resolve_binder_pat(mod_tree, mod_id, arena, *pat, map, limit - 1u32);
+                                pats.push(*pat);
                             }
                             QuantBinder::Typed { pat, ty, .. } => {
                                 self.resolve_type(mod_tree, mod_id, arena, *ty, map, limit - 1u32);
-                                self.resolve_pat(mod_tree, mod_id, arena, *pat, false, map, limit - 1u32);
+                                self.resolve_binder_pat(mod_tree, mod_id, arena, *pat, map, limit - 1u32);
+                                pats.push(*pat);
                             }
                         }
                     }
+                    self.refuse_duplicate_binders(arena, map, &pats);
                     self.resolve_block(mod_tree, mod_id, arena, *body, map, limit - 1u32);
                     self.pop_rib();
                 }
@@ -4794,15 +6560,15 @@ impl Resolver {
                             Option::Some(arm) => {
                                 self.push_rib(RibKind::MatchArm);
                                 for p in 0usize..arm.params.len() {
-                                    self.resolve_pat(mod_tree, mod_id, arena, arm.params[p], false, map, limit - 1u32);
+                                    self.resolve_binder_pat(mod_tree, mod_id, arena, arm.params[p], map, limit - 1u32);
                                 }
+                                self.refuse_duplicate_binders(arena, map, &arm.params);
                                 match &arm.body {
                                     ArmBody::Expr(be) => {
                                         self.resolve_expr(mod_tree, mod_id, arena, *be, map, limit - 1u32);
                                     }
                                     ArmBody::Assign { lhs, rhs, .. } => {
-                                        self.resolve_expr(mod_tree, mod_id, arena, *lhs, map, limit - 1u32);
-                                        self.resolve_expr(mod_tree, mod_id, arena, *rhs, map, limit - 1u32);
+                                        self.resolve_assign(mod_tree, mod_id, arena, *lhs, *rhs, map, limit - 1u32);
                                     }
                                 }
                                 self.pop_rib();
@@ -4889,8 +6655,13 @@ impl Resolver {
         }
         for i in 0usize..params.params.len() {
             self.resolve_type(mod_tree, mod_id, arena, params.params[i].ty, map, limit - 1u32);
-            self.resolve_pat(mod_tree, mod_id, arena, params.params[i].pat, false, map, limit - 1u32);
+            self.resolve_binder_pat(mod_tree, mod_id, arena, params.params[i].pat, map, limit - 1u32);
         }
+        let mut pats: Vec<PatId> = Vec::new();
+        for i in 0usize..params.params.len() {
+            pats.push(params.params[i].pat);
+        }
+        self.refuse_duplicate_binders(arena, map, &pats);
     }
 
     fn resolve_fn_tail_and_body(
@@ -4930,7 +6701,9 @@ impl Resolver {
         self.push_rib(RibKind::NamedResults);
         match &tail.ret {
             Option::Some(RetTypeAst::Named(parts, _)) => {
+                let mut seen: Vec<String> = Vec::new();
                 for i in 0usize..parts.len() {
+                    self.note_binder(parts[i].name, &mut seen);
                     let rname = self.span_text(parts[i].name);
                     let rlid = self.fresh_local();
                     self.bind_in_top_rib(rname, Resolution::Local(rlid), false);
@@ -4965,6 +6738,12 @@ impl Resolver {
         }
         self.push_rib(RibKind::FnParams);
         self.bind_generic_params(mod_tree, mod_id, arena, f.generics.as_slice(), map, limit - 1u32);
+        if f.params.self_param.is_some() {
+            if let Option::Some(body) = f.body {
+                // `self` is the first local the parameters take.
+                let _ = map.self_locals.insert(body, LocalId(self.next_local));
+            }
+        }
         self.resolve_params(mod_tree, mod_id, arena, &f.params, map, limit - 1u32);
         self.resolve_fn_tail_and_body(mod_tree, mod_id, arena, &f.tail, f.body, map, limit - 1u32);
         self.pop_rib();
@@ -5027,7 +6806,7 @@ impl Resolver {
             Option::None => {}
             Option::Some(it) => {
                 for a in 0u32..it.meta.attrs.len() {
-                    self.resolve_attr_id(mod_tree, mod_id, arena, it.meta.attrs.at(a), map);
+                    self.resolve_attr_id(mod_tree, mod_id, arena, it.meta.attrs.at(a), item_site(it), map);
                 }
                 match &it.kind {
                     ItemKind::Fn(f) => {
@@ -5047,6 +6826,7 @@ impl Resolver {
                         self.current_self_def = map.def_for_item(iid);
                         self.push_rib(RibKind::FnParams);
                         self.bind_generic_params(mod_tree, mod_id, arena, s.generics.as_slice(), map, limit - 1u32);
+                        self.note_fields(&s.body);
                         match &s.body {
                             StructBodyAst::Record(fs) => {
                                 for i in 0usize..fs.len() {
@@ -5080,7 +6860,11 @@ impl Resolver {
                         self.current_self_def = map.def_for_item(iid);
                         self.push_rib(RibKind::FnParams);
                         self.bind_generic_params(mod_tree, mod_id, arena, en.generics.as_slice(), map, limit - 1u32);
+                        let mut seen: Vec<String> = Vec::new();
                         for vi in 0usize..en.variants.len() {
+                            let (vn, vsp) = self.decl_ident_text(en.variants[vi].name);
+                            self.note_member(&vn, vsp, &mut seen);
+                            self.note_fields(&en.variants[vi].body);
                             match &en.variants[vi].body {
                                 StructBodyAst::Record(fs) => {
                                     for i in 0usize..fs.len() {
@@ -5125,6 +6909,13 @@ impl Resolver {
                         self.bind_generic_params(mod_tree, mod_id, arena, tr.generics.as_slice(), map, limit - 1u32);
                         self.resolve_bounds(mod_tree, mod_id, arena, tr.supertraits.as_slice(), map, limit - 1u32);
                         for i in 0usize..tr.members.len() {
+                            let is_ghost = it.mods.ghost_span.is_some() || tr.members[i].mods.ghost_span.is_some();
+                            let site = match &tr.members[i].kind {
+                                TraitMemberKind::Fn(f) => attr_site(SiteKind::Fn, true, is_ghost, f.body.is_some()),
+                                TraitMemberKind::Law(_) => attr_site(SiteKind::Law, true, is_ghost, true),
+                                _ => attr_site(SiteKind::Other, true, is_ghost, false),
+                            };
+                            self.resolve_member_attrs(mod_tree, mod_id, arena, tr.members[i].meta.attrs, site, map);
                             match &tr.members[i].kind {
                                 TraitMemberKind::Fn(f) => {
                                     self.resolve_fn_item(mod_tree, mod_id, arena, f, map, limit - 1u32);
@@ -5175,6 +6966,13 @@ impl Resolver {
                         }
                         // Register inherent & trait impl members in `self.assoc` for Self::member resolution.
                         for i in 0usize..im.members.len() {
+                            let is_ghost = it.mods.ghost_span.is_some() || im.members[i].mods.ghost_span.is_some();
+                            let site = match &im.members[i].kind {
+                                ImplMemberKind::Fn(f) => attr_site(SiteKind::Fn, true, is_ghost, f.body.is_some()),
+                                ImplMemberKind::Law(_) => attr_site(SiteKind::Law, true, is_ghost, true),
+                                _ => attr_site(SiteKind::Other, true, is_ghost, false),
+                            };
+                            self.resolve_member_attrs(mod_tree, mod_id, arena, im.members[i].meta.attrs, site, map);
                             match &im.members[i].kind {
                                 ImplMemberKind::Fn(f) => {
                                     let (mn, msp) = self.decl_ident_text(f.name);
@@ -5203,10 +7001,44 @@ impl Resolver {
                                 ImplMemberKind::Law(l) => {
                                     self.resolve_law_item(mod_tree, mod_id, arena, l, map, limit - 1u32);
                                 }
-                                ImplMemberKind::AssocTyDef { ty, .. } => {
+                                ImplMemberKind::AssocTyDef { name, ty } => {
+                                    let (an, asp) = self.decl_ident_text(*name);
+                                    if is_primitive_name(an.as_str()) {
+                                        self.refuse_primitive_name(an.as_str(), asp);
+                                    }
                                     self.resolve_type(mod_tree, mod_id, arena, *ty, map, limit - 1u32);
                                 }
-                                ImplMemberKind::AssocConstDef { ty, value, .. } => {
+                                ImplMemberKind::AssocConstDef { name, ty, value } => {
+                                    // Primitive constants (`u8::MAX`, ..) stay compiler built-ins.
+                                    let prim_owner = match map.type_res.get(&im.self_ty) {
+                                        Option::Some(Resolution::Def(DefKind::PrimType, _)) => true,
+                                        Option::Some(Resolution::PrimTy(_)) => true,
+                                        _ => false,
+                                    };
+                                    let (cn, csp) = self.decl_ident_text(*name);
+                                    match self.current_self_def {
+                                        Option::Some(sd) => if !prim_owner && !cn.is_empty() {
+                                            let cd = self.fresh_def();
+                                            map.defs.push(DefInfo {
+                                                id: cd,
+                                                kind: DefKind::AssocConst,
+                                                def_mod: mod_id,
+                                                name: cn.clone(),
+                                                vis: self.lower_vis(&im.members[i].mods.vis, mod_id),
+                                                open_scope: OpenScope::Closed,
+                                                is_ghost: im.members[i].mods.ghost_span.is_some(),
+                                                is_linear: false,
+                                                span: csp,
+                                                expander_adds: Vec::new(),
+                                                lang_key: Option::None,
+                                            });
+                                            // An inherent member wins over a trait-impl one.
+                                            if im.trait_ty.is_none() || self.assoc.lookup_member(sd, &cn).is_none() {
+                                                self.assoc.insert_member(sd, cn, DefKind::AssocConst, cd);
+                                            }
+                                        },
+                                        Option::None => {}
+                                    }
                                     self.resolve_type(mod_tree, mod_id, arena, *ty, map, limit - 1u32);
                                     self.resolve_expr(mod_tree, mod_id, arena, *value, map, limit - 1u32);
                                 }
@@ -5239,6 +7071,12 @@ impl Resolver {
                         self.push_rib(RibKind::FnParams);
                         self.bind_generic_params(mod_tree, mod_id, arena, ef.generics.as_slice(), map, limit - 1u32);
                         for i in 0usize..ef.members.len() {
+                            let site = match &ef.members[i].kind {
+                                EffectMemberKind::GhostFn { func, .. } =>
+                                    attr_site(SiteKind::Fn, true, true, func.body.is_some()),
+                                EffectMemberKind::Op(_) => attr_site(SiteKind::Other, true, false, false),
+                            };
+                            self.resolve_member_attrs(mod_tree, mod_id, arena, ef.members[i].meta.attrs, site, map);
                             match &ef.members[i].kind {
                                 EffectMemberKind::Op(op) => {
                                     self.push_rib(RibKind::FnParams);
@@ -5250,7 +7088,15 @@ impl Resolver {
                                         Option::None => {}
                                     }
                                     self.push_rib(RibKind::ClauseLabels);
+                                    let soft = self.soft_names.len();
+                                    if let Option::Some(RetTypeAst::Named(parts, _)) = &op.ret {
+                                        for k in 0usize..parts.len() {
+                                            let rname = self.span_text(parts[k].name);
+                                            self.soft_names.push(rname);
+                                        }
+                                    }
                                     self.resolve_clauses(mod_tree, mod_id, arena, op.clauses, false, false, map, limit - 1u32);
+                                    self.soft_names.truncate(soft);
                                     self.pop_rib();
                                     self.pop_rib();
                                 }
@@ -5267,7 +7113,9 @@ impl Resolver {
                         for i in 0usize..ea.effects.len() {
                             match &ea.effects[i] {
                                 EffectRefAst::Path(tp) => {
-                                    let _ = self.resolve_type_path(mod_tree, mod_id, tp, Namespace::Type);
+                                    if self.resolve_type_path(mod_tree, mod_id, tp, Namespace::Type) == Resolution::Err {
+                                        self.check_unknown_effect(mod_tree, mod_id, tp);
+                                    }
                                 }
                                 EffectRefAst::QualPath(qp) => {
                                     let _ = self.resolve_qual_path(
@@ -5289,7 +7137,11 @@ impl Resolver {
                         self.resolve_expr(mod_tree, mod_id, arena, c.value, map, limit - 1u32);
                     }
                     ItemKind::Comptime(ct) => {
-                        let _ = self.resolve_type_path(mod_tree, mod_id, &ct.callee, Namespace::Value);
+                        if self.resolve_type_path(mod_tree, mod_id, &ct.callee, Namespace::Value) == Resolution::Err
+                            && self.is_unknown_root(mod_tree, mod_id, &ct.callee)
+                        {
+                            self.report_unknown_value(&ct.callee, it.span);
+                        }
                         for i in 0usize..ct.args.len() {
                             self.resolve_expr(mod_tree, mod_id, arena, ct.args[i], map, limit - 1u32);
                         }
@@ -5297,6 +7149,53 @@ impl Resolver {
                     ItemKind::Mod(_) | ItemKind::Use(_) | ItemKind::Splice(_) | ItemKind::Error => {}
                 }
             }
+        }
+    }
+
+    /// The path `segs`, written in module `mod_id` of the tree `resolve_crate` last built, resolved
+    /// exactly as `resolve_crate` resolves a written path: for consumers that hold names, not syntax.
+    pub fn resolve_written(
+        &mut self,
+        mod_tree: &ModTree,
+        mod_id: ModId,
+        segs: &Vec<String>,
+        ns: Namespace,
+    ) -> Resolution with Alloc + div {
+        let file = FileId::from_raw(0xffff_ff00u32);
+        let mut text = String::new();
+        let mut out: Vec<crate::parse::GenericPathSeg> = Vec::with_capacity(segs.len());
+        let mut at: u32 = 0u32;
+        for i in 0usize..segs.len() {
+            if i > 0usize {
+                text.push_str("::");
+                at = at.wrapping_add(2u32);
+            }
+            let lo = at;
+            for _ in 0usize..segs[i].as_str().len() {
+                at = at.wrapping_add(1u32);
+            }
+            text.push_str(segs[i].as_str());
+            let span = Span { file, lo, hi: at };
+            let s = segs[i].as_str();
+            let kind = if s == "crate" {
+                PathSegKind::Crate(span)
+            } else if s == "self" {
+                PathSegKind::SelfLower(span)
+            } else if s == "Self" {
+                PathSegKind::SelfUpper(span)
+            } else if s == "super" {
+                PathSegKind::Super(span)
+            } else {
+                PathSegKind::Ident(span)
+            };
+            out.push(crate::parse::GenericPathSeg { kind, args: Option::None, span });
+        }
+        self.register_source(file, text);
+        let tp = TypePathAst { segs: out, span: Span::DUMMY };
+        handle {
+            self.resolve_type_path(mod_tree, mod_id, &tp, ns)
+        } with {
+            Diag::report(_d) => { resume }
         }
     }
 
@@ -5320,6 +7219,19 @@ impl Resolver {
         self.old_ctx = OldContext::Normal;
         self.current_hygiene = HygieneMark::ROOT;
         self.current_self_def = Option::None;
+        self.deferred_members.clear();
+        self.mod_imports.clear();
+        self.open_mods.clear();
+        self.glob_sources.clear();
+        self.stub_mods.clear();
+        self.has_expansions = false;
+        self.irrefutable = false;
+        self.in_tactic_args = false;
+        self.soft_names.clear();
+        self.variant_names.clear();
+        self.alias_targets.clear();
+        self.in_ghost_code = false;
+        self.lemma_callee = Option::None;
 
         let mut nodes: Vec<ModNode> = Vec::with_capacity(files.len());
         nodes.push(ModNode {
@@ -5340,14 +7252,31 @@ impl Resolver {
             item_defs: HashMap::new(),
             expr_res: HashMap::new(),
             type_res: HashMap::new(),
+            static_refs: HashMap::new(),
             pat_res: HashMap::new(),
             attr_res: HashMap::new(),
             clause_by_res: HashMap::new(),
             prelude_shadows: Vec::new(),
             lang_items: HashMap::new(),
+            shorthand_res: HashMap::new(),
+            arm_ops: HashMap::new(),
+            bound_res: HashMap::new(),
+            late_fn_res: HashMap::new(),
+            unknown_roots: HashMap::new(),
+            generic_heads: HashMap::new(),
+            external_fns: HashMap::new(),
+            label_targets: HashMap::new(),
+            shadowing_items: HashMap::new(),
+            self_locals: HashMap::new(),
         };
 
-        // Pass 1: Build module tree & filter `#[cfg(..)]` items.
+        // What the parser refused: an attribute or `cfg` that would be silently ignored.
+        for i in 0usize..arena.meta_errors.len() {
+            let e = &arena.meta_errors[i];
+            emit_resolve_error_at(e.code.as_str(), e.msg.as_str(), e.span);
+        }
+
+        // Pass 1: Build the module tree.
         let mut next_file_idx = 1usize;
         self.collect_mod_tree(
             ModId::ROOT,
@@ -5368,6 +7297,8 @@ impl Resolver {
         self.resolve_imports_fixpoint(&map.mod_tree, arena, &mut pending_uses);
 
         // Pass 4: Resolve inner attributes `#![..]` after `use` collection.
+        // The tree is complete here; the copy stays readable while `map` is written.
+        let mod_tree = map.mod_tree.clone();
         let mod_count = self.mod_scopes.len();
         for midx in 0usize..mod_count {
             let mod_id = self.mod_scopes[midx].mod_id;
@@ -5376,7 +7307,8 @@ impl Resolver {
                 inner_copy.push(self.mod_scopes[midx].inner_attrs[a]);
             }
             for a in 0usize..inner_copy.len() {
-                self.resolve_attr_id(&map.mod_tree, mod_id, arena, inner_copy[a], &mut map);
+                let site = attr_site(SiteKind::Inner, false, false, false);
+                self.resolve_attr_id(&mod_tree, mod_id, arena, inner_copy[a], site, &mut map);
             }
         }
 
@@ -5388,9 +7320,27 @@ impl Resolver {
                 items_copy.push(self.mod_scopes[midx].items[j]);
             }
             for j in 0usize..items_copy.len() {
-                self.resolve_item_body(&map.mod_tree, mod_id, arena, items_copy[j], &mut map, 64u32);
+                self.resolve_item_body(&mod_tree, mod_id, arena, items_copy[j], &mut map, arena.depth_bound());
             }
         }
+
+        // Pass 6: retry associated paths that named a member of a later `impl`.
+        let deferred_count = self.deferred_members.len();
+        for di in 0usize..deferred_count {
+            let (eid, mod_id, self_def) = self.deferred_members[di];
+            self.current_self_def = self_def;
+            if let Option::Some(e) = arena.exprs.get(eid) {
+                if let ExprKind::Path(tp) = &e.kind {
+                    let res = self.resolve_type_path(&map.mod_tree, mod_id, tp, Namespace::Value);
+                    match res {
+                        Resolution::Def(DefKind::AssocConst | DefKind::Const, _) => { let _ = map.expr_res.insert(eid, res); }
+                        Resolution::Err => {}
+                        _ => { let _ = map.late_fn_res.insert(eid, res); }
+                    }
+                }
+            }
+        }
+        self.current_self_def = Option::None;
 
         map
     }

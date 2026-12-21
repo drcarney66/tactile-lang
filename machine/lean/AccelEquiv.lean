@@ -92,7 +92,8 @@ def a64DecodeTagFast (word : Nat) : Nat :=
   else if Nat.beq (Nat.land word 0xff000010) 0x54000000 then 32
   else if Nat.beq (Nat.land word 0x1f800000) 0x12800000 then
     let opc := Nat.land (Nat.shiftRight word 29) 3
-    if Nat.beq opc 2 then 21
+    if Nat.beq (Nat.land word 0x80400000) 0x00400000 then 0
+    else if Nat.beq opc 2 then 21
     else if Nat.beq opc 3 then 22
     else 0
   else if Nat.beq word 0xd65f03c0 then 35
@@ -100,14 +101,16 @@ def a64DecodeTagFast (word : Nat) : Nat :=
   else if Nat.beq (Nat.land word 0xffe0001f) 0xd4200000 then 37
   else if Nat.beq (Nat.land word 0xffe0001f) 0xd4000001 then 38
   else if Nat.beq (Nat.land word 0xfffffc1f) 0xd63f0000 then 39
-  else if Nat.beq (Nat.land word 0x7fff0000) 0x5ac00000 then 29
+  else if Nat.beq (Nat.land word 0x7fff0000) 0x5ac00000 then
+    let code := Nat.land (Nat.shiftRight word 10) 0x3f
+    if Nat.beq code 0 || Nat.beq code 4 then 29 else 0
   else if Nat.beq (Nat.land word 0x1f200000) 0x0b000000 then
     let shift := Nat.land (Nat.shiftRight word 22) 3
-    if Nat.blt shift 3 then 12 else 0
+    if Nat.blt shift 3 && !(Nat.beq (Nat.land word 0x80008000) 0x00008000) then 12 else 0
   else if Nat.beq (Nat.land word 0x7e000000) 0x34000000 then
     let isNz := Nat.beq (Nat.land (Nat.shiftRight word 24) 1) 1
     if isNz then 34 else 33
-  else if Nat.beq (Nat.land word 0x3f200c00) 0x38200800 then
+  else if Nat.beq (Nat.land word 0x3f20ec00) 0x38206800 then
     let sz  := Nat.land (Nat.shiftRight word 30) 3
     let opc := Nat.land (Nat.shiftRight word 22) 3
     if Nat.beq sz 3 || Nat.beq sz 2 || Nat.beq sz 1 || Nat.beq sz 0 then
@@ -121,7 +124,12 @@ def a64DecodeTagFast (word : Nat) : Nat :=
     let opc      := Nat.land (Nat.shiftRight word 30) 3
     let modeBits := Nat.land (Nat.shiftRight word 23) 3
     let isLoad   := Nat.beq (Nat.land (Nat.shiftRight word 22) 1) 1
-    if (Nat.beq opc 2 || Nat.beq opc 0) &&
+    let rt2      := Nat.land (Nat.shiftRight word 10) 0x1f
+    let rn       := Nat.land (Nat.shiftRight word 5) 0x1f
+    let rt1      := Nat.land word 0x1f
+    if (isLoad && Nat.beq rt1 rt2) ||
+       (!(Nat.beq modeBits 2) && !(Nat.beq rn 31) && (Nat.beq rn rt1 || Nat.beq rn rt2)) then 0
+    else if (Nat.beq opc 2 || Nat.beq opc 0) &&
        (Nat.beq modeBits 2 || Nat.beq modeBits 3 || Nat.beq modeBits 1) then
       if isLoad then 18 else 17
     else 0
@@ -134,7 +142,9 @@ def a64DecodeTagFast (word : Nat) : Nat :=
     else if Nat.beq op2 8 then 26
     else if Nat.beq op2 9 then 27
     else 0
-  else if Nat.beq (Nat.land word 0x7f800000) 0x53000000 then 28
+  else if Nat.beq (Nat.land word 0x7f800000) 0x53000000 then
+    if Nat.beq (Nat.land word 0x80400000) 0x80400000 || Nat.beq (Nat.land word 0x80608000) 0 then 28
+    else 0
   else 0
 
 /-- Tag projection from the reference Lean decoder `Machine.a64DecodeWord`. -/
@@ -238,6 +248,7 @@ theorem a64DecodeTagFast_eq_ref (w : Nat) :
   cases h8 : Nat.beq (Nat.land w 0x1f800000) 0x12800000
   case true =>
     simp only [↓reduceIte]
+    cases Nat.beq (Nat.land w 0x80400000) 0x00400000 <;>
     cases Nat.beq (Nat.land (Nat.shiftRight w 29) 3) 2 <;>
     cases Nat.beq (Nat.land (Nat.shiftRight w 29) 3) 3 <;> rfl
   case false =>
@@ -263,13 +274,17 @@ theorem a64DecodeTagFast_eq_ref (w : Nat) :
   case false =>
   simp only [Bool.false_eq_true, ↓reduceIte]
   cases h14 : Nat.beq (Nat.land w 0x7fff0000) 0x5ac00000
-  case true => rfl
+  case true =>
+    simp only [↓reduceIte]
+    cases Nat.beq (Nat.land (Nat.shiftRight w 10) 0x3f) 0 <;>
+    cases Nat.beq (Nat.land (Nat.shiftRight w 10) 0x3f) 4 <;> rfl
   case false =>
   simp only [Bool.false_eq_true, ↓reduceIte]
   cases h15 : Nat.beq (Nat.land w 0x1f200000) 0x0b000000
   case true =>
     simp only [↓reduceIte]
-    cases Nat.blt (Nat.land (Nat.shiftRight w 22) 3) 3 <;> rfl
+    cases Nat.blt (Nat.land (Nat.shiftRight w 22) 3) 3 <;>
+    cases Nat.beq (Nat.land w 0x80008000) 0x00008000 <;> rfl
   case false =>
   simp only [Bool.false_eq_true, ↓reduceIte]
   cases h16 : Nat.beq (Nat.land w 0x7e000000) 0x34000000
@@ -278,7 +293,7 @@ theorem a64DecodeTagFast_eq_ref (w : Nat) :
     cases Nat.beq (Nat.land (Nat.shiftRight w 24) 1) 1 <;> rfl
   case false =>
   simp only [Bool.false_eq_true, ↓reduceIte]
-  cases h17 : Nat.beq (Nat.land w 0x3f200c00) 0x38200800
+  cases h17 : Nat.beq (Nat.land w 0x3f20ec00) 0x38206800
   case true =>
     simp only [↓reduceIte]
     cases Nat.beq (Nat.land (Nat.shiftRight w 30) 3) 3 <;>
@@ -300,12 +315,20 @@ theorem a64DecodeTagFast_eq_ref (w : Nat) :
   cases h20 : Nat.beq (Nat.land w 0x3e000000) 0x28000000
   case true =>
     simp only [↓reduceIte]
+    generalize Nat.beq (Nat.land (Nat.shiftRight w 22) 1) 1 = isLoad
+    generalize Nat.beq (Nat.land w 0x1f) (Nat.land (Nat.shiftRight w 10) 0x1f) = e12
+    generalize Nat.beq (Nat.land (Nat.shiftRight w 5) 0x1f) 31 = n31
+    generalize Nat.beq (Nat.land (Nat.shiftRight w 5) 0x1f) (Nat.land w 0x1f) = n1
+    generalize Nat.beq (Nat.land (Nat.shiftRight w 5) 0x1f) (Nat.land (Nat.shiftRight w 10) 0x1f) = n2
+    generalize Nat.beq (Nat.land (Nat.shiftRight w 23) 3) 2 = m2
+    generalize (isLoad && e12 || !m2 && !n31 && (n1 || n2)) = clash
+    cases clash <;>
     cases Nat.beq (Nat.land (Nat.shiftRight w 30) 3) 2 <;>
     cases Nat.beq (Nat.land (Nat.shiftRight w 30) 3) 0 <;>
-    cases Nat.beq (Nat.land (Nat.shiftRight w 23) 3) 2 <;>
+    cases m2 <;>
     cases Nat.beq (Nat.land (Nat.shiftRight w 23) 3) 3 <;>
     cases Nat.beq (Nat.land (Nat.shiftRight w 23) 3) 1 <;>
-    cases Nat.beq (Nat.land (Nat.shiftRight w 22) 1) 1 <;> rfl
+    cases isLoad <;> rfl
   case false =>
   simp only [Bool.false_eq_true, ↓reduceIte]
   cases h21 : Nat.beq (Nat.land w 0x7fe00000) 0x1b000000
@@ -322,7 +345,12 @@ theorem a64DecodeTagFast_eq_ref (w : Nat) :
     cases Nat.beq (Nat.land (Nat.shiftRight w 10) 0x3f) 9 <;> rfl
   case false =>
   simp only [Bool.false_eq_true, ↓reduceIte]
-  cases h23 : Nat.beq (Nat.land w 0x7f800000) 0x53000000 <;> rfl
+  cases h23 : Nat.beq (Nat.land w 0x7f800000) 0x53000000
+  case true =>
+    simp only [↓reduceIte]
+    cases Nat.beq (Nat.land w 0x80400000) 0x80400000 <;>
+    cases Nat.beq (Nat.land w 0x80608000) 0 <;> rfl
+  case false => rfl
 
 /-- Concrete sample vectors covering ALL 39 A64 opcode classes plus invalid word `0xd503201e`. -/
 def a64OpcodeSamples : List (Nat × Nat) := [
@@ -365,7 +393,14 @@ def a64OpcodeSamples : List (Nat × Nat) := [
   (0xd4200020, 37), -- 37: brk #1
   (0xd4000001, 38), -- 38: svc #0
   (0xd63f0020, 39), -- 39: blr x1
-  (0xd503201e, 0)   -- 0:  invalid 1-bit-flipped nop -> none
+  (0xd503201e, 0),  -- 0:  invalid 1-bit-flipped nop -> none
+  -- encodings the model does not cover, or that are unallocated / unpredictable -> none
+  (0xb8625820, 0),  -- ldr w0, [x1, w2, uxtw #2]
+  (0xdac00c20, 0),  -- rev x0, x1
+  (0x0b008000, 0),  -- add w0, w0, w0, lsl #32 (unallocated)
+  (0x52c00020, 0),  -- movz w0, #1, lsl #32 (unallocated)
+  (0x294103e0, 0),  -- ldp w0, w0, [sp, #8] (unpredictable)
+  (0x53400000, 0)   -- ubfm with N != sf (unallocated)
 ]
 
 /-- Every one of the 39 A64 opcode classes and the invalid word `0xd503201e` agrees

@@ -66,7 +66,7 @@ pub fn build_core_aliasing_fun() -> (fa: FunArena<CoreDX>) with Alloc
         Vec::from([TyIx::new(1u32), TyIx::new(2u32)]),
     ));
 
-    let blk0 = Block::new(params, body, Term::Return(Vec::from([Opnd::Res(1u32), Opnd::Res(2u32)])));
+    let blk0: Block<CoreDX> = Block::new(params, body, Term::Return(Vec::from([Opnd::Res(1u32), Opnd::Res(2u32)])));
     let _ = fa.insert_block(0u32, blk0);
     fa
 }
@@ -98,7 +98,7 @@ pub fn build_mir_aliasing_fun() -> (fb: FunArena<MirDX>) with Alloc
         Vec::from([MirRegTyX::Word(W::W64), MirRegTyX::Erased]),
     ));
 
-    let blk0 = Block::new(params, body, Term::Return(Vec::from([Opnd::Res(1u32), Opnd::Res(2u32)])));
+    let blk0: Block<MirDX> = Block::new(params, body, Term::Return(Vec::from([Opnd::Res(1u32), Opnd::Res(2u32)])));
     let _ = fb.insert_block(0u32, blk0);
     fb
 }

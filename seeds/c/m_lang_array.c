@@ -36,8 +36,10 @@ void tl_lang_array__as_slice__c7fb98e7(u8 *__ret, u8 *p0);
 void tl_lang_array__as_slice__e602ad9c(u8 *__ret, u8 *p0);
 void tl_lang_array__copy__4f96dbbf(u8 *__ret, u8 *p0);
 void tl_lang_array__copy__e9278443(u8 *__ret, u8 *p0);
-u64 tl_lang_array__len__21ac4f7f(u8 *p0);
+u64 tl_lang_array__len__2d979533(u8 *p0);
 u64 tl_lang_array__len__32cb7bd2(u8 *p0);
+u64 tl_lang_array__len__382a81e4(u8 *p0);
+u64 tl_lang_array__len__66f8eb78(u8 *p0);
 u64 tl_lang_array__len__69f0a74d(u8 *p0);
 u64 tl_lang_array__len__b2026aa1(u8 *p0);
 void tl_lang_array__splat__1b5ea423(u8 *__ret, const u8 *p0);
@@ -79,13 +81,21 @@ void tl_lang_array__copy__4f96dbbf(u8 *__ret, u8 *p0){
 void tl_lang_array__copy__e9278443(u8 *__ret, u8 *p0){
  tl_memcpy(__ret, p0, 64u);
 }
-/* <[str; 16]>::len<16, str> */
-u64 tl_lang_array__len__21ac4f7f(u8 *p0){
- (void)p0; return 16UL;
+/* <[str; 12]>::len<12, str> */
+u64 tl_lang_array__len__2d979533(u8 *p0){
+ (void)p0; return 12UL;
 }
 /* <[str; 39]>::len<39, str> */
 u64 tl_lang_array__len__32cb7bd2(u8 *p0){
  (void)p0; return 39UL;
+}
+/* <[str; 4]>::len<4, str> */
+u64 tl_lang_array__len__382a81e4(u8 *p0){
+ (void)p0; return 4UL;
+}
+/* <[str; 8]>::len<8, str> */
+u64 tl_lang_array__len__66f8eb78(u8 *p0){
+ (void)p0; return 8UL;
 }
 /* <[str; 10]>::len<10, str> */
 u64 tl_lang_array__len__69f0a74d(u8 *p0){

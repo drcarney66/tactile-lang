@@ -14,9 +14,9 @@ pub struct TaggedVal {
 /// Pure function manipulating a ghost parameter, `let ghost` local, and ghost struct field.
 pub fn add_with_ghost(x: u64, ghost g: u64) -> (r: TaggedVal)
     requires x < u64::MAX
-    ensures r.v == x + 1u64 && r.tag == g + 1u64
+    ensures r.v == x + 1u64 && r.tag == g.wrapping_add(1u64)
 {
-    let ghost g2 = g + 1u64;
+    let ghost g2 = g.wrapping_add(1u64);
     TaggedVal { v: x + 1u64, ghost tag: g2 }
 }
 

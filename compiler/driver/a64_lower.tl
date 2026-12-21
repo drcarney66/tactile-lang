@@ -11,19 +11,20 @@
 //!   `#[derive(Eq, Clone, Copy, Hash)]`, fat closures `(fn_ptr, env_ptr)`, `Fail<E>` (explicit flag),
 //!   and tail-resumptive effects (`Diag::report`, `Steps`, etc.).
 
+use crate::mono_text::mono_join_three;
 use crate::a64_mono::{
     MonoProgram, MonoTy, MonoTyArena, MonoWorklist, ResolvedCall, ResolvedMethod, TY_BOOL, TY_CHAR,
     TY_I8, TY_I16, TY_I32, TY_I64, TY_ISIZE, TY_NEVER, TY_STR, TY_U8, TY_U16, TY_U32, TY_U64,
-    TY_UNIT, TY_USIZE, eval_const_expr, load_mono_program, load_mono_program_with_extra,
+    TY_UNIT, TY_USIZE, eval_const_expr, eval_const_expr_at, eval_const_item_value, load_mono_program, load_mono_program_with_extra, Checked,
     mono_align_up, mono_decl_ident, mono_path_seg_str, mono_push_u32_dec, mono_push_u64_dec,
-    mono_span_ident, resolve_default_entry_path, resolve_type_ast, unify_type_ast_with_mono,
+    mono_span_ident, named_prim, resolve_default_entry_path, resolve_type_ast, unify_type_ast_with_mono,
 };
 use compiler::front::lex::{IntSuffix, Span};
 use compiler::front::parse::{
     ArgAst, ArmBody, AsmFnItem, AssignOp, AstArena, AttrArgAst, AttrAst, BinOp, BlockId,
     ClosureBody, EffectRefAst, ExprId, ExprKind, ExprPathOrQual, FieldInitAst, FieldPatAst, FnItem,
     GenericArgAst, GenericParamAst, HandlerArm, ImplMemberKind, ItemId, ItemKind, LitAst, MatchArm,
-    PatElem, PatId, PatKind, RangeEndAst, StmtKind, TypeId, TypePathAst, UnOp,
+    PatElem, PatId, PatKind, PathSegKind, RangeEndAst, StmtKind, TypeId, TypePathAst, UnOp,
 };
 use compiler::obj::macho::{
     ExtraSection, build_a64_macho_object_full, write_macho64_object,
@@ -4208,9 +4209,6 @@ impl CodeBuf {
         };
         let frame = FrameLayout {
             is_frameless_leaf: true,
-            local_bytes: 0u32,
-            spill_bytes: 0u32,
-            callee_save_bytes: 0u32,
             outgoing_arg_bytes: 0u32,
             frame_bytes: 0u32,
             needs_probe: false,
@@ -5417,9 +5415,6 @@ impl CodeBuf {
         };
         let frame = FrameLayout {
             is_frameless_leaf: false,
-            local_bytes: aligned,
-            spill_bytes: 0u32,
-            callee_save_bytes: 16u32,
             outgoing_arg_bytes: OUT_AREA,
             frame_bytes: aligned.wrapping_add(16u32),
             needs_probe: aligned >= 4096u32,
@@ -5560,9 +5555,6 @@ impl CodeBuf {
         };
         let frame = FrameLayout {
             is_frameless_leaf: false,
-            local_bytes: aligned,
-            spill_bytes: 0u32,
-            callee_save_bytes: 16u32,
             outgoing_arg_bytes: OUT_AREA,
             frame_bytes: total_frame_bytes,
             needs_probe: aligned >= 4096u32,
@@ -5995,6 +5987,18 @@ fn parse_prim_split(tag: &str) -> (String, String) with Alloc {
         }
     }
     (String::from_str(tag), String::new())
+}
+
+/// The primitive an `as` target names itself, by any path or `use` name. An alias is not read
+/// through: the cast is refused rather than skipped.
+fn a64_cast_target(prog: &MonoProgram, file_idx: usize, target: &Vec<PathSegKind>) -> Option<u32> with Alloc {
+    let src = prog.file_src(file_idx);
+    let mut segs: Vec<String> = Vec::with_capacity(target.len());
+    for i in 0usize..target.len() {
+        segs.push(mono_path_seg_str(src, target[i]));
+    }
+    let to = named_prim(prog, file_idx, &segs);
+    if to == TY_UNIT { Option::None } else { Option::Some(to) }
 }
 
 fn prim_prefix_to_ty(prefix: &str) -> Option<u32> {
@@ -9106,8 +9110,7 @@ fn eval_range_end_val(
                 if let Option::Some((cf, ci)) = prog.consts.get(&fk) {
                     if let Option::Some(it) = prog.file_arena(*cf).items.get(*ci) {
                         if let ItemKind::Const(c) = &it.kind {
-                            let empty_c: Vec<(String, u64)> = Vec::new();
-                            return eval_const_expr(prog, *cf, c.value, Option::None, &empty_c);
+                            return eval_const_item_value(prog, *cf, c);
                         }
                     }
                 }
@@ -9622,7 +9625,7 @@ fn emit_pat_match(
                         if let Option::Some(it) = prog.file_arena(*cf).items.get(*ci) {
                             if let ItemKind::Const(c) = &it.kind {
                                 let empty_c: Vec<(String, u64)> = Vec::new();
-                                if let Option::Some(cv) = eval_const_expr(prog, *cf, c.value, Option::None, &empty_c) {
+                                if let Option::Some(cv) = eval_const_item_value(prog, *cf, c) {
                                     ctx.emit_load_scalar(mod_st, prog, peeled, 9u32);
                                     emit_norm_scalar(&mut ctx.code, &mod_st.wl.tys, peeled.ty, 9u32);
                                     ctx.code.emit_mov_imm64_val(10u32, cv);
@@ -11798,14 +11801,7 @@ fn peek_expr_ty(
             },
             LitAst::FStr(_) => Option::None,
         },
-        ExprKind::Cast { target, .. } => {
-            if target.segs.len() > 0usize {
-                let tn = mono_path_seg_str(src, target.segs[target.segs.len() - 1usize]);
-                prim_prefix_to_ty(tn.as_str())
-            } else {
-                Option::None
-            }
-        }
+        ExprKind::Cast { target, .. } => a64_cast_target(prog, fidx, &target.segs),
         ExprKind::Path(tp) => {
             if tp.segs.len() == 1usize {
                 let nm = mono_path_seg_str(src, tp.segs[0usize].kind);
@@ -11895,7 +11891,7 @@ fn peek_expr_ty(
                 for si in 0usize..path.segs.len() {
                     segs.push(mono_path_seg_str(src, path.segs[si].kind));
                 }
-                if let Option::Some((dm, dn)) = prog.resolve_path_item(fidx, &segs) {
+                if let Option::Some((dm, dn)) = prog.resolve_path_item_under(&ctx.ty_subst, fidx, &segs) {
                     let mut targs: Vec<u32> = Vec::new();
                     if let Option::Some(gargs) = &path.segs[path.segs.len() - 1usize].args {
                         for gi in 0usize..gargs.len() {
@@ -11978,7 +11974,7 @@ fn peek_expr_ty(
         ExprKind::Field { base, member, .. } => {
             if let Option::Some(bty) = peek_expr_ty(ctx, mod_st, prog, *base, extra, depth + 1u32) {
                 let fnm = mono_span_ident(src, *member);
-                if let Option::Some((_, fty)) = mod_st.wl.resolve_field_access(prog, bty, fnm.as_str()) {
+                if let Option::Some((_, fty, ..)) = mod_st.wl.resolve_field_access(prog, bty, fnm.as_str()) {
                     return Option::Some(fty);
                 }
             }
@@ -12701,14 +12697,14 @@ fn adapt_method_receiver(
                 next_val_opt = Option::Some(deref_val_once(ctx, val, *inner));
             }
             MonoTy::Array(elem, n) => {
-                let sl_ty = mod_st.wl.tys.intern(MonoTy::Slice(*elem));
                 let sl_slot = ctx.alloc_slot(16u32, 8u32);
                 ctx.emit_addr_of_val(val, 9u32);
                 ctx.code.emit_store_off(W::W64, 9u32, 31u32, sl_slot);
                 ctx.code.emit_mov_imm64_val(10u32, *n);
                 ctx.code.emit_store_off(W::W64, 10u32, 31u32, sl_slot + 8u32);
+                let elem_ty = *elem;
                 next_val_opt = Option::Some(LoweredVal {
-                    ty: sl_ty,
+                    ty: mod_st.wl.tys.intern(MonoTy::Slice(elem_ty)),
                     slot: sl_slot,
                     is_lval: false,
                     is_ptr: false,
@@ -14429,7 +14425,7 @@ fn lower_call_expr(
                     Vec::new()
                 }
             }
-            Option::None => mod_st.wl.peek_free_fn_arg_hints(prog, fidx, tp, non_g_args.len()),
+            Option::None => mod_st.wl.peek_free_fn_arg_hints(prog, fidx, tp, non_g_args.len(), &ctx.ty_subst),
         }
     } else {
         Vec::new()
@@ -14671,11 +14667,11 @@ fn lower_const_value_in_ctx(
     let mut ro_arr_elem_ty: Option<u32> = Option::None;
     let mut ro_arr_count: u64 = 0u64;
     if let MonoTy::Array(et, n) = mod_st.wl.tys.get(c_ty_id) {
-        let et_val = *et;
+        let (et_val, count) = (*et, *n);
         let esz = mod_st.wl.tys.size_of(prog, et_val);
-        if et_val >= TY_BOOL && et_val <= TY_ISIZE && (esz == 1u32 || esz == 2u32 || esz == 4u32 || esz == 8u32) && *n > 0u64 {
+        if et_val >= TY_BOOL && et_val <= TY_ISIZE && (esz == 1u32 || esz == 2u32 || esz == 4u32 || esz == 8u32) && count > 0u64 {
             ro_arr_elem_ty = Option::Some(et_val);
-            ro_arr_count = *n;
+            ro_arr_count = count;
         }
     }
     if let Option::Some(et) = ro_arr_elem_ty {
@@ -14688,7 +14684,7 @@ fn lower_const_value_in_ctx(
                     let mut bytes: Vec<u8> = Vec::with_capacity((ro_arr_count as usize) * (esz as usize));
                     let mut all_const = true;
                     for ei in 0usize..elems.len() {
-                        if let Option::Some(v) = eval_const_expr(prog, c_fidx, elems[ei], c_self_ty, &empty_c) {
+                        if let Option::Some(v) = eval_const_expr_at(prog, c_fidx, elems[ei], et, c_self_ty, &empty_c) {
                             for bi in 0u32..esz {
                                 bytes.push(u8::truncate(v >> (bi * 8u32)));
                             }
@@ -14913,7 +14909,7 @@ fn lower_expr(
             for si in 0usize..tp.segs.len() {
                 segs.push(mono_path_seg_str(src, tp.segs[si].kind));
             }
-            if let Option::Some((cm, cn)) = prog.resolve_path_item(fidx, &segs) {
+            if let Option::Some((cm, cn)) = prog.resolve_path_item_under(&ctx.ty_subst, fidx, &segs) {
                 let fk = join_two(cm.as_str(), cn.as_str());
                 if let Option::Some((cf, ci)) = prog.consts.get(&fk) {
                     if let Option::Some(cit) = prog.file_arena(*cf).items.get(*ci) {
@@ -14937,6 +14933,7 @@ fn lower_expr(
                 let cname = segs[segs.len() - 1usize].as_str();
                 // Resolve prefix type
                 let mut prefix_ty_opt: Option<u32> = Option::None;
+                let mut generic = false;
                 let head = segs[0usize].as_str();
                 if tp.segs.len() == 2usize && head == "Self" {
                     prefix_ty_opt = ctx.self_ty;
@@ -14945,6 +14942,7 @@ fn lower_expr(
                         prefix_ty_opt = Option::Some(pt);
                     } else if let Option::Some(st) = lookup_ty_subst(&ctx.ty_subst, head) {
                         prefix_ty_opt = Option::Some(st);
+                        generic = true;
                     }
                 }
                 if prefix_ty_opt.is_none() {
@@ -14959,8 +14957,11 @@ fn lower_expr(
                 }
                 if let Option::Some(pty) = prefix_ty_opt {
                     let tkey = mod_st.wl.tys.type_key(pty);
-                    let ack = join_two(tkey.as_str(), cname);
+                    let ack = if generic { mono_join_three("#trait", tkey.as_str(), cname) } else { join_two(tkey.as_str(), cname) };
                     if let Option::Some((af, ai, ami)) = prog.assoc_consts.get(&ack) {
+                        if *ami == usize::MAX {
+                            ctx.code.set_err("a64_lower: two traits give this associated constant");
+                        }
                         if let Option::Some(ait) = prog.file_arena(*af).items.get(*ai) {
                             if let ItemKind::Impl(imp) = &ait.kind {
                                 if *ami < imp.members.len() {
@@ -14999,7 +15000,7 @@ fn lower_expr(
                         }
                     }
                 } else if segs.len() >= 2usize {
-                    if let Option::Some(mp) = prog.resolve_mod_segs(fidx, &segs, segs.len() - 1usize) {
+                    if let Option::Some(mp) = prog.law_module(fidx, &segs) {
                         if let Option::Some(lfidx_ref) = prog.mod_to_file.get(&mp) {
                             let lfidx = *lfidx_ref;
                             let target_nm = segs[segs.len() - 1usize].as_str();
@@ -15059,8 +15060,17 @@ fn lower_expr(
             if qp.segs.len() > 0usize {
                 let cname = mono_path_seg_str(src, qp.segs[qp.segs.len() - 1usize].kind);
                 let tkey = mod_st.wl.tys.type_key(sty);
-                let ack = join_two(tkey.as_str(), cname.as_str());
+                let ack = match &qp.as_trait {
+                    Option::Some(tr) if tr.segs.len() > 0usize => {
+                        let tn = mono_path_seg_str(src, tr.segs[tr.segs.len() - 1usize].kind);
+                        mono_join_three(tn.as_str(), tkey.as_str(), cname.as_str())
+                    }
+                    _ => join_two(tkey.as_str(), cname.as_str()),
+                };
                 if let Option::Some((af, ai, ami)) = prog.assoc_consts.get(&ack) {
+                    if *ami == usize::MAX {
+                        ctx.code.set_err("a64_lower: two traits give this associated constant");
+                    }
                     if let Option::Some(ait) = prog.file_arena(*af).items.get(*ai) {
                         if let ItemKind::Impl(imp) = &ait.kind {
                             if *ami < imp.members.len() {
@@ -15166,7 +15176,7 @@ fn lower_expr(
                         let mut bytes: Vec<u8> = Vec::with_capacity(es.len() * (esz as usize));
                         let mut all_const = true;
                         for i in 0usize..es.len() {
-                            if let Option::Some(v) = eval_const_expr(prog, fidx, es[i], ctx.self_ty, &ctx.const_subst) {
+                            if let Option::Some(v) = eval_const_expr_at(prog, fidx, es[i], et, ctx.self_ty, &ctx.const_subst) {
                                 for bi in 0u32..esz {
                                     bytes.push(u8::truncate(v >> (bi * 8u32)));
                                 }
@@ -15241,13 +15251,17 @@ fn lower_expr(
                     elem_hint = Option::Some(*e);
                 }
             }
-            let n = match eval_const_expr(prog, fidx, *count, ctx.self_ty, &ctx.const_subst) {
+            let n = match eval_const_expr_at(prog, fidx, *count, TY_USIZE, ctx.self_ty, &ctx.const_subst) {
                 Option::Some(v) => v,
-                Option::None => 0u64,
+                Option::None => {
+                    mod_st.record_err("a64_lower: a repeat count that cannot be evaluated is not supported");
+                    0u64
+                }
             };
             // Fast path for constant zero repeat `[0; N]` (e.g. `[0u8; 32]`, `[0u32; 16]`, `[0u8; 4096]`):
             // inline `stp xzr, xzr` for `<= 128B` or `_memset` for `> 128B` (ZERO byte-by-byte loop!)
-            if let Option::Some(0u64) = eval_const_expr(prog, fidx, *elem, ctx.self_ty, &ctx.const_subst) {
+            let zero_at = match elem_hint { Option::Some(e) => e, Option::None => TY_UNIT };
+            if let Option::Some(0u64) = eval_const_expr_at(prog, fidx, *elem, zero_at, ctx.self_ty, &ctx.const_subst) {
                 let mut zero_ety_opt = elem_hint;
                 if zero_ety_opt.is_none() {
                     if let Option::Some(ee) = arena.exprs.get(*elem) {
@@ -15448,7 +15462,7 @@ fn lower_expr(
                 for si in 0usize..path.segs.len() {
                     segs.push(mono_path_seg_str(src, path.segs[si].kind));
                 }
-                if let Option::Some((dm, dn)) = prog.resolve_path_item(fidx, &segs) {
+                if let Option::Some((dm, dn)) = prog.resolve_path_item_under(&ctx.ty_subst, fidx, &segs) {
                     let dfk = join_two(dm.as_str(), dn.as_str());
                     let mut targs: Vec<u32> = Vec::new();
                     if let Option::Some(gargs) = &path.segs[path.segs.len() - 1usize].args {
@@ -15620,14 +15634,14 @@ fn lower_expr(
 
         ExprKind::Index { base, index } => {
             // Fast path: compile-time constant index into a `const` scalar array (e.g. `TABLE[0usize]`)
-            if let Option::Some(c_idx) = eval_const_expr(prog, fidx, *index, ctx.self_ty, &ctx.const_subst) {
+            if let Option::Some(c_idx) = eval_const_expr_at(prog, fidx, *index, TY_USIZE, ctx.self_ty, &ctx.const_subst) {
                 if let Option::Some(be) = arena.exprs.get(*base) {
                     if let ExprKind::Path(tp) = &be.kind {
                         let mut csegs: Vec<String> = Vec::with_capacity(tp.segs.len());
                         for si in 0usize..tp.segs.len() {
                             csegs.push(mono_path_seg_str(src, tp.segs[si].kind));
                         }
-                        if let Option::Some((cm, cn)) = prog.resolve_path_item(fidx, &csegs) {
+                        if let Option::Some((cm, cn)) = prog.resolve_path_item_under(&ctx.ty_subst, fidx, &csegs) {
                             let fk = join_two(cm.as_str(), cn.as_str());
                             if let Option::Some((cf, ci)) = prog.consts.get(&fk) {
                                 if let Option::Some(cit) = prog.file_arena(*cf).items.get(*ci) {
@@ -15645,7 +15659,7 @@ fn lower_expr(
                                             if let Option::Some(ce) = prog.file_arena(*cf).exprs.get(c.value) {
                                                 if let ExprKind::Array(elems) = &ce.kind {
                                                     if (c_idx as usize) < elems.len() {
-                                                        if let Option::Some(val) = eval_const_expr(prog, *cf, elems[c_idx as usize], Option::None, &empty_c) {
+                                                        if let Option::Some(val) = eval_const_expr_at(prog, *cf, elems[c_idx as usize], et, Option::None, &empty_c) {
                                                             let dst = match dst_opt {
                                                                 Option::Some(d) => d,
                                                                 Option::None => ctx.alloc_ty_slot(mod_st, prog, et),
@@ -16155,7 +16169,7 @@ fn lower_expr(
                         }
                     }
                 }
-                if let MonoTy::Enum(_, _) = mod_st.wl.tys.get(cmp_base.ty) {
+                if let MonoTy::Enum { mod_path: _, name: _, .. } = mod_st.wl.tys.get(cmp_base.ty) {
                     if !is_fieldless_enum(mod_st, prog, cmp_base.ty) {
                         if let Option::Some(re) = arena.exprs.get(rhs_peeled) {
                             if let ExprKind::Path(ep) = &re.kind {
@@ -16394,14 +16408,12 @@ fn lower_expr(
             if v.is_never {
                 return LoweredVal::never();
             }
-            let target_name = if target.segs.len() > 0usize {
-                mono_path_seg_str(src, target.segs[target.segs.len() - 1usize])
-            } else {
-                String::new()
-            };
-            let to_ty = match prim_prefix_to_ty(target_name.as_str()) {
+            let to_ty = match a64_cast_target(prog, ctx.file_idx, &target.segs) {
                 Option::Some(pt) => pt,
-                Option::None => v.ty,
+                Option::None => {
+                    mod_st.record_err("a64_lower: cast to a type alias is not supported; name the primitive type");
+                    v.ty
+                }
             };
             let dst = match dst_opt {
                 Option::Some(d) => d,
@@ -18018,6 +18030,16 @@ fn run_emit_worklist_with_layouts(
     while let Option::Some(inst_idx) = mod_st.wl.pop_next() {
         let sym = mod_st.wl.insts[inst_idx].sym_name.clone();
         let ef = lower_mono_fn_inst(&mut mod_st, prog, inst_idx);
+        if mod_st.wl.tys.unknown_len {
+            mod_st.record_err("a64_lower: an array length that cannot be evaluated is not supported");
+        }
+        if mod_st.wl.tys.oversized {
+            mod_st.record_err("a64_lower: a type of 2 GiB or more is not supported");
+        }
+        if !mod_st.wl.ambiguous.is_empty() {
+            let why = mod_st.wl.ambiguous.clone();
+            mod_st.record_err(why.as_str());
+        }
         if !mod_st.first_err.is_empty() {
             let mut full = mod_st.first_err.clone();
             full.push_str(" [fn=");
@@ -18385,13 +18407,14 @@ pub fn compile_entry_with_layouts(
     extra_file_path: &str,
     entry_full_path: &str,
     entry_sym_name: &str,
+    checked: Option<Checked>,
     record_layouts: bool,
 ) -> Result<(LowerModule, u64, u64), String> with World + Alloc + div {
     let t0 = lower_now_ns();
     let prog = if extra_file_path.len() == 0usize {
-        load_mono_program(manifest_path)?
+        load_mono_program(manifest_path, checked)?
     } else {
-        load_mono_program_with_extra(manifest_path, extra_mod_path, extra_file_path)?
+        load_mono_program_with_extra(manifest_path, extra_mod_path, extra_file_path, checked)?
     };
     let t1 = lower_now_ns();
     let mod_st = run_emit_worklist_with_layouts(&prog, entry_full_path, entry_sym_name, record_layouts)?;
@@ -18409,12 +18432,13 @@ pub fn compile_entry_to_a64_macho(
     extra_file_path: &str,
     entry_full_path: &str,
     entry_sym_name: &str,
+    checked: Option<Checked>,
 ) -> Result<MultiA64Output, String> with World + Alloc + div {
     let t0 = lower_now_ns();
     let prog = if extra_file_path.len() == 0usize {
-        load_mono_program(manifest_path)?
+        load_mono_program(manifest_path, checked)?
     } else {
-        load_mono_program_with_extra(manifest_path, extra_mod_path, extra_file_path)?
+        load_mono_program_with_extra(manifest_path, extra_mod_path, extra_file_path, checked)?
     };
     let t1 = lower_now_ns();
     let mod_st = run_emit_worklist(&prog, entry_full_path, entry_sym_name)?;

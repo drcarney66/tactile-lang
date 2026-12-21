@@ -1,0 +1,9 @@
+[package]
+name = "speclib"
+version = "0.1.0"
+kind = "lib"
+entry = "lib.tl"
+
+[dependencies]
+lang = { path = "../../../../lang" }
+std = { path = "../../../../std" }

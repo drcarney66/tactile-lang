@@ -1379,7 +1379,7 @@ impl Display for ObLabel {
     }
 
     fn fmt<W: Write>(&self, f: &mut W) -> (r: Result<(), FmtError>) with W::E {
-        self.format_label(f)
+        ObLabel::format_label(self, f)
     }
 }
 

@@ -1,0 +1,2 @@
+forall (tags : List.{0} Nat) (vals : List.{0} Nat), (Eq.{1} Nat (TactileUnit_cc_expr._list_len Nat tags) (TactileUnit_cc_expr._list_len Nat vals)) -> (X64.Cc.Correct (TactileUnit_cc_expr.compile tags vals) tags vals)
+forall (tags : List.{0} Nat) (vals : List.{0} Nat), (Eq.{1} Nat (TactileUnit_cc_expr._list_len Nat tags) (TactileUnit_cc_expr._list_len Nat vals)) -> (X64.Cc.SumProgram tags vals) -> (And (X64.Cc.SumsU32 (TactileUnit_cc_expr.compile_sum tags vals)) (X64.Cc.AgreesWithCore0 (TactileUnit_cc_expr.compile_sum tags vals)))

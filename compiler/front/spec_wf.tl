@@ -20,7 +20,7 @@
 
 use crate::hir::{
     ClauseKind, FrontDiagCode, HirArena, HirBinOp, HirClauseId, HirExprId, HirExprKind,
-    HirItemId, HirItemKind, HirQuantBinder, HirStmtKind, HirTyId, HirType, IntKind,
+    HirItemId, HirItemKind, HirQuantBinder, HirStmtKind, HirTyId, HirType, HirUnOp, IntKind,
     make_front_diag,
 };
 use door::types::{DiagSeverity, ObKind, ObLabel, SourceSpan};
@@ -388,6 +388,22 @@ fn ty_int_kind(hir: &HirArena, ty_id: HirTyId) -> Option<IntKind> {
     }
 }
 
+/// The kind of an operator's left operand. A shift of `-1i16` keeps the literal's width, although
+/// negation in a specification is typed `Int`.
+fn shift_lhs_kind(hir: &HirArena, op: HirBinOp, lhs: HirExprId) -> Option<IntKind> {
+    let k = ty_int_kind(hir, hir.expr(lhs).ty);
+    if op == HirBinOp::Shl || op == HirBinOp::Shr {
+        if let HirExprKind::Unary { op: u, operand, .. } = &hir.expr(lhs).kind {
+            if *u == HirUnOp::Neg && (operand.index() as usize) < hir.exprs.len() {
+                if let HirExprKind::LitInt { suffixed: true, .. } = &hir.expr(*operand).kind {
+                    return ty_int_kind(hir, hir.expr(*operand).ty);
+                }
+            }
+        }
+    }
+    k
+}
+
 /// Returns true iff `ty_id` is `HirType::Prop` (non-decidable proposition type).
 fn ty_is_prop(hir: &HirArena, ty_id: HirTyId) -> bool {
     match hir.get_ty(ty_id) {
@@ -589,7 +605,7 @@ pub fn check_spec_expr_wf(
                         errors += check_spec_expr_wf(hir, *rhs, ctx, out);
                     }
                     if (lhs.index() as usize) < hir.exprs.len() && (rhs.index() as usize) < hir.exprs.len() {
-                        match (ty_int_kind(hir, hir.expr(*lhs).ty), ty_int_kind(hir, hir.expr(*rhs).ty)) {
+                        match (shift_lhs_kind(hir, *op, *lhs), ty_int_kind(hir, hir.expr(*rhs).ty)) {
                             (Option::Some(lk), Option::Some(rk)) => {
                                 match spec_int_op_typing(*op, lk, rk) {
                                     Option::Some(typing) => match typing.obligation {
@@ -976,7 +992,7 @@ pub fn check_spec_expr_wf(
             }
         }
         HirExprKind::CallValue { callee_expr, args } => {
-            if (callee_expr.index() as usize) < hir.exprs.len() {
+            if (callee_expr.index() as usize) < hir.exprs.len() && !hir.callee_is_field_of_receiver(*callee_expr, args) {
                 errors += check_spec_expr_wf(hir, *callee_expr, ctx, out);
             }
             for ai in 0usize..args.len()

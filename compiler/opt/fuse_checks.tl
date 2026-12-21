@@ -191,7 +191,7 @@ impl<Wo: Oracle, X: Exts> Pass<MirD<Wo, X>, MirD<Wo, X>> for FuseChecks {
             for at in 0usize..body_len {
                 Steps::tick(1u64);
                 let (mut cur_inst, ch_opnds) =
-                    fuse_subst_inst(&blk.body[at].0, subst.as_slice());
+                    fuse_subst_inst(&blk.body[at].0, &subst[..]);
                 if ch_opnds {
                     changed_blk = true;
                 }
@@ -200,15 +200,20 @@ impl<Wo: Oracle, X: Exts> Pass<MirD<Wo, X>, MirD<Wo, X>> for FuseChecks {
                 let res_slot = u32::truncate(subst.len());
 
                 if self.config.canonicalize_chk_add_imm {
-                    match &cur_inst {
+                    let swapped_inst = match &cur_inst {
                         Inst::Op(MirOpX::Chk(Bin::Add, sg, width), args) => {
                             if args.len() == 2usize && args[0usize].is_lit() && !args[1usize].is_lit() {
                                 let swapped = Vec::from([args[1usize].clone(), args[0usize].clone()]);
-                                cur_inst = Inst::Op(MirOpX::Chk(Bin::Add, *sg, *width), swapped);
-                                changed_blk = true;
+                                Option::Some(Inst::Op(MirOpX::Chk(Bin::Add, *sg, *width), swapped))
+                            } else {
+                                Option::None
                             }
                         }
-                        _ => {}
+                        _ => Option::None,
+                    };
+                    if let Option::Some(inst) = swapped_inst {
+                        cur_inst = inst;
+                        changed_blk = true;
                     }
                 }
 
@@ -328,14 +333,18 @@ fn find_prior_check<Wo: Oracle, X: Exts>(
 fn fuse_subst_opnd<Wo: Oracle, X: Exts>(
     opnd: &Opnd<MirD<Wo, X>>,
     subst: &[Option<Opnd<MirD<Wo, X>>>],
-) -> (out: (Opnd<MirD<Wo, X>>, bool)) with Alloc
+) -> (out: (Opnd<MirD<Wo, X>>, bool)) from opnd, *subst with Alloc
     ensures true
 {
     match opnd {
-        Opnd::Res(slot) => match subst.get(*slot as usize) {
-            Option::Some(Option::Some(repl)) => (repl.clone(), true),
-            _ => (opnd.clone(), false),
-        },
+        Opnd::Res(slot) => {
+            let k = *slot as usize;
+            let repl = if k < subst.len() { subst[k].clone() } else { Option::None };
+            match repl {
+                Option::Some(repl) => (repl, true),
+                Option::None => (opnd.clone(), false),
+            }
+        }
         _ => (opnd.clone(), false),
     }
 }
@@ -344,7 +353,7 @@ fn fuse_subst_opnd<Wo: Oracle, X: Exts>(
 fn fuse_subst_opnd_vec<Wo: Oracle, X: Exts>(
     args: &[Opnd<MirD<Wo, X>>],
     subst: &[Option<Opnd<MirD<Wo, X>>>],
-) -> (out: (Vec<Opnd<MirD<Wo, X>>>, bool)) with Alloc
+) -> (out: (Vec<Opnd<MirD<Wo, X>>>, bool)) from args, *subst with Alloc
     ensures out.0.len() == args.len()
 {
     let n = args.len();
@@ -366,7 +375,7 @@ fn fuse_subst_opnd_vec<Wo: Oracle, X: Exts>(
 fn fuse_subst_inst<Wo: Oracle, X: Exts>(
     inst: &Inst<MirD<Wo, X>>,
     subst: &[Option<Opnd<MirD<Wo, X>>>],
-) -> (out: (Inst<MirD<Wo, X>>, bool)) with Alloc
+) -> (out: (Inst<MirD<Wo, X>>, bool)) from inst, *subst with Alloc
     ensures true
 {
     match inst {

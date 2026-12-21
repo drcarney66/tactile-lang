@@ -26,7 +26,7 @@
 
 use crate::closures::ClosurePlan;
 use crate::copies::{CopyDispatch, prepare_consuming_update_target};
-use crate::core_build::{BlockEnv, CoreFunBuilder, CoreOpndX};
+use crate::core_build::{BlockEnv, CoreFunBuilder, CoreOpndX, refuse_user_deref};
 use crate::defer::{DeferEntry, DeferStack};
 use crate::resolve_ops::{hir_type_to_operand_ty, resolve_hir_binop, resolve_hir_unop, tag_structural_op};
 use compiler::front::hir::{
@@ -333,7 +333,10 @@ fn eval_place_subexpr(
             let v = eval_place_subexpr(hir, builder, *operand, expr.span, fuel - 1usize);
             match *op {
                 HirUnOp::Ref | HirUnOp::MutRef => v,
-                HirUnOp::Deref => v,
+                HirUnOp::Deref => {
+                    refuse_user_deref(hir, *operand, &expr.span);
+                    v
+                }
                 _ => {
                     let op_ty = match hir.get_expr(*operand) {
                         Option::Some(oe) => match hir.get_ty(oe.ty) {

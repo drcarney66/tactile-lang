@@ -25,6 +25,7 @@ typedef void (*tl_fn_ptr)(void);
 extern void *memcpy(void *, const void *, tl_usize);
 extern void *memmove(void *, const void *, tl_usize);
 extern void *memset(void *, int, tl_usize);
+extern void tl_a64_trap(u64);
 static void tl_memcpy(void *d, const void *s, tl_usize n){if(n>0UL)memcpy(d,s,n);}
 static void tl_memmove(void *d, const void *s, tl_usize n){if(n>0UL)memmove(d,s,n);}
 static u8 *tl_ptr_add(u8 *p, u64 b){return (u8 *)((tl_usize)p+(tl_usize)b);}
@@ -125,6 +126,7 @@ L1:;
  tl_memmove(tl_ptr_add(v10,24UL),(u8*)v9,24u);
  goto L0;
 L2:;
+ tl_a64_trap(0UL);
 L0:;
  tl_memcpy(__ret,(u8*)v4,56u);
  return;

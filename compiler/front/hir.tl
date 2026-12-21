@@ -20,6 +20,7 @@
 //!   mapping, `HirType`, `HirExpr`, `HirStmt`, `HirPat`, `HirClause`, `HirByStep`, `HirItem`,
 //!   closed 11 `BuiltinAttrKind`s + `AddsMask`, and canonical `FrontDiagCode`s.
 
+use crate::resolve::DefId;
 use door::types::{DiagSeverity, Diagnostic, Hint, ObKind, ObLabel, SourceSpan};
 use lang::bool::bool;
 use lang::char::char;
@@ -34,6 +35,7 @@ use lang::seq::Seq;
 use lang::str::str;
 use lang::trap::TrapKind;
 use std::alloc::alloc::Alloc;
+use std::alloc::hashmap::HashMap;
 use std::alloc::string::String;
 use std::alloc::vec::Vec;
 use std::clone::Clone;
@@ -42,7 +44,7 @@ use std::hash::{Hash, Hasher};
 use std::tools::blake3::Digest;
 use tactics_api::attrs::simp;
 use tcb::spec::tags::{OperandTy, SurfTag};
-use term::names::Name;
+use term::names::{Name, NameComponent};
 
 // ---- Compact Arena Handles --------------------------------------------------------------------------
 
@@ -1056,7 +1058,7 @@ pub enum HirType {
     Never,
     /// Unsized slice `[T]` (`!Sized`, ghost `Seq<T>`).
     Slice(HirTyId),
-    /// Fixed-length array `[T; N]`.
+    /// Fixed-length array `[T; N]`; `len` is [`ARRAY_LEN_UNKNOWN`] when `N` is not a known constant.
     Array { elem: HirTyId, len: u64 },
     /// Tuple `(T0, T1, ..)`.
     Tuple(Vec<HirTyId>),
@@ -1522,6 +1524,8 @@ pub enum HirPatKind {
     LitInt { value: i64, unsigned: bool },
     LitBool(bool),
     LitChar(char),
+    /// Integer or `char` range `lo..hi` / `lo..=hi`; bounds are two's-complement bit patterns.
+    Range { lo: Option<i64>, hi: Option<i64>, inclusive: bool, unsigned: bool },
     Tuple(Vec<HirPatId>),
     Struct { item: HirItemId, fields: Vec<(usize, HirPatId)>, has_rest: bool },
     Variant { item: HirItemId, variant: HirVariantId, fields: Vec<HirPatId> },
@@ -1541,6 +1545,34 @@ impl Drop for HirPatKind {
             HirPatKind::Slice { prefix, rest: _, suffix } => { let _ = (prefix, suffix); }
             _ => {}
         }
+    }
+}
+
+/// Field index of a field access on a value whose struct type is not known: its position in the
+/// layout is unknown, so Core0 models it as an uninterpreted projection by name.
+pub const FIELD_UNRESOLVED: usize = 0xffff_ffff_ffff_ffffusize;
+
+/// Length of an array type whose length is a generic (or otherwise unevaluated) constant.
+pub const ARRAY_LEN_UNKNOWN: u64 = 0xffff_ffff_ffff_ffffu64;
+
+/// A surface construct that `lower_hir` cannot lower faithfully.  `lower_hir` puts an `Error`
+/// node in its place and Core0 elaboration reports every entry as a hard error, so nothing is
+/// guessed on the proving path.
+pub struct HirUnsupported {
+    /// Found in the body of a `ghost fn` or `law` item: Core0 elaboration does not use those
+    /// bodies (the kernel model elaborates them from the AST), ghost translation does.
+    pub ghost_item: bool,
+    /// Source location of the construct.
+    pub span: SourceSpan,
+    /// What could not be lowered.
+    pub msg: String,
+}
+
+impl Drop for HirUnsupported {
+    effect E = Alloc;
+    fn drop(self) with Alloc {
+        let HirUnsupported { span: _, msg } = self;
+        let _ = msg;
     }
 }
 
@@ -2617,8 +2649,132 @@ pub struct HirArena {
     pub loan_sets: Vec<LoanSet>,
     /// Inherent/trait impl self-type names recorded per method item (`__trait__` for trait impls).
     pub impl_self_names: Vec<(HirItemId, String)>,
+    /// Trait `impl` methods by name, any of which a by-name call may reach.
+    pub trait_impl_methods: Vec<(HirItemId, String)>,
+    /// By-name calls that may dispatch to a trait `impl`: the call, the method name, whether the
+    /// traits' rows for it include `div` / `trap`, and whether it is on a type parameter strictly
+    /// inside the calling impl's `Self` (so a chain of such calls ends).
+    pub dispatch_calls: Vec<(HirExprId, String, bool, bool, bool)>,
+    /// Calls out of the unit with the trait `impl` methods of it that they may call back.
+    pub external_dispatch: Vec<(HirExprId, HirItemId)>,
+    /// By expression index, the other trait `impl` methods of the unit a call may reach: one out of
+    /// the unit that is handed their types, or an operator on them. Only `div` and `trap` flow.
+    pub callbacks: HashMap<u32, Vec<HirItemId>>,
+    /// `impl` methods whose `Self` has a type parameter as a proper part.
+    pub compound_self_methods: Vec<HirItemId>,
+    /// Direct calls, in order, that pass on only type parameters a cycle through trait calls
+    /// may (`lower_hir`'s `note_param_call`).
+    pub param_calls: Vec<HirExprId>,
+    /// Trait `impl` methods declaring `div` or `trap` that the trait method's row does not.
+    pub row_overreach: Vec<HirItemId>,
+    /// Those whose trait method's row is not known, so it cannot be compared.
+    pub row_unseen: Vec<HirItemId>,
+    /// Executable calls leaving these files whose callee declares effects, in call order.
+    pub extern_effects: Vec<(HirExprId, Vec<EffectAtom>)>,
+    /// By expression index, what the destructors of the values an expression may drop declare
+    /// (`T::Drop`, from any file). The atoms of a by-value parameter are on its body's root.
+    pub drop_effects: HashMap<u32, Vec<EffectAtom>>,
+    /// Associated effect names no module declares as an effect.
+    pub assoc_names: Vec<String>,
+    /// Executable calls leaving these files whose callee's row is not known. `certifying` refuses
+    /// them.
+    pub unknown_callees: Vec<HirExprId>,
+    /// Set by the driver when this check can end in `verdict=pass`, which refuses `row_unseen`.
+    pub certifying: bool,
+    /// Set by the driver on the crate being proven, which reports an `unknown_callees` call itself:
+    /// it makes the verdict `unproved` rather than refusing the program.
+    pub defer_unknown: bool,
+    /// Closures passed to a function that handles these effects around every use of them.
+    pub absorbed: Vec<(HirExprId, Vec<String>)>,
+    /// Bodiless `ghost fn`s carrying `#[kernel("<lean>")]`, with the raw (unvalidated) Lean name
+    /// (empty when the attribute has no string argument).
+    pub kernel_items: Vec<(HirItemId, String)>,
+    /// Bodiless `ghost fn`s carrying `#[kernel("<lean>", contract)]`: contracts mean the Lean
+    /// constant itself, which the proof base must declare at the signature's model reading.
+    pub lean_items: Vec<(HirItemId, String)>,
+    /// Integer literals above `u64::MAX` (lowered as `0`; never translate them).
+    pub oversized_lits: Vec<HirExprId>,
+    /// Struct literals whose fields could not be placed in declaration order; never verify them.
+    pub unplaced_lits: Vec<HirExprId>,
+    /// Paths that resolved to nothing (an associated or generic constant, say), lowered as `0`.
+    pub unresolved_paths: Vec<HirExprId>,
+    /// Methods that share a `Type::name` lookup key, so that a use of one may reach another.
+    pub ambiguous_methods: Vec<HirItemId>,
+    /// Source lines of the contract clauses (other than `requires`) that no item keeps (trait
+    /// members, local items, `asm fn`, effect operations, handlers), so nothing checks them.
+    pub unchecked_contracts: Vec<u32>,
+    /// Bodies that may owe an obligation and that no verifier reaches unless the specification path
+    /// reports them checked: `(line, (file id << 32) | offset)`.
+    pub unverified_bodies: Vec<(u32, u64)>,
+    /// `#[kernel]` specs declared in a function body or trait, which never become items, as
+    /// `(name, Lean name)`.
+    pub unbound_kernel_specs: Vec<(String, String)>,
+    /// Names under which a dependency crate's `#[kernel]` spec may be called: free paths (its other
+    /// ghost functions included, as they may wrap one) and methods. Set by the driver.
+    pub dep_spec_names: Vec<String>,
+    pub dep_spec_methods: Vec<String>,
+    /// Methods declared by the crates of the program's own (not `std` or `lang`). A spec must not
+    /// read a call that may mean one of them as the `std` method of its name. Set by the driver.
+    pub own_methods: Vec<String>,
     /// Resolved `main` item at crate root, if this crate is a binary.
     pub main_item: Option<HirItemId>,
+    /// Constructs `lower_hir` refused to lower.
+    pub unsupported: Vec<HirUnsupported>,
+    /// Types given their own `eq` by a trait `impl`, which `==` calls.
+    pub hand_eq_items: Vec<HirItemId>,
+    /// Field reads of structs declared in another file, with the field's declared position.
+    pub extern_field_reads: Vec<(HirExprId, u32)>,
+    /// References in ghost code to a signed machine constant, with the bits of its value.
+    pub signed_const_refs: Vec<(HirExprId, u64)>,
+    /// Initializers of the `let` statements written without a type.
+    pub inferred_inits: Vec<HirExprId>,
+    /// Calls written `receiver.method(..)`.
+    pub method_syntax_calls: Vec<HirExprId>,
+    /// Applications of a function value that is not a `ghost fn`, whose contract nothing checks.
+    pub unchecked_applies: Vec<HirExprId>,
+    /// Each method item with the number of its generics that are its `impl`'s.
+    pub method_impl_generics: Vec<(HirItemId, usize)>,
+    /// Names of the methods some `trait` or `impl` declares with `&mut self`.
+    pub mut_methods: Vec<String>,
+    /// Calls the type checker resolved to a function of another file, by expression.
+    pub cross_calls: Vec<(HirExprId, DefId)>,
+    /// Function items with a written name, by the byte offset of the name.
+    pub fn_name_sites: Vec<(u32, HirItemId)>,
+    /// The `cross_calls` answered by a function that the same `--file` run verifies, with what
+    /// lowering the call as a direct one needs. Set by the driver.
+    pub linked_calls: Vec<(HirExprId, LinkedCallee)>,
+    /// Lowered for a `--file` run, whose definitions come from several files: only a call the
+    /// type checker resolved binds to one.
+    pub file_scoped: bool,
+    /// Names, hashed as Core0 refers to them, that name a function outside the run's files.
+    pub foreign_names: Vec<u64>,
+    /// The call cycles that `decreases` measures end, which the walk checks.
+    pub measured_cycles: Vec<Vec<HirItemId>>,
+    /// The index of each item's file, when several files are lowered together.
+    pub item_files: Vec<u32>,
+    /// The same for each entry of `unsupported`.
+    pub unsupported_files: Vec<u32>,
+    /// Calls into other files of a `--file` run whose function declares a `std` or `lang` result.
+    pub std_results: Vec<HirExprId>,
+}
+
+/// A function of another file of a `--file` run, as a call to it is lowered.
+pub struct LinkedCallee {
+    /// Its `FunId` in its own file's Core0 program.
+    pub fid: u64,
+    /// The name of the callee, for diagnostics.
+    pub path: String,
+    /// Per executable parameter: taken by `&mut`, and passed by value.
+    pub is_mut: Vec<bool>,
+    pub by_value: Vec<bool>,
+}
+
+impl Drop for LinkedCallee {
+    effect E = Alloc;
+    fn drop(self) with Alloc {
+        let LinkedCallee { fid: _, path, is_mut, by_value } = self;
+        let _ = (path, is_mut, by_value);
+    }
 }
 
 impl Drop for HirArena {
@@ -2643,11 +2799,60 @@ impl Drop for HirArena {
             generics,
             loan_sets,
             impl_self_names,
+            trait_impl_methods,
+            dispatch_calls,
+            compound_self_methods,
+            param_calls,
+            row_overreach,
+            row_unseen,
+            extern_effects,
+            drop_effects,
+            callbacks,
+            assoc_names,
+            unknown_callees,
+            certifying: _,
+            defer_unknown: _,
+            absorbed,
+            kernel_items,
+            lean_items,
+            oversized_lits,
+            unplaced_lits,
+            unresolved_paths,
+            ambiguous_methods,
+            unchecked_contracts,
+            unverified_bodies,
+            unbound_kernel_specs,
+            dep_spec_names,
+            dep_spec_methods,
+            own_methods,
             main_item: _,
+            unsupported,
+            hand_eq_items,
+            extern_field_reads,
+            signed_const_refs,
+            inferred_inits,
+            method_syntax_calls,
+            unchecked_applies,
+            method_impl_generics,
+            mut_methods,
+            cross_calls,
+            fn_name_sites,
+            linked_calls,
+            file_scoped,
+            foreign_names,
+            measured_cycles,
+            item_files,
+            unsupported_files,
+            std_results,
         } = self;
         let _ = (
             crate_name, items, mods, bodies, exprs, stmts, pats, types,
             locals, rows, clauses, attrs, fields, variants, generics, loan_sets, impl_self_names,
+            kernel_items, lean_items, oversized_lits, unplaced_lits, unresolved_paths, ambiguous_methods,
+            unchecked_contracts, unverified_bodies, unbound_kernel_specs, dep_spec_names, dep_spec_methods, own_methods, unsupported,
+            hand_eq_items, extern_field_reads, signed_const_refs, inferred_inits, method_syntax_calls, unchecked_applies, method_impl_generics,
+            mut_methods, trait_impl_methods, dispatch_calls, compound_self_methods, param_calls, row_overreach, row_unseen,
+            cross_calls, fn_name_sites, linked_calls, file_scoped, foreign_names, measured_cycles, item_files, unsupported_files, std_results,
         );
     }
 }
@@ -2683,8 +2888,69 @@ impl HirArena {
             generics: Vec::new(),
             loan_sets,
             impl_self_names: Vec::new(),
+            trait_impl_methods: Vec::new(),
+            dispatch_calls: Vec::new(),
+            external_dispatch: Vec::new(),
+            callbacks: HashMap::new(),
+            compound_self_methods: Vec::new(),
+            param_calls: Vec::new(),
+            row_overreach: Vec::new(),
+            row_unseen: Vec::new(),
+            extern_effects: Vec::new(),
+            drop_effects: HashMap::new(),
+            assoc_names: Vec::new(),
+            unknown_callees: Vec::new(),
+            certifying: false,
+            defer_unknown: false,
+            absorbed: Vec::new(),
+            kernel_items: Vec::new(),
+            lean_items: Vec::new(),
+            oversized_lits: Vec::new(),
+            unplaced_lits: Vec::new(),
+            unresolved_paths: Vec::new(),
+            ambiguous_methods: Vec::new(),
+            unchecked_contracts: Vec::new(),
+            unverified_bodies: Vec::new(),
+            unbound_kernel_specs: Vec::new(),
+            dep_spec_names: Vec::new(),
+            dep_spec_methods: Vec::new(),
+            own_methods: Vec::new(),
             main_item: Option::None,
+            unsupported: Vec::new(),
+            hand_eq_items: Vec::new(),
+            extern_field_reads: Vec::new(),
+            signed_const_refs: Vec::new(),
+            inferred_inits: Vec::new(),
+            method_syntax_calls: Vec::new(),
+            unchecked_applies: Vec::new(),
+            method_impl_generics: Vec::new(),
+            mut_methods: Vec::new(),
+            cross_calls: Vec::new(),
+            fn_name_sites: Vec::new(),
+            linked_calls: Vec::new(),
+            file_scoped: false,
+            foreign_names: Vec::new(),
+            measured_cycles: Vec::new(),
+            item_files: Vec::new(),
+            unsupported_files: Vec::new(),
+            std_results: Vec::new(),
         }
+    }
+
+    /// The function of another file that the call `e` is linked to.
+    pub fn linked_call(&self, e: HirExprId) -> Option<&LinkedCallee> {
+        for i in 0usize..self.linked_calls.len() {
+            if self.linked_calls[i].0 == e { return Option::Some(&self.linked_calls[i].1); }
+        }
+        Option::None
+    }
+
+    /// Whether the Core0 name hash `raw` names a function outside the files of a `--file` run.
+    pub fn is_foreign_name(&self, raw: u64) -> bool {
+        for i in 0usize..self.foreign_names.len() {
+            if self.foreign_names[i] == raw { return true; }
+        }
+        false
     }
 
     // ---- Arena Count Accessors ----------------------------------------------------------------------
@@ -2847,6 +3113,36 @@ impl HirArena {
         ensures e.id == id
     {
         &self.exprs[id.index() as usize]
+    }
+
+    /// Whether there is a method call `recv.name(..)` that lowering did not resolve: its extern stub
+    /// is the bare `name`, which is not an imported function of that name.
+    pub fn has_unresolved_method_call(&self, name: &str) -> bool with Alloc {
+        for i in 0usize..self.exprs.len() {
+            let HirExprKind::CallValue { callee_expr, args: _ } = &self.exprs[i].kind else { continue; };
+            let Option::Some(callee) = self.get_expr(*callee_expr) else { continue; };
+            let HirExprKind::Field { base, field_index: _, field_name: Option::Some(n), field_is_ghost: _ } =
+                &callee.kind else { continue; };
+            // A call of a path is written as a field of `()`.
+            let Option::Some(recv) = self.get_expr(*base) else { continue; };
+            if let HirExprKind::TupleLit(es) = &recv.kind { if es.len() == 0usize { continue; } }
+            let comps = n.components();
+            if comps.len() == 1usize {
+                if let NameComponent::Str(s) = &comps[0usize] { if s.as_str() == name { return true; } }
+            }
+        }
+        false
+    }
+
+    /// A built-in method call is `CallValue { callee_expr: Field { base: r }, args: [r, ..] }`. A
+    /// walk that follows both edges sees `r` twice, so `n` chained calls cost 2^n.
+    pub fn callee_is_field_of_receiver(&self, callee: HirExprId, args: &Vec<(HirExprId, bool)>) -> bool {
+        if args.len() == 0usize { return false; }
+        let Option::Some(c) = self.get_expr(callee) else { return false; };
+        match &c.kind {
+            HirExprKind::Field { base, .. } => base.index() == args[0usize].0.index(),
+            _ => false,
+        }
     }
 
     /// Checked lookup of expression `id`.

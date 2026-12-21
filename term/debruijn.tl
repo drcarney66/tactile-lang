@@ -1192,7 +1192,7 @@ fn abstract_memoized(
 {
     let mut min_fv_idx = u32::MAX;
     for i in 0usize..fvars.len() {
-        let fid = arena.fvar(fvars[i]).index();
+        let fid = intern_fvar(arena, fvars[i]).index();
         if fid < min_fv_idx {
             min_fv_idx = fid;
         }

@@ -43,7 +43,6 @@ pub asm fn read_cntvct(ghost s: &State) -> (t: u64)
 }
 
 /// Computes wrapping elapsed counter ticks since `start` using `read_cntvct`.
-#[target(a64)]
 pub fn elapsed_ticks(start: u64, ghost s: &State) -> (dt: u64)
     ensures dt == a64_conv::cntvct_el0(s).wrapping_sub(start)
 {

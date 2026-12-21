@@ -179,6 +179,13 @@ pub enum OracleExpectation {
     Unproved,
     /// Must pass Stage 3+4 and stop on a hardware trap instruction at Stage 5 (`--run`).
     RunTrap,
+    /// Compiled and run as written, or refused with no output.
+    Faithful {
+        /// Native exit status of the program as written.
+        expected_exit: u8,
+    },
+    /// No stage may report `verdict=pass`.
+    Rejected,
     /// Known soundness hole in `tests/K_unsound`: proved, kernel-accepted, and contradicted by native run.
     UnsoundAccepted {
         /// Native exit status contradicting the kernel-accepted `main() == v` law.
@@ -199,6 +206,10 @@ impl Copy for OracleExpectation {
             OracleExpectation::Refuted => OracleExpectation::Refuted,
             OracleExpectation::Unproved => OracleExpectation::Unproved,
             OracleExpectation::RunTrap => OracleExpectation::RunTrap,
+            OracleExpectation::Faithful { expected_exit } => OracleExpectation::Faithful {
+                expected_exit: *expected_exit,
+            },
+            OracleExpectation::Rejected => OracleExpectation::Rejected,
             OracleExpectation::UnsoundAccepted { contradicting_exit } => {
                 OracleExpectation::UnsoundAccepted {
                     contradicting_exit: *contradicting_exit,
@@ -228,7 +239,11 @@ impl Eq for OracleExpectation {
             | (OracleExpectation::CheckErr, OracleExpectation::CheckErr)
             | (OracleExpectation::Refuted, OracleExpectation::Refuted)
             | (OracleExpectation::Unproved, OracleExpectation::Unproved)
-            | (OracleExpectation::RunTrap, OracleExpectation::RunTrap) => true,
+            | (OracleExpectation::RunTrap, OracleExpectation::RunTrap)
+            | (OracleExpectation::Rejected, OracleExpectation::Rejected) => true,
+            (OracleExpectation::Faithful { expected_exit: a }, OracleExpectation::Faithful { expected_exit: b }) => {
+                *a == *b
+            }
             (
                 OracleExpectation::UnsoundAccepted { contradicting_exit: a },
                 OracleExpectation::UnsoundAccepted { contradicting_exit: b },

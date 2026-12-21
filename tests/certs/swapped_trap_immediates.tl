@@ -79,7 +79,7 @@ pub fn build_two_trap_phys_fun() -> (fp: FunArena<A64PhysD<DefaultOracle, EmptyE
     let mut body: Vec<(Inst<A64PhysD<DefaultOracle, EmptyExts>>, Vec<MirRegTyX>)> = Vec::new();
     body.push((Inst::Op(A64PhysOpX::TrapIf(TrapKind::Overflow, Option::None), Vec::new()), Vec::new()));
     body.push((Inst::Op(A64PhysOpX::TrapIf(TrapKind::Bounds, Option::None), Vec::new()), Vec::new()));
-    let blk0 = Block::new(Vec::new(), body, Term::Return(Vec::new()));
+    let blk0: Block<A64PhysD<DefaultOracle, EmptyExts>> = Block::new(Vec::new(), body, Term::Return(Vec::new()));
     let _ = fp.insert_block(0u32, blk0);
     let _ = fp.add_site(0u32, Pt::new(0u32, 0u32));
     let _ = fp.add_site(1u32, Pt::new(0u32, 1u32));

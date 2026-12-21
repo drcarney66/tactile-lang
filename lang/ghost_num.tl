@@ -1,6 +1,6 @@
 //! Mathematical ghost primitives `Prop`, `Nat`, and `Int` (`lang/ghost_num.tl`).
-//! In ghost positions `+ - *` and unary `-` on machine words and `Nat` read exact over `Int`,
-//! `/` and `%` on `Int` truncate toward zero (`Int.tdiv` / `Int.tmod`, matching signed exec `/` and `%`),
+//! Machine-word arithmetic in specs is the machine operation and owes a no-trap proof; convert
+//! with `as Nat` / `as Int` for exact math. `/` and `%` on `Int` truncate (`Int.tdiv` / `Int.tmod`),
 //! Euclidean division and remainder are `div_euclid` / `rem_euclid` (`Int.ediv` / `Int.emod`), and
 //! exponentiation is `Nat::pow` / `Int::pow` taking `exp: Nat`.
 

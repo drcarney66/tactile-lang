@@ -1,0 +1,12 @@
+// `tlc --no-verify --target c` prints `C_EMIT ... verdict=pass` for this; the prover refutes it.
+// A build that proves nothing should not say pass.
+use lang::int::{u64};
+fn f(a: u64) -> (r: u64)
+    ensures r == 0u64
+{
+    a
+}
+pub fn main() -> u8 {
+    if f(7u64) != 7u64 { return 1u8; }
+    0u8
+}

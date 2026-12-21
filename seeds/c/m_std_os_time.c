@@ -26,6 +26,7 @@ extern void *memcpy(void *, const void *, tl_usize);
 extern void *memmove(void *, const void *, tl_usize);
 extern void *memset(void *, int, tl_usize);
 extern i32 tl_a64_sys_clock_gettime(i32, void *);
+extern void tl_a64_trap(u64);
 static void tl_memcpy(void *d, const void *s, tl_usize n){if(n>0UL)memcpy(d,s,n);}
 static void tl_memmove(void *d, const void *s, tl_usize n){if(n>0UL)memmove(d,s,n);}
 static u8 *tl_ptr_add(u8 *p, u64 b){return (u8 *)((tl_usize)p+(tl_usize)b);}
@@ -37,7 +38,6 @@ static void tl_st_u64(u8 *p, u64 v){memcpy(p,&v,8);}
 static void tl_st_i64(u8 *p, i64 v){memcpy(p,&v,8);}
 static i32 tl_u32_to_i32(u32 u){i32 r;memcpy(&r,&u,4);return r;}
 static i64 tl_u64_to_i64(u64 u){i64 r;memcpy(&r,&u,8);return r;}
-static i32 tl_neg_i32(i32 a){return tl_u32_to_i32(0u-(u32)a);}
 extern u64 tl_lang_int__cast_unsigned__6c098a96(i64 p0);
 extern void tl_std_num__checked_add__94ff9399(u8 *__ret, u64 p0, u64 p1);
 extern void tl_std_num__checked_mul__6953b92a(u8 *__ret, u64 p0, u64 p1);
@@ -52,7 +52,7 @@ void tl_std_os_time__timespec_to_nanos(u8 *__ret, const u8 *p0);
 /* std::os::time::clock_gettime */
 void tl_std_os_time__clock_gettime(u8 *__ret, i32 p0){
  i32 v5=0;
- u64 v1[2],v2[2],v6[3],v14[1],v17[1];
+ u64 v1[2],v2[2],v6[3],v13[1],v16[1];
  tl_std_os_time__default__b817d193((u8*)v1);
  tl_memmove((u8*)v2,(u8*)v1,16u);
  v5=tl_std_os_time__sys_clock_gettime(p0,(u8*)v2);
@@ -62,17 +62,17 @@ void tl_std_os_time__clock_gettime(u8 *__ret, i32 p0){
  tl_memmove(tl_ptr_add((u8*)v6,8UL),(u8*)v2,16u);
  goto L1;
 L0:;
- if((((u8)((v5)>=(tl_neg_i32(tl_u32_to_i32((u32)4095u)))?1u:0u)))==0u) goto L2;
+ if((((u8)((v5)>=(tl_u32_to_i32((u32)4294963201u))?1u:0u)))==0u) goto L2;
  memset((u8*)v6,0,24u);
  tl_st_u32((u8*)v6,1u);
- tl_std_os_io__from_neg_i32__a129ec76((u8*)v14,v5);
- tl_memmove(tl_ptr_add((u8*)v6,8UL),(u8*)v14,4u);
+ tl_std_os_io__from_neg_i32__a129ec76((u8*)v13,v5);
+ tl_memmove(tl_ptr_add((u8*)v6,8UL),(u8*)v13,4u);
  goto L3;
 L2:;
  memset((u8*)v6,0,24u);
  tl_st_u32((u8*)v6,1u);
- tl_std_os_io__from_errno__8909b791((u8*)v17,tl_u32_to_i32((u32)5u));
- tl_memmove(tl_ptr_add((u8*)v6,8UL),(u8*)v17,4u);
+ tl_std_os_io__from_errno__8909b791((u8*)v16,tl_u32_to_i32((u32)5u));
+ tl_memmove(tl_ptr_add((u8*)v6,8UL),(u8*)v16,4u);
 L3:;
 L1:;
  tl_memcpy(__ret,(u8*)v6,24u);
@@ -166,6 +166,7 @@ L9:;
  tl_memmove(tl_ptr_add((u8*)v30,8UL),(u8*)v37,4u);
  goto L8;
 L10:;
+ tl_a64_trap(0UL);
 L8:;
  tl_memcpy(__ret,(u8*)v30,16u);
  return;

@@ -664,12 +664,25 @@ pub fn read(path: &str) -> (r: Result<Vec<u8>, OsError>) with World + Alloc + di
         Result::Err(e) => e.raw_errno() > 0i32,
     }
 {
-    let mut f = File::open(path)?;
+    // Closed by hand: the C back end calls no destructor, so dropping a `File` keeps its descriptor.
+    let fd = open(path.as_bytes())?;
+    let out = read_to_end(fd);
+    let _ = close(fd);
+    out
+}
+
+/// Reads `fd` to the end.
+fn read_to_end(fd: Fd) -> (r: Result<Vec<u8>, OsError>) with World + Alloc + div
+    ensures match r {
+        Result::Ok(_) => true,
+        Result::Err(e) => e.raw_errno() > 0i32,
+    }
+{
     let max_len: usize = isize::MAX.cast_unsigned();
     let mut out = Vec::<u8>::new();
     let mut chunk: [u8; 4096] = splat::<u8, 4096>(0u8);
     loop {
-        let step = chunk.update_slice(|buf| f.read(buf));
+        let step: Result<usize, OsError> = chunk.update_slice(|buf| io_read(fd, buf));
         match step {
             Result::Ok(0usize) => break,
             Result::Ok(n) => {
@@ -713,8 +726,10 @@ pub fn write(path: &str, data: &[u8]) -> (r: Result<(), OsError>) with World + A
         Result::Err(e) => e.raw_errno() > 0i32,
     }
 {
-    let mut f = File::create(path)?;
-    f.write_all(data)
+    let fd = open_with(path.as_bytes(), OpenFlags::create_trunc(), DEFAULT_FILE_MODE)?;
+    let wrote = write_all(fd, data);
+    let _ = close(fd);
+    wrote
 }
 
 /// Atomically replaces `path` with `data` by writing a sibling temporary file in the same directory
@@ -758,13 +773,12 @@ pub fn write_atomic(path: &str, data: &[u8]) -> (r: Result<(), OsError>) with Wo
     let Option::Some(tmp_fd) = tmp_fd_opt else {
         return Result::Err(OsError::from_errno(EEXIST));
     };
-    let mut tmp_file = File::from_fd(tmp_fd);
-    if let Result::Err(e) = tmp_file.write_all(data) {
-        drop(tmp_file);
+    if let Result::Err(e) = write_all(tmp_fd, data) {
+        let _ = close(tmp_fd);
         let _ = remove_file(tmp_path.as_str());
         return Result::Err(e);
     }
-    drop(tmp_file);
+    let _ = close(tmp_fd);
     match rename(tmp_path.as_str(), path) {
         Result::Ok(()) => Result::Ok(()),
         Result::Err(e) => {

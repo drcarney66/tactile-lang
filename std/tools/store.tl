@@ -550,7 +550,7 @@ fn is_valid_root_name(name: &str) -> bool {
 /// Formats `key` as a single canonical manifest/root line `<kind_dir> <hex64>\n`.
 fn format_key_line(key: ObjectKey) -> String with Alloc {
     let kind_dir = key.kind.dir_name();
-    let hex_buf = key.digest.to_hex_buf();
+    let hex_buf = key.digest.to_hex_string();
     let mut s = String::with_capacity(kind_dir.len() + 66usize);
     s.push_str(kind_dir);
     s.push(' ');
@@ -720,7 +720,7 @@ impl StoreClient {
 
     /// Builds `<root>/<kind>/<hh>` shard directory path for `key`.
     fn object_shard_dir(&self, key: ObjectKey) -> String with Alloc {
-        let hex_buf = key.digest.to_hex_buf();
+        let hex_buf = key.digest.to_hex_string();
         let hex = hex_buf.as_str();
         let shard = hex.sub_slice(0usize, 2usize);
         let kind_dir = key.kind.dir_name();
@@ -822,7 +822,7 @@ impl StoreClient {
     pub fn object_path(&self, key: ObjectKey) -> (p: String) with Alloc
         ensures p.view().len() > self.root_dir().view().len()
     {
-        let hex_buf = key.digest.to_hex_buf();
+        let hex_buf = key.digest.to_hex_string();
         let hex = hex_buf.as_str();
         let shard = hex.sub_slice(0usize, 2usize);
         let kind_dir = key.kind.dir_name();
@@ -1146,13 +1146,13 @@ impl StoreClient {
                 kept_manifest.push_str(line.as_str());
             } else {
                 let p = self.object_path(k);
-                let sz: u64 = match fs::File::open(p.as_str()) {
-                    Result::Ok(f) => {
-                        let s = match f.metadata() {
+                let sz: u64 = match fs::open(p.as_str().as_bytes()) {
+                    Result::Ok(fd) => {
+                        let s = match fs::fstat(fd) {
                             Result::Ok(m) => m.size,
                             Result::Err(_) => 0u64,
                         };
-                        drop(f);
+                        let _ = fs::close(fd);
                         s
                     }
                     Result::Err(_) => 0u64,

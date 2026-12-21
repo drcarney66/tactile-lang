@@ -19,11 +19,14 @@
 //!   using fresh `FVarId` handles and closed via `term::debruijn::close_binder`, guaranteeing exact
 //!   parity with Lean 4's kernel derive-and-compare recursor rules.
 
+use compiler::model::model_proofs::ModelProofs;
+use compiler::model::proof_diag::{ProofDiag, push_dec};
 use door::types::Digest;
 use export::ndjson::{
     CtorSpec, DeclPayload, DefHints, ExportErr, InductTypeSpec, NdjsonExporter, RecRuleSpec,
     RecSpec,
 };
+use compiler::model::spec_lit::big_lit_le;
 use lang::bool::bool;
 use lang::char::char;
 use lang::copy::Copy;
@@ -60,7 +63,11 @@ pub enum SpecElabErr {
     ProofFailed {
         law_name: String,
         detail: String,
+        /// Extra lines for the person reading: source lines, goals, dropped lemma calls.
+        notes: String,
     },
+    /// A partial operator in a specification whose definedness could not be proved.
+    Obligation(String),
     /// Cyclic item dependency prevented topological elaboration.
     CyclicItem(String),
     /// Underlying `NdjsonExporter` error.
@@ -73,12 +80,15 @@ impl Drop for SpecElabErr {
         match self {
             SpecElabErr::UnsupportedType(s)
             | SpecElabErr::UnsupportedExpr(s)
+            | SpecElabErr::Obligation(s)
             | SpecElabErr::CyclicItem(s) => {
                 let _ = s;
             }
-            SpecElabErr::UnsupportedLaw { law_name, detail }
-            | SpecElabErr::ProofFailed { law_name, detail } => {
+            SpecElabErr::UnsupportedLaw { law_name, detail } => {
                 let _ = (law_name, detail);
+            }
+            SpecElabErr::ProofFailed { law_name, detail, notes } => {
+                let _ = (law_name, detail, notes);
             }
             SpecElabErr::Export(e) => {
                 let _ = e;
@@ -88,6 +98,14 @@ impl Drop for SpecElabErr {
 }
 
 impl SpecElabErr {
+    /// The lines that go with `message`: empty, or each ending in a newline.
+    pub fn notes(&self) -> String with Alloc {
+        match self {
+            SpecElabErr::ProofFailed { notes, .. } => notes.clone(),
+            _ => String::new(),
+        }
+    }
+
     /// Formats a human-readable diagnostic summary of `self`.
     pub fn message(&self) -> String with Alloc {
         match self {
@@ -108,11 +126,16 @@ impl SpecElabErr {
                 out.push_str(detail.as_str());
                 out
             }
-            SpecElabErr::ProofFailed { law_name, detail } => {
+            SpecElabErr::ProofFailed { law_name, detail, notes: _ } => {
                 let mut out = String::from_str("proof failed for law `");
                 out.push_str(law_name.as_str());
                 out.push_str("`: ");
                 out.push_str(detail.as_str());
+                out
+            }
+            SpecElabErr::Obligation(s) => {
+                let mut out = String::from_str("unproved specification obligation: ");
+                out.push_str(s.as_str());
                 out
             }
             SpecElabErr::CyclicItem(s) => {
@@ -391,6 +414,87 @@ impl Drop for InductMeta {
     }
 }
 
+/// A constructor field that mentions no type of its block.
+const NOT_REC: usize = 4294967295usize;
+
+/// One declared type of a block given to `emit_nested_block`.
+pub(crate) struct BlockMember {
+    pub(crate) key_id: u32,
+    pub(crate) ind_name: NameId,
+    /// The type applied to the block's parameters.
+    pub(crate) applied: TermId,
+    pub(crate) is_struct: bool,
+    pub(crate) ctors: Vec<CtorMeta>,
+}
+
+impl Drop for BlockMember {
+    effect E = Alloc;
+    fn drop(self) with Alloc {
+        let BlockMember { key_id: _, ind_name: _, applied: _, is_struct: _, ctors } = self;
+        let _ = ctors;
+    }
+}
+
+/// A field `forall x_1 .. x_depth, T` of the expanded block; `target` is `T`'s place in it.
+struct NestField {
+    ty: TermId,
+    target: usize,
+    depth: usize,
+}
+
+/// A constructor of the expanded block; `head` is it applied to its type's parameters.
+struct NestCtor {
+    name: NameId,
+    head: TermId,
+    owner: usize,
+    fields: Vec<NestField>,
+}
+
+impl Drop for NestCtor {
+    effect E = Alloc;
+    fn drop(self) with Alloc {
+        let NestCtor { name: _, head: _, owner: _, fields } = self;
+        let _ = fields;
+    }
+}
+
+/// `Int.tdiv` / `tmod` / `ediv` / `emod` (`emod` when no flag is set) on `(negative, magnitude)`
+/// operands, by Lean's definitions; a zero divisor gives `0` for the quotient, the dividend else.
+fn ground_int_div(tdiv: bool, tmod: bool, ediv: bool, an: bool, am: u64, bn: bool, bm: u64) -> Option<(bool, u64)> {
+    let q = if bm == 0u64 { 0u64 } else { am / bm };
+    let r = if bm == 0u64 { am } else { am % bm };
+    if tdiv {
+        return Option::Some((an != bn, q));
+    }
+    if tmod {
+        return Option::Some((an, r));
+    }
+    // Euclidean: the remainder is non-negative.
+    let up = an && r != 0u64;
+    if ediv {
+        if bm == 0u64 || !up {
+            return Option::Some((an != bn, q));
+        }
+        if q == 0xffff_ffff_ffff_ffffu64 {
+            return Option::None;
+        }
+        return Option::Some((!bn, q + 1u64));
+    }
+    if !up {
+        return Option::Some((false, r));
+    }
+    if bm == 0u64 {
+        return Option::Some((true, am));
+    }
+    Option::Some((false, bm - r))
+}
+
+fn copy_names(xs: &[NameId]) -> Vec<NameId> with Alloc {
+    let mut out = Vec::<NameId>::with_capacity(xs.len());
+    for i in 0usize..xs.len() { out.push(xs[i]); }
+    out
+}
+
 pub(crate) struct DefMeta {
     pub(crate) cic_name: NameId,
     pub(crate) param_tys: Vec<TermId>,
@@ -662,6 +766,10 @@ pub(crate) struct BaseConsts {
     pub(crate) nm_int_neg_of_nat: NameId,
     pub(crate) nm_int_sub_nat_nat: NameId,
     pub(crate) nm_int_nat_abs: NameId,
+    pub(crate) nm_int_tdiv: NameId,
+    pub(crate) nm_int_tmod: NameId,
+    pub(crate) nm_int_ediv: NameId,
+    pub(crate) nm_int_emod: NameId,
     pub(crate) nm_int_rec: NameId,
     pub(crate) nm_list_nil: NameId,
     pub(crate) nm_list_cons: NameId,
@@ -836,6 +944,10 @@ impl BaseConsts {
         let nm_int_neg_of_nat = arena.intern_name(&Name::str2("Int", "negOfNat"));
         let nm_int_sub_nat_nat = arena.intern_name(&Name::str2("Int", "subNatNat"));
         let nm_int_nat_abs = arena.intern_name(&Name::str2("Int", "natAbs"));
+        let nm_int_tdiv = arena.intern_name(&Name::str2("Int", "tdiv"));
+        let nm_int_tmod = arena.intern_name(&Name::str2("Int", "tmod"));
+        let nm_int_ediv = arena.intern_name(&Name::str2("Int", "ediv"));
+        let nm_int_emod = arena.intern_name(&Name::str2("Int", "emod"));
         let nm_int_rec = arena.intern_name(&Name::str2("Int", "rec"));
 
         let nm_list = arena.intern_name(&Name::str1("List"));
@@ -1212,6 +1324,10 @@ impl BaseConsts {
             nm_int_neg_of_nat,
             nm_int_sub_nat_nat,
             nm_int_nat_abs,
+            nm_int_tdiv,
+            nm_int_tmod,
+            nm_int_ediv,
+            nm_int_emod,
             nm_int_rec,
             nm_list_nil,
             nm_list_cons,
@@ -1580,6 +1696,8 @@ pub(crate) struct FnEnsuresMeta {
 
 pub(crate) struct KernelFnMeta {
     pub name: String,
+    /// `FunId` of the HIR item for entries matched by identity (0 for law-side entries).
+    pub ext_raw: u64,
     pub fvar: FVarId,
     pub fvar_term: TermId,
     pub fn_ty: TermId,
@@ -1589,7 +1707,7 @@ pub(crate) struct KernelFnMeta {
 impl Drop for KernelFnMeta {
     effect E = Alloc;
     fn drop(self) with Alloc {
-        let KernelFnMeta { name, fvar: _, fvar_term: _, fn_ty: _, ret_ty: _ } = self;
+        let KernelFnMeta { name, ext_raw: _, fvar: _, fvar_term: _, fn_ty: _, ret_ty: _ } = self;
         let _ = name;
     }
 }
@@ -1619,6 +1737,17 @@ pub struct SpecElabCtx {
     pub(crate) fn_ensures: Vec<FnEnsuresMeta>,
     pub(crate) fn_ensures_by_cic: HashMap<u32, usize>,
     pub(crate) kernel_fn_fvars: Vec<KernelFnMeta>,
+    /// `FunId` to HIR item index for the references `core_safety` binds by identity, filled per
+    /// crate (`local_refs_crates`).
+    pub(crate) local_refs: HashMap<u64, u32>,
+    pub(crate) local_refs_crates: Vec<u64>,
+    /// `FunId`s whose whole `ensures` has been proven (or left to a certificate) by `core_safety`.
+    pub(crate) ensured_fids: HashMap<u64, bool>,
+    /// Law-side definitions of an ambiguous name, and which function each executable definition is.
+    pub(crate) ambiguous_defs: HashMap<u32, bool>,
+    /// The type formers of indexed families, which executable contracts may name.
+    pub(crate) families: HashMap<u32, bool>,
+    pub(crate) exec_def_owner: HashMap<u32, u64>,
     pub(crate) next_core_def_key: u32,
     pub(crate) next_def_height: u32,
     pub(crate) rec_rules: Vec<RecRuleEval>,
@@ -1633,6 +1762,12 @@ pub struct SpecElabCtx {
     pub(crate) whnf_hit_limit: bool,
     pub(crate) norm_hit_limit: bool,
     pub(crate) abbrev_hit_limit: bool,
+    /// What the functional model proved (`core_safety`).
+    pub(crate) model_proofs: ModelProofs,
+    /// What to tell about a failed proof. Never read by the prover.
+    pub(crate) diag: ProofDiag,
+    /// The ghost methods checked by `check_other_ghost_methods`, as `(file id << 32) | offset`.
+    pub checked_bodies: Vec<u64>,
 }
 
 impl Drop for SpecElabCtx {
@@ -1663,6 +1798,12 @@ impl Drop for SpecElabCtx {
             fn_ensures,
             fn_ensures_by_cic,
             kernel_fn_fvars,
+            local_refs,
+            local_refs_crates,
+            ensured_fids,
+            ambiguous_defs,
+            families,
+            exec_def_owner,
             next_core_def_key: _,
             next_def_height: _,
             rec_rules,
@@ -1677,6 +1818,9 @@ impl Drop for SpecElabCtx {
             whnf_hit_limit: _,
             norm_hit_limit: _,
             abbrev_hit_limit: _,
+            model_proofs,
+            diag,
+            checked_bodies,
         } = self;
         let _ = (
             unit_ns,
@@ -1698,6 +1842,12 @@ impl Drop for SpecElabCtx {
             fn_ensures,
             fn_ensures_by_cic,
             kernel_fn_fvars,
+            local_refs,
+            local_refs_crates,
+            ensured_fids,
+            ambiguous_defs,
+            families,
+            exec_def_owner,
             rec_rules,
             rec_rule_spans,
             nat_max_names,
@@ -1707,6 +1857,9 @@ impl Drop for SpecElabCtx {
             abbrev_cache,
             def_eq_cache,
             failed_goals,
+            model_proofs,
+            diag,
+            checked_bodies,
         );
     }
 }
@@ -1742,6 +1895,11 @@ impl SpecElabCtx {
         let _ = whnf_reducible_names.insert(base.nm_int_neg.index(), 1u8);
         let _ = whnf_reducible_names.insert(base.nm_int_neg_of_nat.index(), 1u8);
         let _ = whnf_reducible_names.insert(base.nm_int_sub_nat_nat.index(), 1u8);
+        let _ = whnf_reducible_names.insert(base.nm_int_tdiv.index(), 1u8);
+        let _ = whnf_reducible_names.insert(base.nm_int_tmod.index(), 1u8);
+        let _ = whnf_reducible_names.insert(base.nm_int_ediv.index(), 1u8);
+        let _ = whnf_reducible_names.insert(base.nm_int_emod.index(), 1u8);
+        let _ = whnf_reducible_names.insert(base.nm_decidable_decide.index(), 6u8);
         SpecElabCtx {
             unit_ns: String::from_str(unit_ns),
             ns_name,
@@ -1767,6 +1925,12 @@ impl SpecElabCtx {
             fn_ensures: Vec::new(),
             fn_ensures_by_cic: HashMap::new(),
             kernel_fn_fvars: Vec::new(),
+            local_refs: HashMap::new(),
+            local_refs_crates: Vec::new(),
+            ensured_fids: HashMap::new(),
+            ambiguous_defs: HashMap::new(),
+            families: HashMap::new(),
+            exec_def_owner: HashMap::new(),
             next_core_def_key: 100_000u32,
             next_def_height: 10u32,
             rec_rules: Vec::new(),
@@ -1778,6 +1942,9 @@ impl SpecElabCtx {
             abbrev_cache: HashMap::with_capacity(1024usize),
             def_eq_cache: HashMap::with_capacity(2048usize),
             failed_goals: HashMap::with_capacity(1024usize),
+            model_proofs: ModelProofs::new(),
+            diag: ProofDiag::new(),
+            checked_bodies: Vec::new(),
             whnf_hit_limit: false,
             norm_hit_limit: false,
             abbrev_hit_limit: false,
@@ -2148,7 +2315,7 @@ impl SpecElabCtx {
         }
     }
 
-    pub(crate) fn unfold_app_head(&self, t: TermId) -> (TermId, Vec<TermId>) {
+    pub(crate) fn unfold_app_head(&self, t: TermId) -> (TermId, Vec<TermId>) with Alloc {
         // Single-allocation in-place reverse.
         let mut cur = t;
         let mut args = Vec::<TermId>::new();
@@ -2171,6 +2338,37 @@ impl SpecElabCtx {
             lo += 1usize;
         }
         (cur, args)
+    }
+
+    /// `goal` as printed in a failure message.
+    pub(crate) fn goal_text(&self, goal: TermId) -> String with Alloc + div {
+        self.diag.term(&self.arena, self.base.prop_ty, self.unit_ns.as_str(), goal)
+    }
+
+    /// Records that `what` happened at `at` in `owner`, with the goal in question.
+    pub(crate) fn note_goal(&mut self, owner: &str, at: u32, what: &str, goal: TermId) with Alloc + div {
+        let mut text = String::from_str(what);
+        text.push_str("\n    goal: ");
+        let g = self.goal_text(goal);
+        text.push_str(g.as_str());
+        self.diag.note(owner, at, text);
+    }
+
+    /// Records that the lemma call of `callee` added nothing, and why. `arg` is the argument at
+    /// fault, counted from 1, or `0`.
+    pub(crate) fn note_dropped(&mut self, owner: &str, at: u32, callee: &str, why: &str, arg: usize)
+        with Alloc + div
+    {
+        let mut text = String::from_str("lemma call `");
+        text.push_str(callee);
+        text.push_str("` dropped: ");
+        if arg > 0usize {
+            text.push_str("argument ");
+            crate::proof_diag::push_dec(&mut text, arg as u64);
+            text.push_str(" ");
+        }
+        text.push_str(why);
+        self.diag.note(owner, at, text);
     }
 
     pub(crate) fn unit_child_name(&mut self, seg: &str) -> NameId with Alloc {
@@ -2595,6 +2793,40 @@ impl SpecElabCtx {
         self.emit_inductive_from_metas(key_id, ind_nm, rec_nm, &[], ind_t, false, false, ctors);
         let _ = self.induct_by_short.insert(ord_key_s, key_id);
         ind_nm
+    }
+
+    /// The type of a raw pointer: an address, unrelated to its pointee's type. As the pointee's
+    /// type it would equate pointers, or leave `struct N { next: *const N }` with no values.
+    pub(crate) fn raw_ptr_ty(&mut self) -> TermId with Alloc {
+        // No source identifier holds a `'`, so no user type takes the name.
+        let key = String::from_str("RawPtr'");
+        if let Option::Some(ik) = self.induct_by_short.get(&key) {
+            if let Option::Some(im) = self.inducts.get(ik) {
+                let name = im.cic_name;
+                return self.arena.const_term(name, &[]);
+            }
+        }
+        let key_id = self.next_core_def_key;
+        self.next_core_def_key += 1u32;
+        let ind_nm = self.unit_child_name("RawPtr'");
+        let rec_nm = self.arena.name_str(ind_nm, "rec");
+        let ind_t = self.arena.const_term(ind_nm, &[]);
+        let mut fields = Vec::<CtorFieldMeta>::with_capacity(1usize);
+        fields.push(CtorFieldMeta { name: self.base.nm_x, ty: self.base.nat_ty, is_rec: false });
+        let mut field_names = Vec::<String>::with_capacity(1usize);
+        field_names.push(String::from_str("addr"));
+        let mut ctors = Vec::<CtorMeta>::with_capacity(1usize);
+        ctors.push(CtorMeta {
+            hir_variant: Option::None,
+            short_name: String::from_str("mk"),
+            cic_name: self.arena.name_str(ind_nm, "mk"),
+            cidx: 0u32,
+            fields,
+            field_names,
+        });
+        self.emit_inductive_from_metas(key_id, ind_nm, rec_nm, &[], ind_t, false, false, ctors);
+        let _ = self.induct_by_short.insert(key, key_id);
+        ind_t
     }
 
     /// Returns a canonical default value of CIC type `ty` (used for total `Seq::index_at` via `_list_getD`).
@@ -5591,6 +5823,489 @@ impl SpecElabCtx {
         let _ = self.induct_by_cic_name.insert(ind_name.index(), key_id);
     }
 
+    // ---- Nested and mutual inductive blocks ---------------------------------------------------------
+
+    /// Whether `t` names one of `names`. Past `limit` the answer is yes, the stricter one.
+    fn mentions_consts(&self, t: TermId, names: &[NameId], limit: u32) -> bool
+        decreases limit
+    {
+        if limit == 0u32 { return true; }
+        let next = limit - 1u32;
+        match self.arena.term_node(t) {
+            TermNode::Const { name, .. } => {
+                for i in 0usize..names.len() { if names[i] == name { return true; } }
+                false
+            }
+            TermNode::App { fun, arg } => self.mentions_consts(fun, names, next) || self.mentions_consts(arg, names, next),
+            TermNode::ForallE { dom, body, .. } => self.mentions_consts(dom, names, next) || self.mentions_consts(body, names, next),
+            TermNode::Lam { dom, body, .. } => self.mentions_consts(dom, names, next) || self.mentions_consts(body, names, next),
+            _ => false,
+        }
+    }
+
+    /// Whether a field mentions `ind_name` without being that type: a nested or reflexive occurrence.
+    pub(crate) fn has_nested_field(&self, ind_name: NameId, ctors: &[CtorMeta]) -> bool with Alloc {
+        let mut own = Vec::<NameId>::with_capacity(1usize);
+        own.push(ind_name);
+        for ci in 0usize..ctors.len() {
+            for fi in 0usize..ctors[ci].fields.len() {
+                if !ctors[ci].fields[fi].is_rec && self.mentions_consts(ctors[ci].fields[fi].ty, own.as_slice(), 64u32) { return true; }
+            }
+        }
+        false
+    }
+
+    /// The constructors of `applied = J ds`, for an inductive `J` this unit can nest through.
+    fn nest_ctors(&mut self, applied: TermId, out: &mut Vec<NestCtor>) -> bool with Alloc + div {
+        let (head, args) = self.unfold_app_head(applied);
+        let (j, levels) = match self.arena.term_node(head) {
+            TermNode::Const { name, levels } => (name, levels),
+            _ => return false,
+        };
+        let mut lv = Vec::<LevelId>::new();
+        {
+            let sl = self.arena.level_slice(levels);
+            for i in 0usize..sl.len() { lv.push(sl[i]); }
+        }
+        if head == self.base.list_0 {
+            if args.len() != 1usize { return false; }
+            let nil = self.arena.const_term(self.base.nm_list_nil, lv.as_slice());
+            let cons = self.arena.const_term(self.base.nm_list_cons, lv.as_slice());
+            out.push(NestCtor { name: self.base.nm_list_nil, head: self.arena.app(nil, args[0usize]), owner: 0usize, fields: Vec::new() });
+            let mut fs = Vec::<NestField>::with_capacity(2usize);
+            fs.push(NestField { ty: args[0usize], target: NOT_REC, depth: 0usize });
+            fs.push(NestField { ty: applied, target: NOT_REC, depth: 0usize });
+            out.push(NestCtor { name: self.base.nm_list_cons, head: self.arena.app(cons, args[0usize]), owner: 0usize, fields: fs });
+            return true;
+        }
+        let mut found = Vec::<(NameId, TermId, u32)>::new();
+        let mut known = false;
+        for d in 0usize..self.decls.len() {
+            if let SpecDecl::InductiveBlock { primary_name: _, types, ctors, recs: _ } = &self.decls[d] {
+                for t in 0usize..types.len() { if types[t].name == j { known = true; } }
+                for c in 0usize..ctors.len() {
+                    if ctors[c].induct == j { found.push((ctors[c].name, ctors[c].ty, ctors[c].num_fields)); }
+                }
+            }
+        }
+        if !known { return false; }
+        for c in 0usize..found.len() {
+            let mut cur = found[c].1;
+            for p in 0usize..args.len() {
+                match self.arena.term_node(cur) {
+                    TermNode::ForallE { body, .. } => {
+                        cur = match instantiate1(&mut self.arena, body, args[p]) { Result::Ok(x) => x, Result::Err(_) => return false };
+                    }
+                    _ => return false,
+                }
+            }
+            let nf = found[c].2 as usize;
+            let mut fs = Vec::<NestField>::with_capacity(nf);
+            for _ in 0usize..nf {
+                match self.arena.term_node(cur) {
+                    TermNode::ForallE { dom, body, .. } => {
+                        fs.push(NestField { ty: dom, target: NOT_REC, depth: 0usize });
+                        let (_, x) = self.fresh_fvar();
+                        cur = match instantiate1(&mut self.arena, body, x) { Result::Ok(y) => y, Result::Err(_) => return false };
+                    }
+                    _ => return false,
+                }
+            }
+            let chead = self.arena.const_term(found[c].0, lv.as_slice());
+            let applied_head = self.mk_app_n(chead, args.as_slice());
+            out.push(NestCtor { name: found[c].0, head: applied_head, owner: 0usize, fields: fs });
+        }
+        true
+    }
+
+    /// The type of the expanded block that the field type `ty` ends in, and the binders before it,
+    /// adding the auxiliary type of a new nested occurrence `J ds` to `types`. `Err` is an
+    /// occurrence Lean refuses.
+    fn nest_field(&mut self, ty: TermId, names: &[NameId], types: &mut Vec<TermId>, limit: u32) -> Result<(usize, usize), SpecElabErr> with Alloc
+        decreases limit
+    {
+        if !self.mentions_consts(ty, names, 64u32) { return Result::Ok((NOT_REC, 0usize)); }
+        if limit == 0u32 { return Result::Err(SpecElabErr::UnsupportedType(String::from_str("type recursion limit"))); }
+        if let TermNode::ForallE { dom, body, .. } = self.arena.term_node(ty) {
+            if self.mentions_consts(dom, names, 64u32) {
+                return Result::Err(SpecElabErr::UnsupportedType(String::from_str("non-positive occurrence of a recursive type")));
+            }
+            let (target, depth) = self.nest_field(body, names, types, limit - 1u32)?;
+            return Result::Ok((target, depth + 1usize));
+        }
+        for i in 0usize..types.len() { if types[i] == ty { return Result::Ok((i, 0usize)); } }
+        let (head, args) = self.unfold_app_head(ty);
+        let of_block = match self.arena.term_node(head) {
+            TermNode::Const { name, .. } => {
+                let mut r = false;
+                for i in 0usize..names.len() { if names[i] == name { r = true; } }
+                r
+            }
+            _ => true,
+        };
+        let mut nested = false;
+        for i in 0usize..args.len() { if self.mentions_consts(args[i], names, 64u32) { nested = true; } }
+        if of_block || !nested {
+            return Result::Err(SpecElabErr::UnsupportedType(String::from_str("non-uniform or non-positive occurrence of a recursive type")));
+        }
+        if types.len() >= 256usize {
+            return Result::Err(SpecElabErr::UnsupportedType(String::from_str("nested type expansion limit")));
+        }
+        types.push(ty);
+        Result::Ok((types.len() - 1usize, 0usize))
+    }
+
+    /// `forall xs, head (f xs)`, or `fun xs => ..`, over the first `depth` binders `xs` of `ty`.
+    fn nest_under(&mut self, ty: TermId, depth: usize, head: TermId, f: TermId, lambda: bool) -> TermId with Alloc {
+        let mut binds = Vec::<(FVarId, TermId, TermId)>::with_capacity(depth);
+        let mut cur = ty;
+        let mut arg = f;
+        for _ in 0usize..depth {
+            if let TermNode::ForallE { dom, body, .. } = self.arena.term_node(cur) {
+                let (fv, x) = self.fresh_fvar();
+                binds.push((fv, x, dom));
+                arg = self.arena.app(arg, x);
+                cur = match instantiate1(&mut self.arena, body, x) { Result::Ok(t) => t, Result::Err(_) => body };
+            }
+        }
+        let body = self.arena.app(head, arg);
+        self.close_binds(binds.as_slice(), self.base.nm_x, BinderInfo::Default, body, lambda)
+    }
+
+    /// Closes `body` over `binds` (`(fvar, _, type)`, outermost first) with `fun` or `forall`.
+    fn close_binds(&mut self, binds: &[(FVarId, TermId, TermId)], nm: NameId, bi: BinderInfo, body: TermId, lambda: bool) -> TermId with Alloc {
+        let mut r = body;
+        let mut i = binds.len();
+        while i > 0usize
+            decreases i
+        {
+            i -= 1usize;
+            r = if lambda {
+                self.mk_lam_fv(nm, bi, binds[i].2, binds[i].0, r)
+            } else {
+                self.mk_forall_fv(nm, bi, binds[i].2, binds[i].0, r)
+            };
+        }
+        r
+    }
+
+    /// Emits `members` (several when the types are mutual) with the recursors Lean derives once
+    /// nested occurrences are eliminated: one motive per type of the expanded block, `I.rec` per
+    /// member and `I_0.rec_1 ..` per auxiliary type. Each member also gets `I.rec'`, shaped like the
+    /// recursor of a plainly recursive type, which is what matches and projections apply.
+    pub(crate) fn emit_nested_block(
+        &mut self,
+        param_binds: &[(NameId, FVarId, TermId)],
+        mut members: Vec<BlockMember>,
+    ) -> Result<(), SpecElabErr> with Alloc + div {
+        let nmem = members.len();
+        let num_params = u32::truncate(param_binds.len());
+        let type0 = self.base.type0_ty;
+        let mut names = Vec::<NameId>::with_capacity(nmem);
+        let mut types = Vec::<TermId>::with_capacity(nmem);
+        for i in 0usize..nmem {
+            names.push(members[i].ind_name);
+            types.push(members[i].applied);
+        }
+
+        // Expand the block: types queue up in the order their occurrences are met.
+        let mut ctors = Vec::<NestCtor>::new();
+        let mut done: usize = 0usize;
+        while done < types.len()
+            decreases 256usize - done
+        {
+            if done >= 256usize { break; }
+            let mut raw = Vec::<NestCtor>::new();
+            if done < nmem {
+                for ci in 0usize..members[done].ctors.len() {
+                    let cname = members[done].ctors[ci].cic_name;
+                    let mut head = self.arena.const_term(cname, &[]);
+                    for p in 0usize..param_binds.len() { head = self.arena.app(head, param_binds[p].2); }
+                    let mut fs = Vec::<NestField>::new();
+                    for fi in 0usize..members[done].ctors[ci].fields.len() {
+                        fs.push(NestField { ty: members[done].ctors[ci].fields[fi].ty, target: NOT_REC, depth: 0usize });
+                    }
+                    raw.push(NestCtor { name: cname, head, owner: done, fields: fs });
+                }
+            } else if !self.nest_ctors(types[done], &mut raw) {
+                return Result::Err(SpecElabErr::UnsupportedType(String::from_str("recursive type nested in a type that cannot carry it")));
+            }
+            for ci in 0usize..raw.len() {
+                let mut fs = Vec::<NestField>::with_capacity(raw[ci].fields.len());
+                for fi in 0usize..raw[ci].fields.len() {
+                    let fty = raw[ci].fields[fi].ty;
+                    let (target, depth) = self.nest_field(fty, names.as_slice(), &mut types, 32u32)?;
+                    fs.push(NestField { ty: fty, target, depth });
+                }
+                ctors.push(NestCtor { name: raw[ci].name, head: raw[ci].head, owner: done, fields: fs });
+            }
+            done += 1usize;
+        }
+        let ntypes = types.len();
+        let mut any_rec = false;
+        let mut any_refl = false;
+        for c in 0usize..ctors.len() {
+            for fi in 0usize..ctors[c].fields.len() {
+                if ctors[c].fields[fi].target != NOT_REC {
+                    any_rec = true;
+                    if ctors[c].fields[fi].depth > 0usize { any_refl = true; }
+                }
+            }
+        }
+
+        let u_nm = self.base.nm_u;
+        let u_lvl = self.arena.level_param(u_nm);
+        let sort_u = self.arena.sort(u_lvl);
+
+        let mut params = Vec::<(FVarId, TermId, TermId)>::with_capacity(param_binds.len());
+        for p in 0usize..param_binds.len() { params.push((param_binds[p].1, param_binds[p].2, type0)); }
+        let mut motives = Vec::<(FVarId, TermId, TermId)>::with_capacity(ntypes);
+        for e in 0usize..ntypes {
+            let (fv_t, t_t) = self.fresh_fvar();
+            let mty = self.mk_forall_fv(self.base.nm_t, BinderInfo::Default, types[e], fv_t, sort_u);
+            let (fv_m, m_t) = self.fresh_fvar();
+            motives.push((fv_m, m_t, mty));
+        }
+        let mut minors = Vec::<(FVarId, TermId, TermId)>::with_capacity(ctors.len());
+        for c in 0usize..ctors.len() {
+            let mut fields = Vec::<(FVarId, TermId, TermId)>::new();
+            let mut ctor_val = ctors[c].head;
+            for fi in 0usize..ctors[c].fields.len() {
+                let (fv, ft) = self.fresh_fvar();
+                fields.push((fv, ft, ctors[c].fields[fi].ty));
+                ctor_val = self.arena.app(ctor_val, ft);
+            }
+            let mut ihs = Vec::<(FVarId, TermId, TermId)>::new();
+            for fi in 0usize..ctors[c].fields.len() {
+                let target = ctors[c].fields[fi].target;
+                if target != NOT_REC {
+                    let ih = self.nest_under(ctors[c].fields[fi].ty, ctors[c].fields[fi].depth, motives[target].1, fields[fi].1, false);
+                    let (fv, ft) = self.fresh_fvar();
+                    ihs.push((fv, ft, ih));
+                }
+            }
+            let mut mty = self.arena.app(motives[ctors[c].owner].1, ctor_val);
+            mty = self.close_binds(ihs.as_slice(), self.base.nm_ih, BinderInfo::Default, mty, false);
+            mty = self.close_binds(fields.as_slice(), self.base.nm_x, BinderInfo::Default, mty, false);
+            let (fv_mn, mn_t) = self.fresh_fvar();
+            minors.push((fv_mn, mn_t, mty));
+        }
+
+        let mut rec_names = Vec::<NameId>::with_capacity(ntypes);
+        for e in 0usize..ntypes {
+            if e < nmem {
+                rec_names.push(self.arena.name_str(names[e], "rec"));
+            } else {
+                let mut seg = String::from_str("rec_");
+                push_dec(&mut seg, (e - nmem + 1usize) as u64);
+                rec_names.push(self.arena.name_str(names[0usize], seg.as_str()));
+            }
+        }
+        let mut rec_apps = Vec::<TermId>::with_capacity(ntypes);
+        for e in 0usize..ntypes {
+            let mut app = self.arena.const_term(rec_names[e], &[u_lvl]);
+            for p in 0usize..params.len() { app = self.arena.app(app, params[p].1); }
+            for m in 0usize..motives.len() { app = self.arena.app(app, motives[m].1); }
+            for m in 0usize..minors.len() { app = self.arena.app(app, minors[m].1); }
+            rec_apps.push(app);
+        }
+
+        let mut recs = Vec::<SpecRec>::with_capacity(ntypes);
+        for e in 0usize..ntypes {
+            let (fv_t, t_t) = self.fresh_fvar();
+            let mut rec_ty = self.arena.app(motives[e].1, t_t);
+            rec_ty = self.mk_forall_fv(self.base.nm_t, BinderInfo::Default, types[e], fv_t, rec_ty);
+            rec_ty = self.close_binds(minors.as_slice(), self.base.nm_minor, BinderInfo::Default, rec_ty, false);
+            rec_ty = self.close_binds(motives.as_slice(), self.base.nm_motive, BinderInfo::Implicit, rec_ty, false);
+            rec_ty = self.close_binds(params.as_slice(), self.base.nm_a, BinderInfo::Default, rec_ty, false);
+            let mut rules = Vec::<SpecRecRule>::new();
+            for c in 0usize..ctors.len() {
+                if ctors[c].owner != e { continue; }
+                let mut fields = Vec::<(FVarId, TermId, TermId)>::new();
+                let mut rhs = minors[c].1;
+                for fi in 0usize..ctors[c].fields.len() {
+                    let (fv, ft) = self.fresh_fvar();
+                    fields.push((fv, ft, ctors[c].fields[fi].ty));
+                    rhs = self.arena.app(rhs, ft);
+                }
+                for fi in 0usize..ctors[c].fields.len() {
+                    let target = ctors[c].fields[fi].target;
+                    if target != NOT_REC {
+                        let ih = self.nest_under(ctors[c].fields[fi].ty, ctors[c].fields[fi].depth, rec_apps[target], fields[fi].1, true);
+                        rhs = self.arena.app(rhs, ih);
+                    }
+                }
+                rhs = self.close_binds(fields.as_slice(), self.base.nm_x, BinderInfo::Default, rhs, true);
+                rhs = self.close_binds(minors.as_slice(), self.base.nm_minor, BinderInfo::Default, rhs, true);
+                rhs = self.close_binds(motives.as_slice(), self.base.nm_motive, BinderInfo::Implicit, rhs, true);
+                rhs = self.close_binds(params.as_slice(), self.base.nm_a, BinderInfo::Default, rhs, true);
+                rules.push(SpecRecRule { ctor: ctors[c].name, nfields: u32::truncate(ctors[c].fields.len()), rhs });
+            }
+            let mut lps = Vec::<NameId>::with_capacity(1usize);
+            lps.push(u_nm);
+            recs.push(SpecRec {
+                name: rec_names[e], level_params: lps, ty: rec_ty, all: copy_names(names.as_slice()),
+                num_params, num_indices: 0u32, num_motives: u32::truncate(ntypes),
+                num_minors: u32::truncate(ctors.len()), rules, k: false,
+            });
+        }
+
+        let mut spec_types = Vec::<SpecInductType>::with_capacity(nmem);
+        let mut spec_ctors = Vec::<SpecCtor>::new();
+        for i in 0usize..nmem {
+            let ind_ty = self.close_binds(params.as_slice(), self.base.nm_a, BinderInfo::Default, type0, false);
+            let mut ctor_names = Vec::<NameId>::new();
+            for ci in 0usize..members[i].ctors.len() {
+                let mut cty = members[i].applied;
+                let mut fi = members[i].ctors[ci].fields.len();
+                while fi > 0usize
+                    decreases fi
+                {
+                    fi -= 1usize;
+                    let (fv_f, _) = self.fresh_fvar();
+                    cty = self.mk_forall_fv(members[i].ctors[ci].fields[fi].name, BinderInfo::Default, members[i].ctors[ci].fields[fi].ty, fv_f, cty);
+                }
+                cty = self.close_binds(params.as_slice(), self.base.nm_a, BinderInfo::Default, cty, false);
+                ctor_names.push(members[i].ctors[ci].cic_name);
+                spec_ctors.push(SpecCtor {
+                    name: members[i].ctors[ci].cic_name, level_params: Vec::new(), ty: cty, induct: names[i],
+                    cidx: members[i].ctors[ci].cidx, num_params, num_fields: u32::truncate(members[i].ctors[ci].fields.len()),
+                });
+            }
+            spec_types.push(SpecInductType {
+                name: names[i], level_params: Vec::new(), ty: ind_ty, num_params, num_indices: 0u32,
+                all: copy_names(names.as_slice()), ctors: ctor_names, num_nested: u32::truncate(ntypes - nmem),
+                is_rec: any_rec, is_reflexive: any_refl,
+            });
+        }
+        self.decls.push(SpecDecl::InductiveBlock { primary_name: names[0usize], types: spec_types, ctors: spec_ctors, recs });
+        for i in 0usize..nmem {
+            let _ = self.emitted_names.insert(names[i].index(), true);
+            self.report.inductives_emitted += 1usize;
+            let mat = self.arena.names().materialize(names[i]);
+            self.report.decl_names.push(mat);
+        }
+
+        // `I.rec'`: the other motives are `PUnit`, the other minors return `PUnit.unit`.
+        let nm_punit = self.arena.intern_name(&Name::str1("PUnit"));
+        let nm_punit_unit = self.arena.intern_name(&Name::str2("PUnit", "unit"));
+        let punit = self.arena.const_term(nm_punit, &[u_lvl]);
+        let punit_unit = self.arena.const_term(nm_punit_unit, &[u_lvl]);
+        while let Option::Some(m) = members.pop() {
+            let i = members.len();
+            let BlockMember { key_id, ind_name, applied, is_struct, ctors: metas } = m;
+            let wrap_nm = self.arena.name_str(ind_name, "rec'");
+            let (fv_t, t_t) = self.fresh_fvar();
+            let w_ty = self.mk_forall_fv(self.base.nm_t, BinderInfo::Default, applied, fv_t, sort_u);
+            let (fv_w, w) = self.fresh_fvar();
+            let mut motive_args = Vec::<TermId>::with_capacity(ntypes);
+            for e in 0usize..ntypes {
+                if e == i {
+                    motive_args.push(w);
+                } else {
+                    let (fv_x, _) = self.fresh_fvar();
+                    motive_args.push(self.mk_lam_fv(self.base.nm_t, BinderInfo::Default, types[e], fv_x, punit));
+                }
+            }
+            let mut own = Vec::<(FVarId, TermId, TermId)>::new();
+            let mut minor_args = Vec::<TermId>::with_capacity(ctors.len());
+            for c in 0usize..ctors.len() {
+                let mine = ctors[c].owner == i;
+                let mut fields = Vec::<(FVarId, TermId, TermId)>::new();
+                let mut ctor_val = ctors[c].head;
+                for fi in 0usize..ctors[c].fields.len() {
+                    let (fv, ft) = self.fresh_fvar();
+                    fields.push((fv, ft, ctors[c].fields[fi].ty));
+                    ctor_val = self.arena.app(ctor_val, ft);
+                }
+                let mut ihs = Vec::<(FVarId, TermId, TermId)>::new();
+                let mut kept = Vec::<(FVarId, TermId, TermId)>::new();
+                for fi in 0usize..ctors[c].fields.len() {
+                    let target = ctors[c].fields[fi].target;
+                    if target == NOT_REC { continue; }
+                    let ih = self.nest_under(ctors[c].fields[fi].ty, ctors[c].fields[fi].depth, motive_args[target], fields[fi].1, false);
+                    let (fv, ft) = self.fresh_fvar();
+                    ihs.push((fv, ft, ih));
+                    if mine && target == i && ctors[c].fields[fi].depth == 0usize { kept.push((fv, ft, ih)); }
+                }
+                let mut body = punit_unit;
+                if mine {
+                    let mut mty = self.arena.app(w, ctor_val);
+                    mty = self.close_binds(kept.as_slice(), self.base.nm_ih, BinderInfo::Default, mty, false);
+                    mty = self.close_binds(fields.as_slice(), self.base.nm_x, BinderInfo::Default, mty, false);
+                    let (fv_mn, mn_t) = self.fresh_fvar();
+                    own.push((fv_mn, mn_t, mty));
+                    body = mn_t;
+                    for fi in 0usize..fields.len() { body = self.arena.app(body, fields[fi].1); }
+                    for k in 0usize..kept.len() { body = self.arena.app(body, kept[k].1); }
+                }
+                body = self.close_binds(ihs.as_slice(), self.base.nm_ih, BinderInfo::Default, body, true);
+                body = self.close_binds(fields.as_slice(), self.base.nm_x, BinderInfo::Default, body, true);
+                minor_args.push(body);
+            }
+
+            let mut wrap_ty = self.arena.app(w, t_t);
+            wrap_ty = self.mk_forall_fv(self.base.nm_t, BinderInfo::Default, applied, fv_t, wrap_ty);
+            wrap_ty = self.close_binds(own.as_slice(), self.base.nm_minor, BinderInfo::Default, wrap_ty, false);
+            wrap_ty = self.mk_forall_fv(self.base.nm_motive, BinderInfo::Implicit, w_ty, fv_w, wrap_ty);
+            wrap_ty = self.close_binds(params.as_slice(), self.base.nm_a, BinderInfo::Default, wrap_ty, false);
+
+            let mut val = self.arena.const_term(rec_names[i], &[u_lvl]);
+            for p in 0usize..params.len() { val = self.arena.app(val, params[p].1); }
+            val = self.mk_app_n(val, motive_args.as_slice());
+            val = self.mk_app_n(val, minor_args.as_slice());
+            val = self.arena.app(val, t_t);
+            val = self.mk_lam_fv(self.base.nm_t, BinderInfo::Default, applied, fv_t, val);
+            val = self.close_binds(own.as_slice(), self.base.nm_minor, BinderInfo::Default, val, true);
+            val = self.mk_lam_fv(self.base.nm_motive, BinderInfo::Implicit, w_ty, fv_w, val);
+            val = self.close_binds(params.as_slice(), self.base.nm_a, BinderInfo::Default, val, true);
+            let mut wlps = Vec::<NameId>::with_capacity(1usize);
+            wlps.push(u_nm);
+            self.record_def(wrap_nm, wlps, wrap_ty, val, DefHints::Regular(1u32));
+
+            // The elaborator reduces `I.rec'` by these rules, as it does a recursor.
+            let mut wrap_app = self.arena.const_term(wrap_nm, &[u_lvl]);
+            for p in 0usize..params.len() { wrap_app = self.arena.app(wrap_app, params[p].1); }
+            wrap_app = self.arena.app(wrap_app, w);
+            for k in 0usize..own.len() { wrap_app = self.arena.app(wrap_app, own[k].1); }
+            let mut k: usize = 0usize;
+            for c in 0usize..ctors.len() {
+                if ctors[c].owner != i { continue; }
+                let mut fields = Vec::<(FVarId, TermId, TermId)>::new();
+                let mut rhs = own[k].1;
+                for fi in 0usize..ctors[c].fields.len() {
+                    let (fv, ft) = self.fresh_fvar();
+                    fields.push((fv, ft, ctors[c].fields[fi].ty));
+                    rhs = self.arena.app(rhs, ft);
+                }
+                for fi in 0usize..ctors[c].fields.len() {
+                    if ctors[c].fields[fi].target == i && ctors[c].fields[fi].depth == 0usize {
+                        let call = self.arena.app(wrap_app, fields[fi].1);
+                        rhs = self.arena.app(rhs, call);
+                    }
+                }
+                rhs = self.close_binds(fields.as_slice(), self.base.nm_x, BinderInfo::Default, rhs, true);
+                rhs = self.close_binds(own.as_slice(), self.base.nm_minor, BinderInfo::Default, rhs, true);
+                rhs = self.mk_lam_fv(self.base.nm_motive, BinderInfo::Implicit, w_ty, fv_w, rhs);
+                rhs = self.close_binds(params.as_slice(), self.base.nm_a, BinderInfo::Default, rhs, true);
+                self.push_rec_rule(RecRuleEval {
+                    rec_name: wrap_nm, ctor_name: ctors[c].name, num_params,
+                    num_minors: u32::truncate(own.len()), nfields: u32::truncate(ctors[c].fields.len()), rhs,
+                });
+                k += 1usize;
+            }
+
+            for ci in 0usize..metas.len() {
+                let _ = self.ctor_to_induct.insert(metas[ci].cic_name.index(), key_id);
+            }
+            let _ = self.inducts.insert(key_id, InductMeta {
+                cic_name: ind_name, rec_name: wrap_nm, num_params, is_struct, is_rec: true, ctors: metas,
+            });
+            let _ = self.induct_by_cic_name.insert(ind_name.index(), key_id);
+        }
+        Result::Ok(())
+    }
+
     /// Builds a genuine proof of `Nat.le (_nat_max x y) z` from `hx : Nat.le x z` and `hy : Nat.le y z`.
     fn prove_max_le_bound(&mut self, x: TermId, y: TermId, z: TermId, hx: TermId, hy: TermId) -> TermId with Alloc {
         let nat = self.base.nat_ty;
@@ -5765,6 +6480,8 @@ impl SpecElabCtx {
                         Option::Some(self.mk_app2(self.base.nat_dec_eq, args[1usize], args[2usize]))
                     } else if args[0usize] == self.base.bool_ty {
                         Option::Some(self.mk_app2(self.base.bool_dec_eq, args[1usize], args[2usize]))
+                    } else if args[0usize] == self.base.string_ty {
+                        Option::Some(self.string_dec_eq(args[1usize], args[2usize]))
                     } else if let TermNode::Const { name: ind_nm, .. } = self.arena.term_node(args[0usize]) {
                         if let Option::Some(ik_ref) = self.induct_by_cic_name.get(&ind_nm.index()) {
                             let (ik, ety, d) = (*ik_ref, args[0usize], BinderInfo::Default); let mut rec_nm = NameId::ANONYMOUS; let mut ctors = Vec::<NameId>::new(); let mut ok = false;
@@ -5895,9 +6612,31 @@ impl SpecElabCtx {
 
     // ---- Definitional Beta / Iota / Delta Reducer (for `Eq.refl` & Goal Normalization) --------------
 
+    /// `_inst_dec_not p d` unfolds to a `byCases` whose lambda binders repeat `p`, and
+    /// normalization does not go under binders. Unfolded while `d` is undecided, the copies of
+    /// `p` drift apart, and abstracting one of them gives an ill-typed motive. So it unfolds only
+    /// once `d` is a constructor.
+    fn keeps_folded(&mut self, t: TermId, limit: u32) -> bool with Alloc + div
+        decreases limit
+    {
+        if !self.helpers.helpers_emitted || self.app_head(t) != self.helpers.inst_dec_not {
+            return false;
+        }
+        let Option::Some((_, _, d)) = self.unfold_app2(t) else { return true; };
+        if limit == 0u32 {
+            return true;
+        }
+        let d = self.reduce_whnf(d, limit - 1u32);
+        let h = self.app_head(d);
+        h != self.base.decidable_is_true && h != self.base.decidable_is_false
+    }
+
     pub(crate) fn reduce_whnf(&mut self, t: TermId, limit: u32) -> TermId with Alloc + div
         decreases limit
     {
+        if self.keeps_folded(t, limit) {
+            return t;
+        }
         // Zero-alloc fast exit for irreducible nodes & non-reducible heads.
         match self.arena.term_node(t) {
             TermNode::BVar(_)
@@ -6109,6 +6848,9 @@ impl SpecElabCtx {
                         }
                         return t;
                     }
+                    if tag == 6u8 {
+                        return self.eval_string_decide(t, next);
+                    }
                     if tag == 5u8 {
                         if let Option::Some(red_t) = self.try_iota_reduce(name, levels, t, arity, next) {
                             return self.reduce_whnf(red_t, next);
@@ -6165,6 +6907,13 @@ impl SpecElabCtx {
                     let b = self.normalize_term(pa1, next);
                     if let (Option::Some(va), Option::Some(vb)) = (self.try_nat_lit(a), self.try_nat_lit(b)) {
                         return Option::Some(if name == self.base.nm_nat_le { va <= vb } else { va < vb });
+                    }
+                    // A `u64` literal is below `2^64`.
+                    if self.try_nat_lit(a).is_some() && self.is_two_pow64(b) {
+                        return Option::Some(true);
+                    }
+                    if self.is_two_pow64(a) && self.try_nat_lit(b).is_some() {
+                        return Option::Some(false);
                     }
                     return Option::None;
                 }
@@ -6233,6 +6982,51 @@ impl SpecElabCtx {
         Option::None
     }
 
+    /// `Nat.pow 2 64`, the one machine modulus that is not a `u64` literal.
+    fn is_two_pow64(&self, t: TermId) -> bool {
+        match self.unfold_app2(t) {
+            Option::Some((h, b, e)) => h == self.base.nat_pow && self.try_nat_lit(b) == Option::Some(2u64) && self.try_nat_lit(e) == Option::Some(64u64),
+            Option::None => false,
+        }
+    }
+
+    /// `(negative, magnitude)` of a closed `Int.ofNat` / `Int.negSucc` literal in whnf.
+    fn ground_int(&mut self, t: TermId, limit: u32) -> Option<(bool, u64)> with Alloc + div
+        decreases limit
+    {
+        if limit == 0u32 {
+            return Option::None;
+        }
+        let (h, a) = match self.unfold_app1(t) {
+            Option::Some(v) => v,
+            Option::None => return Option::None,
+        };
+        if h != self.base.int_of_nat && h != self.base.int_neg_succ {
+            return Option::None;
+        }
+        let w = self.reduce_whnf(a, limit - 1u32);
+        match self.try_nat_lit(w) {
+            Option::Some(v) => {
+                if h == self.base.int_of_nat {
+                    Option::Some((false, v))
+                } else if v < 0xffff_ffff_ffff_ffffu64 {
+                    Option::Some((true, v + 1u64))
+                } else {
+                    Option::None
+                }
+            }
+            Option::None => Option::None,
+        }
+    }
+
+    /// `a - b` modulo `m = 2^w`: `(m + a - b) % m`. The modulus comes first in the sum: kernels
+    /// (Lean, nanoda and ours) evaluate `Nat.add x n` over an open `x` by walking `n` successors.
+    pub(crate) fn mk_wrap_sub(&mut self, a: TermId, b: TermId, m: TermId) -> TermId with Alloc {
+        let sum = self.mk_app2(self.base.nat_add, m, a);
+        let diff = self.mk_app2(self.base.nat_sub, sum, b);
+        self.mk_app2(self.base.nat_mod, diff, m)
+    }
+
     fn try_eval_builtin_app_fast(&mut self, name: NameId, t: TermId, arity: usize, limit: u32) -> Option<TermId> with Alloc + div
         decreases limit
     {
@@ -6278,6 +7072,21 @@ impl SpecElabCtx {
                 let b = self.reduce_whnf(a1, next);
                 if let (Option::Some(va), Option::Some(vb)) = (self.try_nat_lit(a), self.try_nat_lit(b)) {
                     return Option::Some(self.arena.nat_lit(va.saturating_sub(vb)));
+                }
+                if self.is_two_pow64(a) {
+                    if let Option::Some(vb) = self.try_nat_lit(b) {
+                        if vb >= 1u64 {
+                            return Option::Some(self.arena.nat_lit(0xffff_ffff_ffff_ffffu64 - (vb - 1u64)));
+                        }
+                    }
+                    // `2^64 - succ u64::MAX` has no `u64` form of its subtrahend.
+                    if let TermNode::App { fun, arg } = self.arena.term_node(b) {
+                        if fun == self.base.nat_succ {
+                            if let Option::Some(x) = self.try_nat_lit(arg) {
+                                return Option::Some(self.arena.nat_lit(0xffff_ffff_ffff_ffffu64 - x));
+                            }
+                        }
+                    }
                 }
                 if let Option::Some(0u64) = self.try_nat_lit(b) {
                     return Option::Some(a);
@@ -6379,6 +7188,35 @@ impl SpecElabCtx {
                         return Option::Some(self.arena.app(self.base.int_of_nat, self.arena.nat_lit(vm - vn)));
                     } else {
                         return Option::Some(self.arena.app(self.base.int_neg_succ, self.arena.nat_lit(vn - vm - 1u64)));
+                    }
+                }
+                // `m - 2^64` for a literal `m < 2^64` (two's complement at 64 bits).
+                if let Option::Some(vm) = self.try_nat_lit(m) {
+                    if self.is_two_pow64(n) {
+                        return Option::Some(self.arena.app(self.base.int_neg_succ, self.arena.nat_lit(0xffff_ffff_ffff_ffffu64 - vm)));
+                    }
+                }
+            } else if name == self.base.nm_int_tdiv || name == self.base.nm_int_tmod || name == self.base.nm_int_ediv || name == self.base.nm_int_emod {
+                let a = self.reduce_whnf(a0, next);
+                let b = self.reduce_whnf(a1, next);
+                if name == self.base.nm_int_emod {
+                    if let Option::Some((h, m)) = self.unfold_app1(b) {
+                        if h == self.base.int_of_nat && self.is_two_pow64(m) {
+                            if let Option::Some((an, am)) = self.ground_int(a, next) {
+                                let r = if !an || am == 0u64 { am } else { 0xffff_ffff_ffff_ffffu64 - (am - 1u64) };
+                                return Option::Some(self.arena.app(self.base.int_of_nat, self.arena.nat_lit(r)));
+                            }
+                        }
+                    }
+                }
+                if let (Option::Some((an, am)), Option::Some((bn, bm))) = (self.ground_int(a, next), self.ground_int(b, next)) {
+                    if let Option::Some((neg, mag)) = ground_int_div(name == self.base.nm_int_tdiv, name == self.base.nm_int_tmod, name == self.base.nm_int_ediv, an, am, bn, bm) {
+                        let t = if neg && mag != 0u64 {
+                            self.arena.app(self.base.int_neg_succ, self.arena.nat_lit(mag - 1u64))
+                        } else {
+                            self.arena.app(self.base.int_of_nat, self.arena.nat_lit(mag))
+                        };
+                        return Option::Some(t);
                     }
                 }
             }
@@ -6733,24 +7571,27 @@ impl SpecElabCtx {
         decreases next
     {
         let head = self.app_head(t);
-        if let TermNode::Const { name, .. } = self.arena.term_node(head) {
-            if let Option::Some(def_val) = self.abbrev_by_cic_name.get(&name.index()) {
-                let mut cur = *def_val;
-                if head != t {
-                    let (_, args) = self.unfold_app_head(t);
-                    for ai in 0usize..args.len() {
-                        match self.arena.term_node(cur) {
-                            TermNode::Lam { body, .. } => {
-                                cur = match instantiate1(&mut self.arena, body, args[ai]) {
-                                    Result::Ok(r) => r,
-                                    Result::Err(_) => self.arena.app(cur, args[ai]),
-                                };
+        // A `keeps_folded` head stays; its arguments are still unfolded below.
+        if !self.keeps_folded(t, next) {
+            if let TermNode::Const { name, .. } = self.arena.term_node(head) {
+                if let Option::Some(def_val) = self.abbrev_by_cic_name.get(&name.index()) {
+                    let mut cur = *def_val;
+                    if head != t {
+                        let (_, args) = self.unfold_app_head(t);
+                        for ai in 0usize..args.len() {
+                            match self.arena.term_node(cur) {
+                                TermNode::Lam { body, .. } => {
+                                    cur = match instantiate1(&mut self.arena, body, args[ai]) {
+                                        Result::Ok(r) => r,
+                                        Result::Err(_) => self.arena.app(cur, args[ai]),
+                                    };
+                                }
+                                _ => cur = self.arena.app(cur, args[ai]),
                             }
-                            _ => cur = self.arena.app(cur, args[ai]),
                         }
                     }
+                    return self.unfold_abbrevs(cur, next);
                 }
-                return self.unfold_abbrevs(cur, next);
             }
         }
         match self.arena.term_node(t) {
@@ -7084,6 +7925,7 @@ impl SpecElabCtx {
                     }
                     if eq_ty == self.base.bool_ty && eq_rhs == self.base.bool_true {
                         let lhs_w = self.reduce_whnf(eq_lhs, 8u32);
+                        self.assume_decided_string_eq(st, lhs_w, pf, next);
                         let (bt, btr, bfa, d) = (self.base.bool_ty, self.base.bool_true, self.base.bool_false, BinderInfo::Default);
                         if let Option::Some((lhead, la0, la1)) = self.unfold_app2(lhs_w) {
                             if let TermNode::Const { name: lname, .. } = self.arena.term_node(lhead) {
@@ -7157,6 +7999,8 @@ impl SpecElabCtx {
                                 }
                             }
                         }
+                    } else if eq_ty == self.base.string_ty {
+                        self.assume_distinct_string_lits(st, eq_lhs, eq_rhs, pf, next);
                     } else if !lhs_is_fvar && !rhs_is_fvar {
                         // Constructor injectivity for `List.cons` and arbitrary unit inductives (lazy: skip if LHS is not a ctor!).
                         let nl = self.reduce_whnf(self.unfold_abbrevs(eq_lhs, 8u32), 64u32);
@@ -7802,6 +8646,14 @@ impl SpecElabCtx {
         Option::None
     }
 
+    /// `true` or `false` when `t` computes to it, else `t`.
+    fn bool_value(&mut self, t: TermId) -> TermId with Alloc + div {
+        if t == self.base.bool_true || t == self.base.bool_false { return t; }
+        if self.is_def_eq(t, self.base.bool_false) { return self.base.bool_false; }
+        if self.is_def_eq(t, self.base.bool_true) { return self.base.bool_true; }
+        t
+    }
+
     fn try_prove_by_contradiction(&mut self, st: &mut ProofState, goal: TermId) -> Option<TermId> with Alloc + div {
         let hlen = st.hyps.len();
         for i in 0usize..hlen {
@@ -7868,11 +8720,14 @@ impl SpecElabCtx {
                 if let TermNode::Const { name, .. } = self.arena.term_node(hh) {
                     if name == self.base.nm_eq {
                         if eq_ty == self.base.bool_ty {
-                            if eq_lhs == self.base.bool_true && eq_rhs == self.base.bool_false {
+                            // A side that computes to a literal counts as one: the kernel computes it too.
+                            let lv = self.bool_value(eq_lhs);
+                            let rv = self.bool_value(eq_rhs);
+                            if lv == self.base.bool_true && rv == self.base.bool_false {
                                 let not_tt = self.mk_app2(self.base.bool_ne_true_of_eq_false, self.base.bool_true, hpf);
                                 let fals = self.arena.app(not_tt, self.mk_eq_refl(self.base.bool_ty, self.base.bool_true));
                                 return Option::Some(self.mk_app2(self.base.false_elim_0, goal, fals));
-                            } else if eq_lhs == self.base.bool_false && eq_rhs == self.base.bool_true {
+                            } else if lv == self.base.bool_false && rv == self.base.bool_true {
                                 let sym = self.mk_eq_symm(self.base.bool_ty, self.base.bool_false, self.base.bool_true, hpf);
                                 let not_tt = self.mk_app2(self.base.bool_ne_true_of_eq_false, self.base.bool_true, sym);
                                 let fals = self.arena.app(not_tt, self.mk_eq_refl(self.base.bool_ty, self.base.bool_true));
@@ -9425,7 +10280,13 @@ impl SpecElabCtx {
         if depth >= 1u32 {
             let is_max_eq = self.match_nat_max(lhs).is_some() || self.match_nat_max(rhs).is_some();
             let le_d = if is_max_eq && depth >= 3u32 { 3u32 } else { 1u32 };
-            let pl_r_opt = self.try_prove_nat_le(st, lhs, rhs, le_d);
+            let mut pl_r_opt = self.try_prove_nat_le(st, lhs, rhs, le_d);
+            if pl_r_opt.is_none() && self.try_nat_lit(rhs) == Option::Some(0u64) { // `x <= 0` from `x < 1`
+                let one = self.arena.nat_lit(1u64);
+                if let Option::Some(h) = self.try_prove_nat_lt(st, lhs, one, 2u32) {
+                    pl_r_opt = Option::Some(self.mk_app3(self.base.nat_le_of_succ_le_succ, lhs, rhs, h));
+                }
+            }
             let pr_l_opt = self.try_prove_nat_le(st, rhs, lhs, le_d);
             if let (Option::Some(pl_r), Option::Some(pr_l)) = (pl_r_opt, pr_l_opt) {
                 return Option::Some(self.mk_app4(self.helpers.nat_le_antisymm, lhs, rhs, pl_r, pr_l));
@@ -9564,7 +10425,7 @@ impl SpecElabCtx {
     /// Produces `(canon_t, proof : Eq Nat t canon_t)` where `canon_t` is a sorted right-associated
     /// `Nat.add` sum with `0`s eliminated, proved strictly via `Nat.add_assoc`, `Nat.add_comm`,
     /// `Nat.add_left_comm`, `Nat.zero_add`, and `Eq.refl`/`Eq.trans`/`congrArg`.
-    fn canon_nat_add_proof(&mut self, t: TermId, limit: u32) -> (TermId, TermId) with Alloc
+    pub(crate) fn canon_nat_add_proof(&mut self, t: TermId, limit: u32) -> (TermId, TermId) with Alloc
         decreases limit
     {
         let nat = self.base.nat_ty;
@@ -9921,6 +10782,9 @@ impl SpecElabCtx {
                     self.mk_eq_refl(self.base.bool_ty, self.base.bool_true),
                 ));
             }
+        }
+        if big_lit_le(&self.arena, nl, nr, false) {
+            return Option::Some(self.mk_app3(self.base.nat_le_of_ble_eq_true, lhs, rhs, self.mk_eq_refl(self.base.bool_ty, self.base.bool_true)));
         }
 
         // Direct structural rules.
@@ -10452,6 +11316,10 @@ impl SpecElabCtx {
                     self.mk_eq_refl(self.base.bool_ty, self.base.bool_true),
                 ));
             }
+        }
+        if big_lit_le(&self.arena, nl, nr, true) {
+            let s_lhs = self.arena.app(self.base.nat_succ, lhs);
+            return Option::Some(self.mk_app3(self.base.nat_le_of_ble_eq_true, s_lhs, rhs, self.mk_eq_refl(self.base.bool_ty, self.base.bool_true)));
         }
         let (lh, la) = self.unfold_app_head(lhs);
         if let TermNode::Const { name: ln, .. } = self.arena.term_node(lh) {

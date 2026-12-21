@@ -265,7 +265,7 @@ impl<T, const N: usize> [T; N] {
             }
             decreases N - guard.init
         {
-            let x = it.next().unwrap();
+            let x = ArrayIntoIter::next(&mut it).unwrap();
             let y = f(x);
             guard.ptr.write_at(ghost &mut guard.cells, guard.init, y);
             guard.init += 1usize;

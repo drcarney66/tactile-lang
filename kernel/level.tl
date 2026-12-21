@@ -70,6 +70,26 @@ fn intern_key(node: LevelNode) -> Option<u64> {
     }
 }
 
+/// A copy of `atoms`: the checker does not tell the effects of cloning a tuple.
+fn copy_atoms(atoms: &Vec<(u32, u32)>) -> Vec<(u32, u32)> with Alloc {
+    let mut out: Vec<(u32, u32)> = Vec::with_capacity(atoms.len());
+    for i in 0usize..atoms.len() {
+        out.push(atoms[i]);
+    }
+    out
+}
+
+/// Node equality: `==` on a data-carrying enum would compare only its first word.
+fn node_eq(a: LevelNode, b: LevelNode) -> bool {
+    match a {
+        LevelNode::Zero => match b { LevelNode::Zero => true, _ => false },
+        LevelNode::Succ(x) => match b { LevelNode::Succ(y) => x == y, _ => false },
+        LevelNode::Max(x, y) => match b { LevelNode::Max(u, v) => x == u && y == v, _ => false },
+        LevelNode::IMax(x, y) => match b { LevelNode::IMax(u, v) => x == u && y == v, _ => false },
+        LevelNode::Param(x) => match b { LevelNode::Param(y) => x == y, _ => false },
+    }
+}
+
 fn max_u32(a: u32, b: u32) -> (r: u32)
     ensures (r as Nat) == nat_max(a as Nat, b as Nat)
         && (forall t: Nat { (a as Nat) <= t ==> (b as Nat) <= t ==> (r as Nat) <= t })
@@ -1108,7 +1128,7 @@ impl LevelArena {
         if let Option::Some(k) = intern_key(node) {
             if let Option::Some(id_ref) = self.intern.get(&k) {
                 let id = *id_ref;
-                if (id as usize) < self.nodes.len() && self.nodes[id as usize] == node {
+                if (id as usize) < self.nodes.len() && node_eq(self.nodes[id as usize], node) {
                     return Option::Some(id);
                 }
             }
@@ -1116,7 +1136,16 @@ impl LevelArena {
         Option::None
     }
 
-    fn push_node(&mut self, node: LevelNode, hp: bool, atoms: Vec<(u32, u32)>) -> u32 with Alloc {
+    /// Appends one node to each of the three parallel vectors.
+    fn push_node(&mut self, node: LevelNode, hp: bool, atoms: Vec<(u32, u32)>) -> (r: u32) with Alloc
+        ensures self.nodes.len() - 1usize == old(self).nodes.len()
+        ensures self.nodes.len() > old(self).nodes.len()
+        ensures self.has_param.len() - 1usize == old(self).has_param.len()
+        ensures self.norm_atoms.len() - 1usize == old(self).norm_atoms.len()
+        ensures self.nodes.view() == old(self).nodes.view().push(node)
+        ensures self.norm_atoms.view() == old(self).norm_atoms.view().push(atoms)
+        ensures self.nodes.view().index_at(self.nodes.view().len() - 1usize) == node
+    {
         let id = u32::truncate(self.nodes.len());
         self.nodes.push(node);
         self.has_param.push(hp);
@@ -1131,7 +1160,14 @@ impl LevelArena {
         LVL_ZERO
     }
 
-    pub fn mk_param(&mut self, name_id: u32) -> u32 with Alloc {
+    /// A node added here is the last one, and it is the one asked for.
+    pub fn mk_param(&mut self, name_id: u32) -> u32 with Alloc
+        ensures self.nodes.len() > old(self).nodes.len()
+            ==> match self.nodes.view().index_at(self.nodes.view().len() - 1usize) {
+                LevelNode::Param(x) => x == name_id,
+                _ => false,
+            }
+    {
         let node = LevelNode::Param(name_id);
         if let Option::Some(id) = self.lookup_intern(node) { return id; }
         let id = u32::truncate(self.nodes.len());
@@ -1139,7 +1175,14 @@ impl LevelArena {
         self.push_node(node, true, atoms)
     }
 
-    pub fn mk_succ(&mut self, inner: u32) -> u32 with Alloc {
+    /// A node added here is the last one, and it is the one asked for.
+    pub fn mk_succ(&mut self, inner: u32) -> u32 with Alloc
+        ensures self.nodes.len() > old(self).nodes.len()
+            ==> match self.nodes.view().index_at(self.nodes.view().len() - 1usize) {
+                LevelNode::Succ(x) => x == inner,
+                _ => false,
+            }
+    {
         let node = LevelNode::Succ(inner);
         if let Option::Some(id) = self.lookup_intern(node) { return id; }
         let idx = inner as usize;
@@ -1158,29 +1201,64 @@ impl LevelArena {
         self.push_node(node, hp, atoms)
     }
 
-    pub fn mk_max(&mut self, a: u32, b: u32) -> u32 with Alloc {
+    /// Atoms of a `Max` node over older nodes. Under every assignment they evaluate to the `nat_max`
+    /// of the children's atoms: the `Max` step of the arena's semantic invariant (`level_arena_wf`).
+    /// Takes the node so that the atoms cannot be those of another one.
+    fn max_atoms(&self, node: LevelNode) -> (r: Vec<(u32, u32)>) with Alloc
+        ensures forall x: u32, y: u32 {
+            node == LevelNode::Max(x, y)
+                && (x as Nat) < self.norm_atoms.view().len()
+                && (y as Nat) < self.norm_atoms.view().len()
+                ==> forall nodes: Seq<LevelNode>, ls: Seq<Nat> {
+                    crate::proofs::level_sound::eval_atoms(r.view(), nodes, ls)
+                        == nat_max(
+                            crate::proofs::level_sound::eval_atoms(self.norm_atoms.view().index_at(x as Nat).view(), nodes, ls),
+                            crate::proofs::level_sound::eval_atoms(self.norm_atoms.view().index_at(y as Nat).view(), nodes, ls),
+                        )
+                }
+        }
+    {
+        if let LevelNode::Max(a, b) = node {
+            let ia = a as usize;
+            let ib = b as usize;
+            if ia < self.norm_atoms.len() && ib < self.norm_atoms.len() {
+                return merge_atoms(self.norm_atoms[ia].as_slice(), self.norm_atoms[ib].as_slice());
+            }
+        }
+        single_atom(LVL_ZERO, 0u32)
+    }
+
+    /// A node added here is the last one, and it is the one asked for.
+    pub fn mk_max(&mut self, a: u32, b: u32) -> u32 with Alloc
+        ensures self.nodes.len() > old(self).nodes.len()
+            ==> match self.nodes.view().index_at(self.nodes.view().len() - 1usize) {
+                LevelNode::Max(x, y) => x == a && y == b,
+                _ => false,
+            }
+    {
         let node = LevelNode::Max(a, b);
         if let Option::Some(id) = self.lookup_intern(node) { return id; }
-        let ia = a as usize;
-        let ib = b as usize;
         let hp = self.has_param_at(a) || self.has_param_at(b);
-        let atoms = if ia < self.norm_atoms.len() && ib < self.norm_atoms.len() {
-            merge_atoms(self.norm_atoms[ia].as_slice(), self.norm_atoms[ib].as_slice())
-        } else {
-            single_atom(LVL_ZERO, 0u32)
-        };
+        let atoms = self.max_atoms(node);
         self.push_node(node, hp, atoms)
     }
 
     /// Interns an irreducible `IMax(a, p)` where `nodes[p]` is guaranteed `LevelNode::Param(_)`.
-    fn mk_imax_param_rhs(&mut self, a: u32, p: u32) -> u32 with Alloc {
+    /// A node added here is the last one, and it is the one asked for.
+    fn mk_imax_param_rhs(&mut self, a: u32, p: u32) -> u32 with Alloc
+        ensures self.nodes.len() > old(self).nodes.len()
+            ==> match self.nodes.view().index_at(self.nodes.view().len() - 1usize) {
+                LevelNode::IMax(x, y) => x == a && y == p,
+                _ => false,
+            }
+    {
         let node = LevelNode::IMax(a, p);
         if let Option::Some(id) = self.lookup_intern(node) { return id; }
         let ia = a as usize;
         let ip = p as usize;
         let hp = self.has_param_at(a) || self.has_param_at(p);
         if self.is_zero(a) || atoms_eq(self.norm_atoms[ia].as_slice(), self.norm_atoms[ip].as_slice()) {
-            let atoms = self.norm_atoms[ip].clone();
+            let atoms = copy_atoms(&self.norm_atoms[ip]);
             return self.push_node(node, hp, atoms);
         }
         let id = u32::truncate(self.nodes.len());
@@ -1188,7 +1266,14 @@ impl LevelArena {
         self.push_node(node, hp, atoms)
     }
 
-    pub fn mk_imax(&mut self, a: u32, b: u32) -> u32 with Alloc {
+    /// A node added here is the last one, and it is the one asked for.
+    pub fn mk_imax(&mut self, a: u32, b: u32) -> u32 with Alloc
+        ensures self.nodes.len() > old(self).nodes.len()
+            ==> match self.nodes.view().index_at(self.nodes.view().len() - 1usize) {
+                LevelNode::IMax(x, y) => x == a && y == b,
+                _ => false,
+            }
+    {
         let node = LevelNode::IMax(a, b);
         if let Option::Some(id) = self.lookup_intern(node) { return id; }
         let ia = a as usize;
@@ -1203,7 +1288,7 @@ impl LevelArena {
             return self.push_node(node, hp, atoms);
         }
         if self.is_zero(a) || atoms_eq(self.norm_atoms[ia].as_slice(), self.norm_atoms[ib].as_slice()) {
-            let atoms = self.norm_atoms[ib].clone();
+            let atoms = copy_atoms(&self.norm_atoms[ib]);
             return self.push_node(node, hp, atoms);
         }
         if let LevelNode::Param(_) = self.node(b) {
@@ -1211,14 +1296,14 @@ impl LevelArena {
             let atoms = single_atom(id, 0u32);
             return self.push_node(node, hp, atoms);
         }
-        let b_atoms = self.norm_atoms[ib].clone();
+        let b_atoms = copy_atoms(&self.norm_atoms[ib]);
         let mut acc: Vec<(u32, u32)> = Vec::new();
         for i in 0usize..b_atoms.len() {
             let bi = b_atoms[i].0;
             match self.node(bi) {
                 LevelNode::Param(_) => {
                     let t = self.mk_imax_param_rhs(a, bi);
-                    acc = if acc.len() == 0usize { self.norm_atoms[t as usize].clone() }
+                    acc = if acc.len() == 0usize { copy_atoms(&self.norm_atoms[t as usize]) }
                         else { merge_atoms(acc.as_slice(), self.norm_atoms[t as usize].as_slice()) };
                 }
                 LevelNode::IMax(_, y) => {
@@ -1378,7 +1463,7 @@ impl LevelArena {
 
     fn subst_norm_single(&mut self, id: u32, p_nid: u32, val: u32) -> u32 with Alloc {
         if !self.has_param_at(id) { return id; }
-        let atoms = self.norm_atoms[id as usize].clone();
+        let atoms = copy_atoms(&self.norm_atoms[id as usize]);
         let p_arr: [u32; 1usize] = [p_nid];
         let v_arr: [u32; 1usize] = [val];
         let mut acc = LVL_ZERO;
@@ -1467,19 +1552,29 @@ impl LevelArena {
         false
     }
 
-    pub(crate) fn is_leq_core(&mut self, a: u32, b: u32, depth: u32) -> bool with Alloc + div {
-        if self.is_leq_fast(a, b) { return true; }
-        if self.is_zero(b) { return false; }
+    /// What `is_leq_core` decides before it interns anything: the answer, or (`split`) the parameter
+    /// to case split on. A `true` answered here is certified by the atom comparison
+    /// (`exec_level_leq_sound`).
+    fn leq_step(&self, a: u32, b: u32) -> (split: bool, yes: bool, nid: u32)
+        ensures !split && yes ==> crate::proofs::level_sound::arena_is_leq_spec(*self, a, b)
+    {
+        if self.is_leq_fast(a, b) { return (false, true, 0u32); }
+        if self.is_zero(b) { return (false, false, 0u32); }
         let ia = a as usize;
         let ib = b as usize;
-        if ia >= self.norm_atoms.len() || ib >= self.norm_atoms.len() { return false; }
-        let p_nid = match self.find_imax_split_param(a) {
-            Option::Some(nid) => nid,
+        if ia >= self.norm_atoms.len() || ib >= self.norm_atoms.len() { return (false, false, 0u32); }
+        match self.find_imax_split_param(a) {
+            Option::Some(p) => (true, false, p),
             Option::None => match self.find_imax_split_param(b) {
-                Option::Some(nid) => nid,
-                Option::None => return false,
+                Option::Some(p) => (true, false, p),
+                Option::None => (false, false, 0u32),
             },
-        };
+        }
+    }
+
+    pub(crate) fn is_leq_core(&mut self, a: u32, b: u32, depth: u32) -> bool with Alloc + div {
+        let (split, yes, p_nid) = self.leq_step(a, b);
+        if !split { return yes; }
         if depth >= MAX_LEQ_SPLIT_DEPTH { return false; }
         let a0 = self.subst_norm_single(a, p_nid, LVL_ZERO);
         let b0 = self.subst_norm_single(b, p_nid, LVL_ZERO);

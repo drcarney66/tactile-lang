@@ -1,0 +1,10 @@
+// x86_64: the program exits 6 by the machine's semantics and the C back end. The x86_64 binary
+// gets another value: an `if` as the argument of a `wrapping_*` method is miscompiled
+// (binding the `if` to a `let` first is right, and so is `a + (if ..)`).
+use lang::int::{u8, u32};
+fn f(a: u32) -> u32 {
+    a.wrapping_add((if true { 1u32 } else { 0u32 }))
+}
+pub fn main() -> u8 {
+    u8::truncate(f(5u32))
+}

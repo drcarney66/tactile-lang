@@ -855,7 +855,7 @@ pub fn render_snapshot_sql(snap: &CodeDbSnapshot) -> (sql: String) with Alloc + 
     out.push_str("INSERT INTO meta (key, value) VALUES ('crate_name', ");
     push_sql_quoted(&mut out, snap.crate_name.as_str());
     out.push_str(");\n");
-    let hash_hex = snap.crate_source_hash.to_hex_buf();
+    let hash_hex = snap.crate_source_hash.to_hex_string();
     out.push_str("INSERT INTO meta (key, value) VALUES ('crate_source_hash', ");
     push_sql_quoted(&mut out, hash_hex.as_str());
     out.push_str(");\n");

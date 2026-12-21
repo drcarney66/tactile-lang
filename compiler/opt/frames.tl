@@ -29,7 +29,7 @@ use lang::result::Result;
 use lang::seq::Seq;
 use machine::a64::frame::align_frame_16;
 use machine::a64::ra::A64_STACK_ALIGN_BYTES;
-use machine::mir::dialect::{MirD, MirOpX, MirRegTyX};
+use machine::mir::dialect::{MirD, MirFunSpecX, MirOpX, MirRegTyX};
 use pcb::corelang::ext::Exts;
 use pcb::corelang::trace::Oracle;
 use std::alloc::alloc::Alloc;
@@ -192,7 +192,8 @@ impl<Wo: Oracle, X: Exts> Pass<MirD<Wo, X>, MirD<Wo, X>> for Frames {
         let plan = pack_frame_slots(ranges.as_slice(), has_calls, self.config);
 
         let mut out = f.clone();
-        out.spec.stack_bytes = plan.total_stack_bytes;
+        let spec: &mut MirFunSpecX = &mut out.spec;
+        spec.stack_bytes = plan.total_stack_bytes;
 
         let mut w = SimWitness::identity(f);
         apply_frame_plan_to_witness(&mut w, plan.slots.as_slice());

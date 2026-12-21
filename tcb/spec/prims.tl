@@ -223,7 +223,6 @@ pub open(pub) fn is_accelerated_nat_op(w: &WellKnown) -> (acc: bool)
 
 /// Dense enumeration `0..WELL_KNOWN_COUNT` of every well-known kernel constant (zero `lang::Option` dependency).
 pub open(pub) fn well_known_at(idx: usize) -> (w: WellKnown)
-    requires idx < WELL_KNOWN_COUNT
     ensures idx == 0usize ==> w == WellKnown::Nat
 {
     match idx {

@@ -1,0 +1,8 @@
+[package]
+name = "dep"
+version = "0.1.0"
+kind = "lib"
+entry = "m.tl"
+
+[dependencies]
+lang = { path = "../../../../lang" }

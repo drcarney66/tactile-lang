@@ -329,7 +329,7 @@ pub fn run_precheck_ndjson_bytes(src: &[u8]) -> (bool, String, u64, u64, u64) wi
 
 /// Reads an NDJSON file at `path` and runs `precheck_closed_stream` on it with the pinned
 /// `Init` base closure spec, returning `(ok, detail)`.
-pub fn precheck_file(path: &str) -> (bool, String) with World + Alloc {
+pub fn precheck_file(path: &str) -> (bool, String) with World + Alloc + div {
     let bytes = match fs_read(path) {
         Result::Ok(b) => b,
         Result::Err(_) => return (false, String::from_str("io-read-error")),

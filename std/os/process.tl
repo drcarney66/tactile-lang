@@ -924,7 +924,7 @@ fn read_pipe_chunk(fd: Fd, dst: &mut Vec<u8>) -> (r: Result<bool, OsError>) with
 {
     let max_len: usize = isize::MAX.cast_unsigned();
     let mut chunk: [u8; 4096] = splat::<u8, 4096>(0u8);
-    let step = chunk.update_slice(|buf| io_read(fd, buf));
+    let step: Result<usize, OsError> = chunk.update_slice(|buf| io_read(fd, buf));
     match step {
         Result::Ok(0usize) => Result::Ok(true),
         Result::Ok(n) => {

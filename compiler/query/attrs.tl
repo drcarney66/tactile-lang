@@ -772,7 +772,7 @@ impl AttrView {
                 let aid = hir_it.attrs[ai].index() as usize;
                 if aid < arena.attrs.len() {
                     let ha = &arena.attrs[aid];
-                    let (owner_item, owner_mod) = if ha.is_inner {
+                    let (owner_item, owner_mod): (Option<ItemId>, QueryModId) = if ha.is_inner {
                         let target_mod = match &hir_it.kind {
                             HirItemKind::Mod { mod_id, .. } => QueryModId::from_raw(mod_id.index()),
                             _ => enclosing_mod,

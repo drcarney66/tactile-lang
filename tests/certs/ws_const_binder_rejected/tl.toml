@@ -1,0 +1,8 @@
+[package]
+name = "ws_const_binder_rejected"
+version = "0.1.0"
+kind = "bin"
+entry = "main.tl"
+
+[dependencies]
+lang = { path = "../../../lang" }

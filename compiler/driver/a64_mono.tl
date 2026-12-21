@@ -7,13 +7,19 @@
 
 use crate::workspace::{
     LoadedWorkspace, is_manifest_path, load_workspace, path_basename, path_dirname, path_join,
-    path_normalize,
+    path_normalize, note_syntax_error, workspace_syntax_error,
 };
-use compiler::front::lex::{FileId, LexErr, LexOutput, Span, lex};
+use crate::mono_text::{
+    checked_key, mono_join_segs, mono_join_three, mono_join_two, mono_now_ns, mono_sanitize_sym_part,
+    mono_slice_string, mono_split_path, mono_unquote_str_lit,
+};
+use compiler::front::const_int::{int_binop, int_canon, int_fits, int_method, int_method_takes_arg, int_neg, int_not};
+use compiler::front::lex::{FileId, IntSuffix, LexErr, LexOutput, Span, lex};
 use compiler::front::parse::{
-    AstArena, AstFile, AttrArgAst, AttrAst, BinOp, ConstArgAst, DeclIdent, ExprId, ExprKind,
+    AstArena, AstFile, AttrArgAst, AttrAst, BinOp, ConstArgAst, ConstItem, DeclIdent, ExprId, ExprKind,
     FieldDeclAst, FnItem, GenericArgAst, GenericParamAst, ImplItem, ImplMemberKind, Item, ItemId,
-    ItemKind, LitAst, ParseErr, Parser, PathSegKind, RetTypeAst, StructBodyAst, TypeId, TypeKind,
+    ItemKind, LitAst, ParseErr, Parser, PathSegKind, QuotePayload, RetTypeAst, StmtKind, StructBodyAst,
+    TraitMemberKind, TypeId, TypeKind,
     TypePathAst, UnOp, UseTree, UseTreeKind, VisAst,
 };
 use door::types::{DiagSeverity, FunId};
@@ -36,29 +42,9 @@ use std::alloc::vec::Vec;
 use std::clone::Clone;
 use std::effect::Fail;
 use std::os::fs::{r#exists as fs_exists, read_to_string};
-use std::os::time::monotonic_ns;
 use std::tools::blake3::hash as blake3_hash;
 
 // ---- String, Span, Path, & Alignment Helpers --------------------------------------------------------
-
-fn mono_now_ns() -> u64 with World {
-    match monotonic_ns() {
-        Result::Ok(ns) => ns,
-        Result::Err(_) => 0u64,
-    }
-}
-
-fn mono_slice_string(bs: &[u8], lo: usize, hi: usize) -> String with Alloc {
-    if lo >= hi || hi > bs.len() {
-        return String::new();
-    }
-    let mut buf: Vec<u8> = Vec::with_capacity(hi - lo);
-    buf.extend_from_slice(bs.sub_slice(lo, hi));
-    match String::from_utf8(buf) {
-        Result::Ok(s) => s,
-        Result::Err(_) => String::new(),
-    }
-}
 
 pub fn mono_span_ident(src: &str, sp: Span) -> String with Alloc {
     let bs = src.as_bytes();
@@ -90,65 +76,6 @@ pub fn mono_path_seg_str(src: &str, seg: PathSegKind) -> String with Alloc {
         PathSegKind::Crate(_) => String::from_str("crate"),
         PathSegKind::Label(sp) => mono_span_ident(src, sp),
     }
-}
-
-fn mono_join_segs(segs: &Vec<String>, lo: usize, hi: usize) -> String with Alloc {
-    let mut out = String::new();
-    for i in lo..hi {
-        if i > lo {
-            out.push_str("::");
-        }
-        out.push_str(segs[i].as_str());
-    }
-    out
-}
-
-fn mono_join_two(a: &str, b: &str) -> String with Alloc {
-    if a.len() == 0usize {
-        return String::from_str(b);
-    }
-    if b.len() == 0usize {
-        return String::from_str(a);
-    }
-    let mut out = String::with_capacity(a.len() + b.len() + 2usize);
-    out.push_str(a);
-    out.push_str("::");
-    out.push_str(b);
-    out
-}
-
-fn mono_join_three(a: &str, b: &str, c: &str) -> String with Alloc {
-    let mut out = String::with_capacity(a.len() + b.len() + c.len() + 4usize);
-    out.push_str(a);
-    out.push_str("::");
-    out.push_str(b);
-    out.push_str("::");
-    out.push_str(c);
-    out
-}
-
-fn mono_split_path(path: &str) -> Vec<String> with Alloc {
-    let bs = path.as_bytes();
-    let mut segs: Vec<String> = Vec::new();
-    let mut start: usize = 0usize;
-    let mut i: usize = 0usize;
-    while i < bs.len()
-        decreases bs.len() - i
-    {
-        if i + 1usize < bs.len() && bs[i] == b':' && bs[i + 1usize] == b':' {
-            if i > start {
-                segs.push(mono_slice_string(bs, start, i));
-            }
-            i += 2usize;
-            start = i;
-        } else {
-            i += 1usize;
-        }
-    }
-    if start < bs.len() {
-        segs.push(mono_slice_string(bs, start, bs.len()));
-    }
-    segs
 }
 
 pub fn mono_push_u64_dec(out: &mut String, mut v: u64) with Alloc {
@@ -187,80 +114,6 @@ pub fn mono_align_up(off: u32, align: u32) -> u32 {
     } else {
         off.wrapping_add(align - rem)
     }
-}
-
-fn mono_sanitize_sym_part(out: &mut String, name: &str) with Alloc {
-    let bs = name.as_bytes();
-    for i in 0usize..bs.len() {
-        let c = bs[i];
-        let ok = (c >= b'a' && c <= b'z')
-            || (c >= b'A' && c <= b'Z')
-            || (c >= b'0' && c <= b'9')
-            || c == b'_';
-        if ok {
-            out.push(c as char);
-        } else {
-            out.push('_');
-        }
-    }
-}
-
-/// Extracts string content from a string or raw-string literal token span.
-fn mono_unquote_str_lit(src: &str, sp: Span) -> String with Alloc {
-    let bs = src.as_bytes();
-    let lo = sp.lo as usize;
-    let hi = sp.hi as usize;
-    if lo + 2usize > hi || hi > bs.len() {
-        return String::new();
-    }
-    // Raw string r#"..."#
-    if bs[lo] == b'r' {
-        let mut p = lo + 1usize;
-        while p < hi && bs[p] == b'#'
-            decreases hi - p
-        {
-            p += 1usize;
-        }
-        let hashes = p - (lo + 1usize);
-        if p < hi && bs[p] == b'"' && hi >= p + 1usize + 1usize + hashes {
-            return mono_slice_string(bs, p + 1usize, hi - 1usize - hashes);
-        }
-        return String::new();
-    }
-    // Ordinary "..." string
-    if bs[lo] != b'"' || bs[hi - 1usize] != b'"' {
-        return mono_slice_string(bs, lo, hi);
-    }
-    let mut out = String::with_capacity(hi - lo);
-    let mut i = lo + 1usize;
-    let end = hi - 1usize;
-    while i < end
-        decreases end - i
-    {
-        if bs[i] == b'\\' && i + 1usize < end {
-            let nx = bs[i + 1usize];
-            if nx == b'n' {
-                out.push('\n');
-            } else if nx == b't' {
-                out.push('\t');
-            } else if nx == b'r' {
-                out.push('\r');
-            } else if nx == b'\\' {
-                out.push('\\');
-            } else if nx == b'"' {
-                out.push('"');
-            } else if nx == b'0' {
-                out.push('\0');
-            } else {
-                out.push(nx as char);
-            }
-            i += 2usize;
-        } else {
-            out.push(bs[i] as char);
-            i += 1usize;
-        }
-    }
-    out
 }
 
 // ---- Parsed Item Attributes (`#[prim]`, `#[ffi]`, `#[lang]`, `#[derive]`) ---------------------------
@@ -469,6 +322,20 @@ impl Drop for PendingUse {
     }
 }
 
+/// A loaded workspace and the checker's answer for each path written in it (`checker_names`).
+pub struct Checked {
+    pub ws: LoadedWorkspace,
+    pub names: HashMap<String, (String, String)>,
+}
+
+impl Drop for Checked {
+    effect E = Alloc;
+    fn drop(self) with Alloc {
+        let Checked { ws, names } = self;
+        let _ = (ws, names);
+    }
+}
+
 /// Complete O(1)-indexed multi-crate program ready for layout calculation and monomorphization.
 pub struct MonoProgram {
     pub ws: LoadedWorkspace,
@@ -490,6 +357,15 @@ pub struct MonoProgram {
     pub assoc_consts: HashMap<String, (usize, ItemId, usize)>,
     pub assoc_types: HashMap<String, (usize, ItemId, usize)>,
     pub lang_items: HashMap<String, (String, String)>,
+    /// `type::method` for each default method of a trait the type implements.
+    pub default_methods: HashMap<String, bool>,
+    /// The name of every module-level `const`.
+    pub const_names: HashMap<String, bool>,
+    /// `module::name` for each `use` that was not followed and may bring in a constant, and
+    /// `module::*` for each such glob.
+    pub unresolved_uses: HashMap<String, bool>,
+    /// The checker's answer for each written path (`checker_names`); `None` in the seed compiler.
+    pub checked: Option<HashMap<String, (String, String)>>,
     pub index_us: u64,
 }
 
@@ -516,6 +392,10 @@ impl Drop for MonoProgram {
             assoc_consts,
             assoc_types,
             lang_items,
+            default_methods,
+            const_names,
+            unresolved_uses,
+            checked,
             index_us: _,
         } = self;
         let _ = (
@@ -538,6 +418,10 @@ impl Drop for MonoProgram {
             assoc_consts,
             assoc_types,
             lang_items,
+            default_methods,
+            const_names,
+            unresolved_uses,
+            checked,
         );
     }
 }
@@ -624,9 +508,47 @@ impl MonoProgram {
         }
     }
 
+    /// True when `method` of the type `type_key` names two functions: an inherent one, which method
+    /// syntax takes, and a trait's or a derived one, which a call on a type parameter means.
+    pub fn method_is_shadowed(&self, type_key: &str, method: &str) -> bool with Alloc {
+        let k = mono_join_two(type_key, method);
+        if !self.inherent_methods.contains_key(&k) {
+            return false;
+        }
+        // A trait impl's method or default, also through a blanket impl (keyed `_`).
+        let blanket = mono_join_two("_", method);
+        if self.trait_methods.contains_key(&k) || self.trait_methods.contains_key(&blanket)
+            || self.default_methods.contains_key(&k) || self.default_methods.contains_key(&blanket)
+        {
+            return true;
+        }
+        let attrs = self.type_item_attrs(type_key);
+        let cloned = attrs.derive_clone || attrs.derive_copy;
+        (method == "eq" && attrs.derive_eq)
+            || (method == "cmp" && attrs.derive_ord)
+            || ((method == "clone" || method == "clone_from") && cloned)
+            || ((method == "hash" || method == "hash_slice") && attrs.derive_hash)
+    }
+
+    /// Whether a `use` that was not followed may make `name` a constant in `file_idx`.
+    pub fn may_import_const(&self, file_idx: usize, name: &str) -> bool with Alloc {
+        if file_idx >= self.files.len() {
+            return false;
+        }
+        let mod_path = self.files[file_idx].mod_path.as_str();
+        self.unresolved_uses.contains_key(&mono_join_two(mod_path, name))
+            || (self.const_names.contains_key(&String::from_str(name))
+                && self.unresolved_uses.contains_key(&mono_join_two(mod_path, "*")))
+    }
+
     pub fn has_drop_impl(&self, type_key: &str) -> bool with Alloc {
         let k = mono_join_three("Drop", type_key, "drop");
         self.trait_methods.contains_key(&k)
+    }
+
+    /// Whether the type `type_key` has an impl of `trait_name` with `method`.
+    pub fn has_trait_method(&self, trait_name: &str, type_key: &str, method: &str) -> bool with Alloc {
+        self.trait_methods.contains_key(&mono_join_three(trait_name, type_key, method))
     }
 
     /// Parses `MonoItemAttrs` for the struct or enum at `full_key` (`"mod_path::Name"`).
@@ -649,6 +571,31 @@ impl MonoProgram {
         parse_item_attrs(self.file_src(fidx), arena, it.meta.attrs)
     }
 
+    /// The checker's `(module, name)` for the path `segs` written in `file_idx`, when this program
+    /// has the checker's answers and checks that file.
+    fn checked_target(&self, file_idx: usize, segs: &Vec<String>) -> Option<Option<(String, String)>> with Alloc {
+        let Option::Some(table) = &self.checked else { return Option::None; };
+        let mf = &self.files[file_idx];
+        if mf.is_extra {
+            return Option::None;
+        }
+        match table.get(&checked_key(mf.mod_path.as_str(), segs)) {
+            Option::Some(t) => Option::Some(Option::Some((t.0.clone(), t.1.clone()))),
+            Option::None => Option::Some(Option::None),
+        }
+    }
+
+    /// The module of the law `segs` would name from `file_idx`.
+    pub fn law_module(&self, file_idx: usize, segs: &Vec<String>) -> Option<String> with Alloc {
+        match self.checked_target(file_idx, segs) {
+            Option::Some(found) => match found {
+                Option::Some(t) => Option::Some(t.0.clone()),
+                Option::None => Option::None,
+            },
+            Option::None => self.resolve_mod_segs(file_idx, segs, segs.len() - 1usize),
+        }
+    }
+
     /// Resolves a single identifier `name` inside `file_idx` to `(canonical_mod_path, canonical_item_name)`.
     pub fn resolve_local_or_imported(&self, file_idx: usize, name: &str) -> Option<(String, String)> with Alloc {
         if file_idx >= self.files.len() {
@@ -656,6 +603,13 @@ impl MonoProgram {
         }
         let mf = &self.files[file_idx];
         let local_key = mono_join_two(mf.mod_path.as_str(), name);
+        let mut one: Vec<String> = Vec::with_capacity(1usize);
+        one.push(String::from_str(name));
+        // Where `resolve.tl` leaves a name to `types.tl`'s lookup by name, the file's items and `use`s
+        // below stand in for it.
+        if let Option::Some(Option::Some(t)) = self.checked_target(file_idx, &one) {
+            return Option::Some((t.0.clone(), t.1.clone()));
+        }
         if self.has_any_item(&local_key) {
             return Option::Some((mf.mod_path.clone(), String::from_str(name)));
         }
@@ -678,6 +632,21 @@ impl MonoProgram {
         Option::None
     }
 
+    /// `resolve_path_item` inside an instance with type parameters `sub`: one of them shadows a
+    /// module of its name, so `T::f` is never that module's `f`.
+    pub fn resolve_path_item_under(&self, sub: &Vec<(String, u32)>, file_idx: usize, segs: &Vec<String>) -> Option<(String, String)>
+        with Alloc
+    {
+        if segs.len() >= 2usize && segs[0usize].as_str() != "Self" {
+            for i in 0usize..sub.len() {
+                if sub[i].0.as_str() == segs[0usize].as_str() {
+                    return Option::None;
+                }
+            }
+        }
+        self.resolve_path_item(file_idx, segs)
+    }
+
     /// Resolves a multi-segment path `segs` inside `file_idx` to `(canonical_mod_path, canonical_item_name)`.
     pub fn resolve_path_item(&self, file_idx: usize, segs: &Vec<String>) -> Option<(String, String)> with Alloc {
         if segs.len() == 0usize {
@@ -685,6 +654,13 @@ impl MonoProgram {
         }
         if segs.len() == 1usize {
             return self.resolve_local_or_imported(file_idx, segs[0usize].as_str());
+        }
+        if let Option::Some(found) = self.checked_target(file_idx, segs) {
+            let Option::Some(t) = found else { return Option::None; };
+            if self.has_any_item(&mono_join_two(t.0.as_str(), t.1.as_str())) {
+                return Option::Some((t.0.clone(), t.1.clone()));
+            }
+            return Option::None;
         }
         let item_name = segs[segs.len() - 1usize].as_str();
         let mod_path_opt = self.resolve_mod_segs(file_idx, segs, segs.len() - 1usize);
@@ -812,12 +788,15 @@ fn parse_extra_file(file_id: FileId, abs_path: &str, mod_path: &str) -> Result<M
     };
     let src_bytes = source.as_bytes();
     let src_digest = blake3_hash(src_bytes);
+    let mut first_error = String::new();
     let lex_res: Result<LexOutput, LexErr> = handle {
         let out = handle {
             lex(file_id, src_digest.copy(), src_bytes)
         } with {
             Diag::report(d) => {
-                let _ = d.severity == DiagSeverity::Error;
+                if d.severity == DiagSeverity::Error {
+                    note_syntax_error(&mut first_error, abs_path, src_bytes, &d);
+                }
                 resume
             }
         };
@@ -831,10 +810,12 @@ fn parse_extra_file(file_id: FileId, abs_path: &str, mod_path: &str) -> Result<M
             let pr: Result<AstFile, ParseErr> = handle {
                 let out = handle {
                     let mut parser = Parser::new(lex_out);
-                    parser.parse_source_file(&mut arena)
+                    parser.parse_source_file(&mut arena, src_bytes)
                 } with {
                     Diag::report(d) => {
-                        let _ = d;
+                        if d.severity == DiagSeverity::Error {
+                            note_syntax_error(&mut first_error, abs_path, src_bytes, &d);
+                        }
                         resume
                     }
                 };
@@ -853,6 +834,11 @@ fn parse_extra_file(file_id: FileId, abs_path: &str, mod_path: &str) -> Result<M
             return Result::Err(String::from_str("a64_mono: lex error in extra file"));
         }
     };
+    if !first_error.is_empty() {
+        let mut msg = String::from_str("syntax error: ");
+        msg.push_str(first_error.as_str());
+        return Result::Err(msg);
+    }
     Result::Ok(MonoExtraFile {
         path: String::from_str(abs_path),
         mod_path: String::from_str(mod_path),
@@ -1082,6 +1068,7 @@ fn index_module_items_rec(
         } else if item_kind_tag == 3u8 {
             let _ = prog.type_aliases.insert(full_key, (file_idx, iid));
         } else if item_kind_tag == 4u8 {
+            let _ = prog.const_names.insert(item_name.clone(), true);
             let _ = prog.consts.insert(full_key, (file_idx, iid));
         } else if item_kind_tag == 5u8 {
             let _ = prog.fns.insert(full_key, (file_idx, iid));
@@ -1098,6 +1085,76 @@ fn index_module_items_rec(
 
     for ci in 0usize..inline_children.len() {
         index_module_items_rec(prog, inline_children[ci], pending_uses);
+    }
+}
+
+/// The items a `comptime` expander returns, when reading them off needs no evaluation: its body is
+/// `Result::Ok(quote { .. })` after nothing but `Steps::tick` calls.
+fn comptime_quoted_items(src: &str, arena: &AstArena, fn_id: ItemId) -> Option<IdRange<Item>> with Alloc + div {
+    let Option::Some(it) = arena.items.get(fn_id) else { return Option::None; };
+    let ItemKind::Fn(f) = &it.kind else { return Option::None; };
+    let Option::Some(bid) = f.body else { return Option::None; };
+    let Option::Some(blk) = arena.blocks.get(bid) else { return Option::None; };
+    for si in 0u32..blk.stmts.len() {
+        let Option::Some(st) = arena.stmts.get(blk.stmts.at(si)) else { return Option::None; };
+        let StmtKind::Expr { expr, .. } = &st.kind else { return Option::None; };
+        let Option::Some(e) = arena.exprs.get(*expr) else { return Option::None; };
+        let ExprKind::Call { callee, .. } = &e.kind else { return Option::None; };
+        let Option::Some(ce) = arena.exprs.get(*callee) else { return Option::None; };
+        let ExprKind::Path(tp) = &ce.kind else { return Option::None; };
+        if tp.segs.len() != 2usize { return Option::None; }
+        if mono_path_seg_str(src, tp.segs[0usize].kind).as_str() != "Steps" { return Option::None; }
+        if mono_path_seg_str(src, tp.segs[1usize].kind).as_str() != "tick" { return Option::None; }
+    }
+    let Option::Some(tail) = blk.tail else { return Option::None; };
+    let Option::Some(e) = arena.exprs.get(tail) else { return Option::None; };
+    let ExprKind::Call { callee, args } = &e.kind else { return Option::None; };
+    let Option::Some(ce) = arena.exprs.get(*callee) else { return Option::None; };
+    let ExprKind::Path(tp) = &ce.kind else { return Option::None; };
+    if args.len() != 1usize || tp.segs.len() == 0usize { return Option::None; }
+    if mono_path_seg_str(src, tp.segs[tp.segs.len() - 1usize].kind).as_str() != "Ok" { return Option::None; }
+    let Option::Some(q) = arena.exprs.get(args[0usize].expr) else { return Option::None; };
+    let ExprKind::Quote { payload, .. } = &q.kind else { return Option::None; };
+    let QuotePayload::Items(items) = payload else { return Option::None; };
+    Option::Some(*items)
+}
+
+/// `comptime f(..);` items. This back end runs no expander: of what `f` quotes it takes the `const`s with
+/// a literal value, and every other stamped name stays unresolved and is refused where it is used.
+fn index_comptime_consts(prog: &mut MonoProgram) with Alloc + div {
+    let mut found: Vec<(String, usize, ItemId)> = Vec::new();
+    for fidx in 0usize..prog.files.len() {
+        let items = prog.files[fidx].items;
+        for i in 0u32..items.len() {
+            let Option::Some(it) = prog.file_arena(fidx).items.get(items.at(i)) else { continue; };
+            let ItemKind::Comptime(ct) = &it.kind else { continue; };
+            let mut segs: Vec<String> = Vec::with_capacity(ct.callee.segs.len());
+            for si in 0usize..ct.callee.segs.len() {
+                segs.push(mono_path_seg_str(prog.file_src(fidx), ct.callee.segs[si].kind));
+            }
+            let Option::Some((m, n)) = prog.resolve_path_item(fidx, &segs) else { continue; };
+            let Option::Some((cf, ci)) = prog.fns.get(&mono_join_two(m.as_str(), n.as_str())) else { continue; };
+            let src = prog.file_src(*cf);
+            let arena = prog.file_arena(*cf);
+            let Option::Some(quoted) = comptime_quoted_items(src, arena, *ci) else { continue; };
+            for qi in 0u32..quoted.len() {
+                let qid = quoted.at(qi);
+                let Option::Some(q) = arena.items.get(qid) else { continue; };
+                let ItemKind::Const(c) = &q.kind else { continue; };
+                let Option::Some(v) = arena.exprs.get(c.value) else { continue; };
+                let ExprKind::Lit(_) = &v.kind else { continue; };
+                let name = mono_decl_ident(src, c.name);
+                if !name.is_empty() {
+                    let key = mono_join_two(prog.files[fidx].mod_path.as_str(), name.as_str());
+                    found.push((key, *cf, qid));
+                }
+            }
+        }
+    }
+    for i in 0usize..found.len() {
+        if !prog.has_any_item(&found[i].0) {
+            let _ = prog.consts.insert(found[i].0.clone(), (found[i].1, found[i].2));
+        }
     }
 }
 
@@ -1257,10 +1314,37 @@ fn resolve_all_imports_fixpoint(prog: &mut MonoProgram, pending: &Vec<PendingUse
         }
         iter += 1usize;
     }
+    record_unresolved_uses(prog, pending);
 }
 
+/// Notes the `use`s no resolution followed, which may still have brought a constant into scope.
+fn record_unresolved_uses(prog: &mut MonoProgram, pending: &Vec<PendingUse>) with Alloc {
+    for ui in 0usize..pending.len() {
+        let pu = &pending[ui];
+        if pu.segs.len() == 0usize {
+            continue;
+        }
+        let missed = if pu.is_glob {
+            let known = match prog.resolve_mod_segs(pu.file_idx, &pu.segs, pu.segs.len()) {
+                Option::Some(target) => prog.mod_to_file.contains_key(&target),
+                Option::None => false,
+            };
+            !known
+        } else {
+            !prog.files[pu.file_idx].imports.contains_key(&pu.bound_name)
+                && prog.const_names.contains_key(&pu.segs[pu.segs.len() - 1usize])
+        };
+        if missed {
+            let name = if pu.is_glob { "*" } else { pu.bound_name.as_str() };
+            let key = mono_join_two(prog.files[pu.file_idx].mod_path.as_str(), name);
+            let _ = prog.unresolved_uses.insert(key, true);
+        }
+    }
+}
+
+
 /// Computes canonical `type_key` for an `impl`'s `Self` `TypeAst` (used for O(1) method tables).
-fn impl_self_type_key(
+pub fn impl_self_type_key(
     prog: &MonoProgram,
     file_idx: usize,
     tid: TypeId,
@@ -1364,9 +1448,63 @@ fn is_prim_type_name(s: &str) -> bool {
         || s == "str"
 }
 
+/// `(trait, method)` for every method a trait declares with a body.
+fn trait_default_methods(prog: &MonoProgram) -> Vec<(String, String)> with Alloc {
+    let mut out: Vec<(String, String)> = Vec::new();
+    for file_idx in 0usize..prog.files.len() {
+        let items = prog.files[file_idx].items;
+        let src = prog.file_src(file_idx);
+        let arena = prog.file_arena(file_idx);
+        for ii in 0u32..items.len() {
+            if let Option::Some(it) = arena.items.get(items.at(ii)) {
+                if let ItemKind::Trait(tr) = &it.kind {
+                    for mi in 0usize..tr.members.len() {
+                        if let TraitMemberKind::Fn(f) = &tr.members[mi].kind {
+                            if f.body.is_some() {
+                                out.push((mono_decl_ident(src, tr.name), mono_decl_ident(src, f.name)));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The trait an `impl` item implements, as `module::Name`.
+fn impl_trait_id(prog: &MonoProgram, file_idx: usize, iid: ItemId) -> String with Alloc {
+    let Option::Some(it) = prog.file_arena(file_idx).items.get(iid) else { return String::new(); };
+    let ItemKind::Impl(imp) = &it.kind else { return String::new(); };
+    let Option::Some(tid) = imp.trait_ty else { return String::new(); };
+    impl_self_type_key(prog, file_idx, tid, &imp.generics)
+}
+
+/// A trait's constant under `key`, which an inherent one takes over; two traits' make it name
+/// no member.
+fn put_trait_const(prog: &mut MonoProgram, key: String, trait_id: &str, at: (usize, ItemId, usize)) with Alloc {
+    let held = match prog.assoc_consts.get(&key) {
+        Option::Some(p) => Option::Some((p.0, p.1)),
+        Option::None => Option::None,
+    };
+    let at = match held {
+        Option::Some((f, i)) => {
+            let other = impl_trait_id(prog, f, i);
+            if other.is_empty() || other.as_str() == trait_id {
+                return;
+            }
+            (at.0, at.1, usize::MAX)
+        }
+        Option::None => at,
+    };
+    let _ = prog.assoc_consts.insert(key, at);
+}
+
 /// Pass 2: Indexes all inherent & trait `impl` methods, associated consts, and associated types.
-fn index_all_impls(prog: &mut MonoProgram) with Alloc {
+fn index_all_impls(prog: &mut MonoProgram) -> Option<String> with Alloc {
+    let mut clash: Option<String> = Option::None;
     let n_files = prog.files.len();
+    let defaults = trait_default_methods(prog);
     for file_idx in 0usize..n_files {
         let items = prog.files[file_idx].items;
         for ii in 0u32..items.len() {
@@ -1422,12 +1560,26 @@ fn index_all_impls(prog: &mut MonoProgram) with Alloc {
             if type_key.is_empty() {
                 continue;
             }
+            for d in 0usize..defaults.len() {
+                if is_trait_impl && defaults[d].0 == trait_name {
+                    let dk = mono_join_two(type_key.as_str(), defaults[d].1.as_str());
+                    let _ = prog.default_methods.insert(dk, true);
+                }
+            }
             for k in 0usize..method_entries.len() {
                 let mname = method_entries[k].0.as_str();
                 let mi = method_entries[k].1;
                 if is_trait_impl {
                     if !trait_name.is_empty() {
                         let tk = mono_join_three(trait_name.as_str(), type_key.as_str(), mname);
+                        // The tables are keyed by the trait's name alone: two traits of one name would be mixed.
+                        if let Option::Some(prev) = prog.trait_methods.get(&tk) {
+                            if prev.len() > 0usize
+                                && impl_trait_id(prog, prev[0usize].0, prev[0usize].1).as_str() != impl_trait_id(prog, file_idx, iid).as_str()
+                            {
+                                clash = Option::Some(tk.clone());
+                            }
+                        }
                         push_impl_method_entry(&mut prog.trait_methods, tk, (file_idx, iid, mi));
                     }
                     let fb = mono_join_two(type_key.as_str(), mname);
@@ -1437,12 +1589,21 @@ fn index_all_impls(prog: &mut MonoProgram) with Alloc {
                     push_impl_method_entry(&mut prog.inherent_methods, ik, (file_idx, iid, mi));
                 }
             }
+            let trait_id = if is_trait_impl { impl_trait_id(prog, file_idx, iid) } else { String::new() };
             for k in 0usize..const_entries.len() {
                 let cname = const_entries[k].0.as_str();
                 let mi = const_entries[k].1;
                 let ck = mono_join_two(type_key.as_str(), cname);
-                let _ = prog.assoc_consts.insert(ck, (file_idx, iid, mi));
-                if is_trait_impl && !trait_name.is_empty() {
+                if !is_trait_impl {
+                    // `T::C` names the inherent constant over any trait's.
+                    let _ = prog.assoc_consts.insert(ck, (file_idx, iid, mi));
+                    continue;
+                }
+                put_trait_const(prog, ck, trait_id.as_str(), (file_idx, iid, mi));
+                // What `T::C` names for a generic `T`.
+                let gk = mono_join_three("#trait", type_key.as_str(), cname);
+                put_trait_const(prog, gk, trait_id.as_str(), (file_idx, iid, mi));
+                if !trait_name.is_empty() {
                     let tck = mono_join_three(trait_name.as_str(), type_key.as_str(), cname);
                     let _ = prog.assoc_consts.insert(tck, (file_idx, iid, mi));
                 }
@@ -1459,6 +1620,7 @@ fn index_all_impls(prog: &mut MonoProgram) with Alloc {
             }
         }
     }
+    clash
 }
 
 /// Builds a `MonoProgram` from `manifest_path` plus an optional standalone `.tl` file.
@@ -1466,8 +1628,18 @@ pub fn load_mono_program_with_extra(
     manifest_path: &str,
     extra_mod_path: &str,
     extra_file_path: &str,
+    checked: Option<Checked>,
 ) -> Result<MonoProgram, String> with World + Alloc + div {
-    let ws = load_workspace(manifest_path)?;
+    let (ws, checked) = match checked {
+        Option::Some(c) => {
+            let Checked { ws, names } = c;
+            (ws, Option::Some(names))
+        }
+        Option::None => (load_workspace(manifest_path)?, Option::None),
+    };
+    if let Option::Some(msg) = workspace_syntax_error(&ws) {
+        return Result::Err(msg);
+    }
     let t0 = mono_now_ns();
     let mut extras: Vec<MonoExtraFile> = Vec::new();
     if extra_file_path.len() > 0usize {
@@ -1497,7 +1669,11 @@ pub fn load_mono_program_with_extra(
         assoc_consts: HashMap::with_capacity(256usize),
         assoc_types: HashMap::with_capacity(256usize),
         lang_items: HashMap::with_capacity(64usize),
+        default_methods: HashMap::with_capacity(256usize),
+        const_names: HashMap::with_capacity(512usize),
+        unresolved_uses: HashMap::with_capacity(64usize),
         index_us: 0u64,
+        checked: Option::None,
     };
 
     // Pass 1: Register every workspace crate & file (reusing LoadedWorkspace's parsed ASTs)
@@ -1602,9 +1778,15 @@ pub fn load_mono_program_with_extra(
 
     // Resolve imports & `pub use` re-export chains to fixpoint
     resolve_all_imports_fixpoint(&mut prog, &pending_uses);
+    prog.checked = checked;
+    index_comptime_consts(&mut prog);
 
     // Pass 2: Index inherent methods, trait methods, associated consts, and associated types
-    index_all_impls(&mut prog);
+    if let Option::Some(key) = index_all_impls(&mut prog) {
+        let mut msg = String::from_str("a64_mono: two traits of one name implement a method for one type, which this back end cannot tell apart: ");
+        msg.push_str(key.as_str());
+        return Result::Err(msg);
+    }
 
     prog.index_us = mono_now_ns().saturating_sub(t0) / 1000u64;
     Result::Ok(prog)
@@ -1646,13 +1828,13 @@ fn discover_enclosing_manifest(file_path: &str) -> Option<String> with World + A
 }
 
 /// Loads a `MonoProgram` from either a `tl.toml` manifest or a standalone `.tl` entry file.
-pub fn load_mono_program(entry_manifest_or_file: &str) -> Result<MonoProgram, String> with World + Alloc + div {
+pub fn load_mono_program(entry_manifest_or_file: &str, checked: Option<Checked>) -> Result<MonoProgram, String> with World + Alloc + div {
     if is_manifest_path(entry_manifest_or_file) {
-        return load_mono_program_with_extra(entry_manifest_or_file, "", "");
+        return load_mono_program_with_extra(entry_manifest_or_file, "", "", checked);
     }
     match discover_enclosing_manifest(entry_manifest_or_file) {
         Option::Some(manifest) => {
-            load_mono_program_with_extra(manifest.as_str(), "__entry__::main", entry_manifest_or_file)
+            load_mono_program_with_extra(manifest.as_str(), "__entry__::main", entry_manifest_or_file, checked)
         }
         Option::None => {
             let mut msg = String::from_str("a64_mono: could not locate enclosing tl.toml for ");
@@ -2006,6 +2188,9 @@ fn mono_ty_intern_key(ty: &MonoTy) -> String with Alloc {
     }
 }
 
+/// The count of an array type whose length could not be evaluated.
+pub const MONO_UNKNOWN_LEN: u64 = 18446744073709551615u64;
+
 /// O(1)-interned concrete type arena + cached exact C-aligned layout engine.
 pub struct MonoTyArena {
     pub ty_arena: Vec<MonoTy>,
@@ -2013,12 +2198,17 @@ pub struct MonoTyArena {
     pub layouts: Vec<MonoLayout>,
     /// `0` = uncomputed, `1` = in-progress (cycle guard), `2` = cached.
     pub layout_state: Vec<u8>,
+    /// Set when a type is 2 GiB or more. The layouts use `u32` sizes and offsets, so they are then
+    /// wrong, and both back ends refuse the program.
+    pub oversized: bool,
+    /// Set when a type with an array length of `MONO_UNKNOWN_LEN` is laid out.
+    pub unknown_len: bool,
 }
 
 impl Drop for MonoTyArena {
     effect E = Alloc;
     fn drop(self) with Alloc {
-        let MonoTyArena { ty_arena, ty_intern, layouts, layout_state } = self;
+        let MonoTyArena { ty_arena, ty_intern, layouts, layout_state, oversized: _, unknown_len: _ } = self;
         let _ = (ty_arena, ty_intern, layouts, layout_state);
     }
 }
@@ -2030,6 +2220,8 @@ impl MonoTyArena {
             ty_intern: HashMap::with_capacity(512usize),
             layouts: Vec::with_capacity(256usize),
             layout_state: Vec::with_capacity(256usize),
+            oversized: false,
+            unknown_len: false,
         };
         let _ = a.intern(MonoTy::Unit);
         let _ = a.intern(MonoTy::Never);
@@ -2130,6 +2322,22 @@ impl MonoTyArena {
         } else {
             64u32
         }
+    }
+
+    /// `n` as a layout size. One past `i32::MAX` marks the arena `oversized` and reads as 0, which no
+    /// later offset arithmetic can overflow.
+    fn fit_bytes(&mut self, n: u64) -> u32 {
+        if n > 2147483647u64 {
+            self.oversized = true;
+            return 0u32;
+        }
+        u32::truncate(n)
+    }
+
+    /// `mono_align_up` under the same bound.
+    fn fit_align_up(&mut self, off: u32, align: u32) -> u32 {
+        // `off` came from `fit_bytes`, so this cannot wrap for any alignment a type can have.
+        self.fit_bytes(mono_align_up(off, align) as u64)
     }
 
     /// Computes (and caches) exact C-aligned `MonoLayout` for `ty_id`.
@@ -2275,12 +2483,16 @@ impl MonoTyArena {
         }
 
         if kind_tag == 1u8 {
+            if arr_count == MONO_UNKNOWN_LEN {
+                self.unknown_len = true;
+                return MonoLayout::empty();
+            }
             self.ensure_layout(prog, elem_ty);
             let esz = self.layouts[elem_ty as usize].size;
             let eal = self.layouts[elem_ty as usize].align;
             let edrop = self.layouts[elem_ty as usize].has_drop;
-            let stride = mono_align_up(esz, eal);
-            let total = u32::truncate((stride as u64).wrapping_mul(arr_count));
+            let stride = self.fit_align_up(esz, eal);
+            let total = self.fit_bytes((stride as u64).saturating_mul(arr_count));
             return MonoLayout {
                 size: total,
                 align: if eal == 0u32 { 1u32 } else { eal },
@@ -2307,11 +2519,11 @@ impl MonoTyArena {
                 let foff = if fsz == 0u32 {
                     off
                 } else {
-                    let a = mono_align_up(off, fal);
+                    let a = self.fit_align_up(off, fal);
                     if fal > max_align {
                         max_align = fal;
                     }
-                    off = a.wrapping_add(fsz);
+                    off = self.fit_bytes((a as u64).wrapping_add(fsz as u64));
                     a
                 };
                 let mut fname = String::new();
@@ -2325,7 +2537,7 @@ impl MonoTyArena {
                     is_ghost: false,
                 });
             }
-            let total = mono_align_up(off, max_align);
+            let total = self.fit_align_up(off, max_align);
             return MonoLayout {
                 size: total,
                 align: max_align,
@@ -2405,16 +2617,19 @@ impl MonoTyArena {
         for vi in 0usize..en.variants.len() {
             let v = &en.variants[vi];
             let vname = mono_decl_ident(src, v.name);
+            // The checker evaluates a discriminant as an `i64`.
             let discr = match v.discr {
-                Option::Some(eid) => match eval_const_expr(
+                Option::Some(eid) => match eval_const_expr_at(
                     prog,
                     fidx,
                     eid,
+                    TY_I64,
                     Option::Some(ty_id),
                     &const_subst,
                 ) {
                     Option::Some(val) => val,
-                    Option::None => next_discr,
+                    // Refused by the C back end, which would otherwise number the variant itself.
+                    Option::None => 18446744073709551615u64,
                 },
                 Option::None => next_discr,
             };
@@ -2467,7 +2682,8 @@ impl MonoTyArena {
             4u32
         };
         let payload_off = mono_align_up(4u32, payload_align);
-        let total_size = mono_align_up(payload_off.wrapping_add(max_payload_size), payload_align);
+        let end = self.fit_bytes((payload_off as u64).wrapping_add(max_payload_size as u64));
+        let total_size = self.fit_align_up(end, payload_align);
         for vi in 0usize..variants.len() {
             variants.update(vi, |vl| {
                 vl.payload_off = payload_off;
@@ -2538,11 +2754,11 @@ impl MonoTyArena {
                         let foff = if fsz == 0u32 {
                             off
                         } else {
-                            let a = mono_align_up(off, fal);
+                            let a = self.fit_align_up(off, fal);
                             if fal > max_align {
                                 max_align = fal;
                             }
-                            off = a.wrapping_add(fsz);
+                            off = self.fit_bytes((a as u64).wrapping_add(fsz as u64));
                             a
                         };
                         fields.push(MonoFieldLayout {
@@ -2589,11 +2805,11 @@ impl MonoTyArena {
                     let foff = if fsz == 0u32 {
                         off
                     } else {
-                        let a = mono_align_up(off, fal);
+                        let a = self.fit_align_up(off, fal);
                         if fal > max_align {
                             max_align = fal;
                         }
-                        off = a.wrapping_add(fsz);
+                        off = self.fit_bytes((a as u64).wrapping_add(fsz as u64));
                         a
                     };
                     fields.push(MonoFieldLayout {
@@ -2607,7 +2823,7 @@ impl MonoTyArena {
                 }
             }
         }
-        let total = mono_align_up(off, max_align);
+        let total = self.fit_align_up(off, max_align);
         (fields, total, max_align, any_drop)
     }
 }
@@ -2637,79 +2853,299 @@ fn build_adt_subst(
 
 // ---- Compile-Time Constant Expression Evaluator (`eval_const_expr`) ---------------------------------
 
-fn prim_assoc_const(ty_name: &str, cname: &str) -> Option<u64> {
+/// A folded constant: its pattern extended to 64 bits by its signedness, and the `TY_*` primitive
+/// typing it, `TY_UNIT` when nothing does. An untyped word folds as a wrapping `u64`.
+struct ConstWord {
+    v: u64,
+    ty: u32,
+}
+
+fn const_prim_shape(ty: u32) -> (u32, bool) {
+    if ty == TY_U8 {
+        (8u32, false)
+    } else if ty == TY_U16 {
+        (16u32, false)
+    } else if ty == TY_U32 || ty == TY_CHAR {
+        (32u32, false)
+    } else if ty == TY_I8 {
+        (8u32, true)
+    } else if ty == TY_I16 {
+        (16u32, true)
+    } else if ty == TY_I32 {
+        (32u32, true)
+    } else if ty == TY_I64 || ty == TY_ISIZE {
+        (64u32, true)
+    } else {
+        (64u32, false)
+    }
+}
+
+fn const_is_int(ty: u32) -> bool {
+    ty >= TY_U8 && ty <= TY_ISIZE
+}
+
+/// The primitive a literal's suffix names, else `want`.
+fn const_suffix_prim(s: IntSuffix, want: u32) -> u32 {
+    match s {
+        IntSuffix::None => want,
+        IntSuffix::U8 => TY_U8,
+        IntSuffix::U16 => TY_U16,
+        IntSuffix::U32 => TY_U32,
+        IntSuffix::U64 => TY_U64,
+        IntSuffix::Usize => TY_USIZE,
+        IntSuffix::I8 => TY_I8,
+        IntSuffix::I16 => TY_I16,
+        IntSuffix::I32 => TY_I32,
+        IntSuffix::I64 => TY_I64,
+        IntSuffix::Isize => TY_ISIZE,
+    }
+}
+
+fn const_word_at(v: u64, ty: u32) -> ConstWord {
+    let (w, signed) = const_prim_shape(ty);
+    ConstWord { v: int_canon(v, w, signed), ty }
+}
+
+/// The primitive the type path `segs` written in `file_idx` names itself, through `use` renames
+/// and module paths but no alias; `TY_UNIT` for any other type.
+pub fn named_prim(prog: &MonoProgram, file_idx: usize, segs: &Vec<String>) -> u32 with Alloc {
+    if segs.len() == 0usize || file_idx >= prog.files.len() {
+        return TY_UNIT;
+    }
+    let mut name = segs[segs.len() - 1usize].clone();
+    if let Option::Some((m, n)) = prog.resolve_path_item(file_idx, segs) {
+        let key = mono_join_two(m.as_str(), n.as_str());
+        if let Option::Some(loc_ref) = prog.type_aliases.get(&key) {
+            let (afidx, aiid) = *loc_ref;
+            let Option::Some(it) = prog.file_arena(afidx).items.get(aiid) else { return TY_UNIT; };
+            let ItemKind::TypeAlias(ta) = &it.kind else { return TY_UNIT; };
+            if ta.aliased.is_some() {
+                return TY_UNIT;
+            }
+            let attrs = parse_item_attrs(prog.file_src(afidx), prog.file_arena(afidx), it.meta.attrs);
+            return match prim_name_to_ty_id(attrs.prim_tag.as_str()) {
+                Option::Some(id) => id,
+                Option::None => TY_UNIT,
+            };
+        }
+        // A `use` of a `lang` primitive where `lang` is not loaded.
+        if prog.has_any_item(&key) || !m.as_str().starts_with("lang") {
+            return TY_UNIT;
+        }
+        name = n.clone();
+    } else if !(segs.len() == 1usize || segs[0usize].as_str() == "lang") {
+        return TY_UNIT;
+    }
+    match prim_name_to_ty_id(name.as_str()) {
+        Option::Some(id) => id,
+        Option::None => TY_UNIT,
+    }
+}
+
+/// `named_prim`, also reading through type aliases.
+fn const_path_prim(prog: &MonoProgram, file_idx: usize, segs: &Vec<String>, depth: u32) -> u32 with Alloc + div {
+    let direct = named_prim(prog, file_idx, segs);
+    if direct != TY_UNIT || depth >= 16u32 {
+        return direct;
+    }
+    let Option::Some((m, n)) = prog.resolve_path_item(file_idx, segs) else {
+        return TY_UNIT;
+    };
+    let key = mono_join_two(m.as_str(), n.as_str());
+    let Option::Some(loc_ref) = prog.type_aliases.get(&key) else {
+        return TY_UNIT;
+    };
+    let (afidx, aiid) = *loc_ref;
+    let Option::Some(it) = prog.file_arena(afidx).items.get(aiid) else {
+        return TY_UNIT;
+    };
+    let ItemKind::TypeAlias(ta) = &it.kind else {
+        return TY_UNIT;
+    };
+    // An alias with parameters may name one of them.
+    if ta.generics.len() > 0usize {
+        return TY_UNIT;
+    }
+    let Option::Some(tid) = ta.aliased else {
+        return TY_UNIT;
+    };
+    const_decl_prim(prog, afidx, tid, depth + 1u32)
+}
+
+/// `const_path_prim` of one name.
+fn const_name_prim(prog: &MonoProgram, file_idx: usize, name: &str) -> u32 with Alloc + div {
+    let mut segs: Vec<String> = Vec::with_capacity(1usize);
+    segs.push(String::from_str(name));
+    const_path_prim(prog, file_idx, &segs, 0u32)
+}
+
+/// The primitive a constant declared `tid`, or each element of it, has.
+fn const_decl_prim(prog: &MonoProgram, file_idx: usize, tid: TypeId, depth: u32) -> u32 with Alloc + div {
+    if depth >= 16u32 || file_idx >= prog.files.len() {
+        return TY_UNIT;
+    }
+    let Option::Some(t) = prog.file_arena(file_idx).types.get(tid) else {
+        return TY_UNIT;
+    };
+    match &t.kind {
+        TypeKind::Array(elem, _) => const_decl_prim(prog, file_idx, *elem, depth + 1u32),
+        TypeKind::Path { path, .. } => {
+            let mut segs: Vec<String> = Vec::with_capacity(path.segs.len());
+            for i in 0usize..path.segs.len() {
+                segs.push(mono_path_seg_str(prog.file_src(file_idx), path.segs[i].kind));
+            }
+            const_path_prim(prog, file_idx, &segs, depth)
+        }
+        _ => TY_UNIT,
+    }
+}
+
+/// The value of the constant `value` declared `ty` in file `file_idx`. `None` for one whose
+/// declared type is no primitive: folded untyped, it would wrap at another width.
+fn const_decl_word(
+    prog: &MonoProgram,
+    file_idx: usize,
+    ty: TypeId,
+    value: ExprId,
+    self_ty_opt: Option<u32>,
+    depth: u32,
+) -> Option<ConstWord> with Alloc + div {
+    let want = const_decl_prim(prog, file_idx, ty, 0u32);
+    if want == TY_UNIT {
+        return Option::None;
+    }
+    let empty_c: Vec<(String, u64)> = Vec::new();
+    let Option::Some(w) = eval_const_word(prog, file_idx, value, want, self_ty_opt, &empty_c, depth + 1u32) else {
+        return Option::None;
+    };
+    Option::Some(const_word_at(w.v, want))
+}
+
+/// `head::name` for the `MIN`, `MAX` and `BITS` of the integer `ty`.
+fn prim_assoc_word(ty: u32, cname: &str) -> Option<ConstWord> {
+    if !const_is_int(ty) {
+        return Option::None;
+    }
+    let (w, signed) = const_prim_shape(ty);
     if cname == "BITS" {
-        if ty_name == "u8" || ty_name == "i8" {
-            return Option::Some(8u64);
-        }
-        if ty_name == "u16" || ty_name == "i16" {
-            return Option::Some(16u64);
-        }
-        if ty_name == "u32" || ty_name == "i32" {
-            return Option::Some(32u64);
-        }
-        if ty_name == "u64" || ty_name == "i64" || ty_name == "usize" || ty_name == "isize" {
-            return Option::Some(64u64);
-        }
+        Option::Some(ConstWord { v: w as u64, ty: TY_U32 })
     } else if cname == "MAX" {
-        if ty_name == "u8" {
-            return Option::Some(255u64);
-        }
-        if ty_name == "u16" {
-            return Option::Some(65535u64);
-        }
-        if ty_name == "u32" {
-            return Option::Some(4294967295u64);
-        }
-        if ty_name == "u64" || ty_name == "usize" {
-            return Option::Some(0xffff_ffff_ffff_ffffu64);
-        }
-        if ty_name == "i8" {
-            return Option::Some(127u64);
-        }
-        if ty_name == "i16" {
-            return Option::Some(32767u64);
-        }
-        if ty_name == "i32" {
-            return Option::Some(2147483647u64);
-        }
-        if ty_name == "i64" || ty_name == "isize" {
-            return Option::Some(0x7fff_ffff_ffff_ffffu64);
-        }
+        let v = if signed { u64::MAX >> (65u32 - w) } else { u64::MAX >> (64u32 - w) };
+        Option::Some(ConstWord { v, ty })
     } else if cname == "MIN" {
-        if ty_name == "u8"
-            || ty_name == "u16"
-            || ty_name == "u32"
-            || ty_name == "u64"
-            || ty_name == "usize"
-        {
-            return Option::Some(0u64);
+        let v = if signed { int_canon(1u64 << (w - 1u32), w, true) } else { 0u64 };
+        Option::Some(ConstWord { v, ty })
+    } else {
+        Option::None
+    }
+}
+
+fn const_path_word(
+    prog: &MonoProgram,
+    file_idx: usize,
+    tp: &TypePathAst,
+    want: u32,
+    self_ty_opt: Option<u32>,
+    const_subst: &Vec<(String, u64)>,
+    depth: u32,
+) -> Option<ConstWord> with Alloc + div {
+    let src = prog.file_src(file_idx);
+    if tp.segs.len() == 0usize {
+        return Option::None;
+    }
+    if tp.segs.len() == 1usize {
+        let nm = mono_path_seg_str(src, tp.segs[0usize].kind);
+        for ci in 0usize..const_subst.len() {
+            if const_subst[ci].0.as_str() == nm.as_str() {
+                return Option::Some(ConstWord { v: const_subst[ci].1, ty: want });
+            }
         }
-        if ty_name == "i8" {
-            return Option::Some(0xffff_ffff_ffff_ff80u64);
+        if let Option::Some((cmod, cname)) = prog.resolve_local_or_imported(file_idx, nm.as_str()) {
+            let ck = mono_join_two(cmod.as_str(), cname.as_str());
+            if let Option::Some(loc_ref) = prog.consts.get(&ck) {
+                let (cfidx, ciid) = *loc_ref;
+                if let Option::Some(cit) = prog.file_arena(cfidx).items.get(ciid) {
+                    if let ItemKind::Const(citem) = &cit.kind {
+                        return const_decl_word(prog, cfidx, citem.ty, citem.value, Option::None, depth);
+                    }
+                }
+            }
         }
-        if ty_name == "i16" {
-            return Option::Some(0xffff_ffff_ffff_8000u64);
+        return Option::None;
+    }
+    if tp.segs.len() == 2usize {
+        let head = mono_path_seg_str(src, tp.segs[0usize].kind);
+        let tail = mono_path_seg_str(src, tp.segs[1usize].kind);
+        if let Option::Some(pv) = prim_assoc_word(const_name_prim(prog, file_idx, head.as_str()), tail.as_str()) {
+            return Option::Some(pv);
         }
-        if ty_name == "i32" {
-            return Option::Some(0xffff_ffff_8000_0000u64);
+        // Type::CONST lookup
+        if let Option::Some((tmod, tname)) = prog.resolve_local_or_imported(file_idx, head.as_str()) {
+            let tkey = mono_join_two(tmod.as_str(), tname.as_str());
+            let ack = mono_join_two(tkey.as_str(), tail.as_str());
+            if let Option::Some(loc_ref) = prog.assoc_consts.get(&ack) {
+                let (ifidx, iiid, mi) = *loc_ref;
+                if let Option::Some(iit) = prog.file_arena(ifidx).items.get(iiid) {
+                    if let ItemKind::Impl(imp) = &iit.kind {
+                        if mi < imp.members.len() {
+                            if let ImplMemberKind::AssocConstDef { ty, value, .. } = &imp.members[mi].kind {
+                                return const_decl_word(prog, ifidx, *ty, *value, self_ty_opt, depth);
+                            }
+                        }
+                    }
+                }
+            }
         }
-        if ty_name == "i64" || ty_name == "isize" {
-            return Option::Some(0x8000_0000_0000_0000u64);
+    }
+    let mut segs: Vec<String> = Vec::with_capacity(tp.segs.len());
+    for si in 0usize..tp.segs.len() {
+        segs.push(mono_path_seg_str(src, tp.segs[si].kind));
+    }
+    if let Option::Some((cmod, cname)) = prog.resolve_path_item(file_idx, &segs) {
+        let ck = mono_join_two(cmod.as_str(), cname.as_str());
+        if let Option::Some(loc_ref) = prog.consts.get(&ck) {
+            let (cfidx, ciid) = *loc_ref;
+            if let Option::Some(cit) = prog.file_arena(cfidx).items.get(ciid) {
+                if let ItemKind::Const(citem) = &cit.kind {
+                    return const_decl_word(prog, cfidx, citem.ty, citem.value, Option::None, depth);
+                }
+            }
         }
     }
     Option::None
 }
 
-fn eval_const_expr_depth(
+/// `op` on two words of one type; `None` where the machine traps.
+fn const_binary_word(op: BinOp, a: u64, b: u64, ty: u32) -> Option<ConstWord> {
+    let compares = match op {
+        BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => true,
+        _ => false,
+    };
+    let (w, signed) = const_prim_shape(ty);
+    // Untyped arithmetic wraps in `u64`.
+    let wraps = ty == TY_UNIT;
+    let r = match op {
+        BinOp::Add if wraps => Option::Some(a.wrapping_add(b)),
+        BinOp::Sub if wraps => Option::Some(a.wrapping_sub(b)),
+        BinOp::Mul if wraps => Option::Some(a.wrapping_mul(b)),
+        _ => int_binop(op, a, b, w, signed),
+    };
+    match r {
+        Option::Some(v) => Option::Some(ConstWord { v, ty: if compares { TY_BOOL } else { ty } }),
+        Option::None => Option::None,
+    }
+}
+
+fn eval_const_word(
     prog: &MonoProgram,
     file_idx: usize,
     eid: ExprId,
+    want: u32,
     self_ty_opt: Option<u32>,
     const_subst: &Vec<(String, u64)>,
     depth: u32,
-) -> Option<u64> with Alloc + div {
-    if depth >= 24u32 || file_idx >= prog.files.len() {
+) -> Option<ConstWord> with Alloc + div {
+    if depth >= 48u32 || file_idx >= prog.files.len() {
         return Option::None;
     }
     let src = prog.file_src(file_idx);
@@ -2717,209 +3153,206 @@ fn eval_const_expr_depth(
     let Option::Some(ex) = arena.exprs.get(eid) else {
         return Option::None;
     };
+    let next = depth + 1u32;
     match &ex.kind {
         ExprKind::Lit(lit) => match lit {
-            LitAst::Int { neg, data } => match data.value_u64 {
-                Option::Some(v) => {
-                    if *neg {
-                        Option::Some(0u64.wrapping_sub(v))
-                    } else {
-                        Option::Some(v)
-                    }
-                }
-                Option::None => Option::None,
-            },
-            LitAst::Bool(b) => Option::Some(if *b { 1u64 } else { 0u64 }),
-            LitAst::Char(c) => Option::Some((*c as u32) as u64),
-            LitAst::Byte(b) => Option::Some(*b as u64),
+            LitAst::Int { neg, data } => {
+                let Option::Some(raw) = data.value_u64 else {
+                    return Option::None;
+                };
+                let ty = const_suffix_prim(data.suffix, want);
+                Option::Some(const_word_at(if *neg { 0u64.wrapping_sub(raw) } else { raw }, ty))
+            }
+            LitAst::Bool(b) => Option::Some(ConstWord { v: if *b { 1u64 } else { 0u64 }, ty: TY_BOOL }),
+            LitAst::Char(c) => Option::Some(ConstWord { v: (*c as u32) as u64, ty: TY_CHAR }),
+            LitAst::Byte(b) => Option::Some(ConstWord { v: *b as u64, ty: TY_U8 }),
             _ => Option::None,
         },
-        ExprKind::Path(tp) => {
-            if tp.segs.len() == 0usize {
-                return Option::None;
-            }
-            if tp.segs.len() == 1usize {
-                let nm = mono_path_seg_str(src, tp.segs[0usize].kind);
-                for ci in 0usize..const_subst.len() {
-                    if const_subst[ci].0.as_str() == nm.as_str() {
-                        return Option::Some(const_subst[ci].1);
-                    }
-                }
-                if let Option::Some((cmod, cname)) = prog.resolve_local_or_imported(file_idx, nm.as_str()) {
-                    let ck = mono_join_two(cmod.as_str(), cname.as_str());
-                    if let Option::Some(loc_ref) = prog.consts.get(&ck) {
-                        let (cfidx, ciid) = *loc_ref;
-                        if let Option::Some(cit) = prog.file_arena(cfidx).items.get(ciid) {
-                            if let ItemKind::Const(citem) = &cit.kind {
-                                let empty_c: Vec<(String, u64)> = Vec::new();
-                                return eval_const_expr_depth(
-                                    prog,
-                                    cfidx,
-                                    citem.value,
-                                    Option::None,
-                                    &empty_c,
-                                    depth + 1u32,
-                                );
-                            }
-                        }
-                    }
-                }
-                return Option::None;
-            }
-            if tp.segs.len() == 2usize {
-                let head = mono_path_seg_str(src, tp.segs[0usize].kind);
-                let tail = mono_path_seg_str(src, tp.segs[1usize].kind);
-                if let Option::Some(pv) = prim_assoc_const(head.as_str(), tail.as_str()) {
-                    return Option::Some(pv);
-                }
-                // Type::CONST lookup
-                if let Option::Some((tmod, tname)) = prog.resolve_local_or_imported(file_idx, head.as_str()) {
-                    let tkey = mono_join_two(tmod.as_str(), tname.as_str());
-                    let ack = mono_join_two(tkey.as_str(), tail.as_str());
-                    if let Option::Some(loc_ref) = prog.assoc_consts.get(&ack) {
-                        let (ifidx, iiid, mi) = *loc_ref;
-                        if let Option::Some(iit) = prog.file_arena(ifidx).items.get(iiid) {
-                            if let ItemKind::Impl(imp) = &iit.kind {
-                                if mi < imp.members.len() {
-                                    if let ImplMemberKind::AssocConstDef { value, .. } = &imp.members[mi].kind {
-                                        let empty_c: Vec<(String, u64)> = Vec::new();
-                                        return eval_const_expr_depth(
-                                            prog,
-                                            ifidx,
-                                            *value,
-                                            self_ty_opt,
-                                            &empty_c,
-                                            depth + 1u32,
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            let mut segs: Vec<String> = Vec::with_capacity(tp.segs.len());
-            for si in 0usize..tp.segs.len() {
-                segs.push(mono_path_seg_str(src, tp.segs[si].kind));
-            }
-            if let Option::Some((cmod, cname)) = prog.resolve_path_item(file_idx, &segs) {
-                let ck = mono_join_two(cmod.as_str(), cname.as_str());
-                if let Option::Some(loc_ref) = prog.consts.get(&ck) {
-                    let (cfidx, ciid) = *loc_ref;
-                    if let Option::Some(cit) = prog.file_arena(cfidx).items.get(ciid) {
-                        if let ItemKind::Const(citem) = &cit.kind {
-                            let empty_c: Vec<(String, u64)> = Vec::new();
-                            return eval_const_expr_depth(
-                                prog,
-                                cfidx,
-                                citem.value,
-                                Option::None,
-                                &empty_c,
-                                depth + 1u32,
-                            );
-                        }
-                    }
-                }
-            }
-            Option::None
-        }
+        ExprKind::Path(tp) => const_path_word(prog, file_idx, tp, want, self_ty_opt, const_subst, depth),
         ExprKind::Unary { op, operand } => {
-            let Option::Some(v) =
-                eval_const_expr_depth(prog, file_idx, *operand, self_ty_opt, const_subst, depth + 1u32)
-            else {
+            // `-128i8` is one value: `128i8` alone does not fit.
+            if let UnOp::Neg = op {
+                if let Option::Some(x) = arena.exprs.get(*operand) {
+                    if let ExprKind::Lit(LitAst::Int { neg: false, data }) = &x.kind {
+                        let Option::Some(raw) = data.value_u64 else {
+                            return Option::None;
+                        };
+                        let ty = const_suffix_prim(data.suffix, want);
+                        return Option::Some(const_word_at(0u64.wrapping_sub(raw), ty));
+                    }
+                }
+            }
+            let Option::Some(x) = eval_const_word(prog, file_idx, *operand, want, self_ty_opt, const_subst, next) else {
                 return Option::None;
             };
+            let (w, signed) = const_prim_shape(x.ty);
             match op {
-                UnOp::Neg => Option::Some(0u64.wrapping_sub(v)),
-                UnOp::Not => Option::Some(!v),
+                UnOp::Neg => if x.ty == TY_UNIT {
+                    Option::Some(ConstWord { v: 0u64.wrapping_sub(x.v), ty: x.ty })
+                } else {
+                    match int_neg(x.v, w, signed) {
+                        Option::Some(v) => Option::Some(ConstWord { v, ty: x.ty }),
+                        Option::None => Option::None,
+                    }
+                },
+                UnOp::Not => if x.ty == TY_BOOL {
+                    Option::Some(ConstWord { v: 1u64 - (x.v & 1u64), ty: TY_BOOL })
+                } else {
+                    Option::Some(ConstWord { v: int_not(x.v, w, signed), ty: x.ty })
+                },
                 _ => Option::None,
             }
         }
         ExprKind::Binary { op, lhs, rhs } => {
-            let Option::Some(l) =
-                eval_const_expr_depth(prog, file_idx, *lhs, self_ty_opt, const_subst, depth + 1u32)
-            else {
-                return Option::None;
+            let outer = match op {
+                BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::And | BinOp::Or => TY_UNIT,
+                _ => want,
             };
-            let Option::Some(r) =
-                eval_const_expr_depth(prog, file_idx, *rhs, self_ty_opt, const_subst, depth + 1u32)
-            else {
-                return Option::None;
-            };
-            match op {
-                BinOp::Add => Option::Some(l.wrapping_add(r)),
-                BinOp::Sub => Option::Some(l.wrapping_sub(r)),
-                BinOp::Mul => Option::Some(l.wrapping_mul(r)),
-                BinOp::Div => {
-                    if r == 0u64 {
-                        Option::None
-                    } else {
-                        Option::Some(l / r)
-                    }
+            let mut a = eval_const_word(prog, file_idx, *lhs, outer, self_ty_opt, const_subst, next);
+            if let BinOp::And | BinOp::Or = op {
+                let Option::Some(x) = a else {
+                    return Option::None;
+                };
+                let decides = match op { BinOp::Or => 1u64, _ => 0u64 };
+                if x.v == decides {
+                    return Option::Some(x);
                 }
-                BinOp::Rem => {
-                    if r == 0u64 {
-                        Option::None
-                    } else {
-                        Option::Some(l % r)
-                    }
-                }
-                BinOp::Shl => Option::Some(l.wrapping_shl(u32::truncate(r & 63u64))),
-                BinOp::Shr => Option::Some(l.wrapping_shr(u32::truncate(r & 63u64))),
-                BinOp::BitAnd => Option::Some(l & r),
-                BinOp::BitOr => Option::Some(l | r),
-                BinOp::BitXor => Option::Some(l ^ r),
-                BinOp::Eq => Option::Some(if l == r { 1u64 } else { 0u64 }),
-                BinOp::Ne => Option::Some(if l != r { 1u64 } else { 0u64 }),
-                BinOp::Lt => Option::Some(if l < r { 1u64 } else { 0u64 }),
-                BinOp::Le => Option::Some(if l <= r { 1u64 } else { 0u64 }),
-                BinOp::Gt => Option::Some(if l > r { 1u64 } else { 0u64 }),
-                BinOp::Ge => Option::Some(if l >= r { 1u64 } else { 0u64 }),
-                BinOp::And => Option::Some(if l != 0u64 && r != 0u64 { 1u64 } else { 0u64 }),
-                BinOp::Or => Option::Some(if l != 0u64 || r != 0u64 { 1u64 } else { 0u64 }),
-                _ => Option::None,
+                return eval_const_word(prog, file_idx, *rhs, TY_UNIT, self_ty_opt, const_subst, next);
             }
+            if let BinOp::Shl | BinOp::Shr = op {
+                let Option::Some(x) = a else {
+                    return Option::None;
+                };
+                let Option::Some(n) = eval_const_word(prog, file_idx, *rhs, TY_U32, self_ty_opt, const_subst, next) else {
+                    return Option::None;
+                };
+                return const_binary_word(*op, x.v, n.v, x.ty);
+            }
+            let mut b = eval_const_word(prog, file_idx, *rhs, outer, self_ty_opt, const_subst, next);
+            // An untyped operand takes its partner's type.
+            let aty = match &a { Option::Some(x) => x.ty, Option::None => TY_UNIT };
+            let bty = match &b { Option::Some(x) => x.ty, Option::None => TY_UNIT };
+            if aty == TY_UNIT && bty != TY_UNIT {
+                a = eval_const_word(prog, file_idx, *lhs, bty, self_ty_opt, const_subst, next);
+            } else if bty == TY_UNIT && aty != TY_UNIT {
+                b = eval_const_word(prog, file_idx, *rhs, aty, self_ty_opt, const_subst, next);
+            }
+            let Option::Some(x) = a else {
+                return Option::None;
+            };
+            let Option::Some(y) = b else {
+                return Option::None;
+            };
+            const_binary_word(*op, x.v, y.v, if x.ty != TY_UNIT { x.ty } else { y.ty })
         }
         ExprKind::Cast { expr, target } => {
-            let Option::Some(v) =
-                eval_const_expr_depth(prog, file_idx, *expr, self_ty_opt, const_subst, depth + 1u32)
-            else {
+            let Option::Some(x) = eval_const_word(prog, file_idx, *expr, TY_UNIT, self_ty_opt, const_subst, next) else {
                 return Option::None;
             };
-            if target.segs.len() > 0usize {
-                let tn = mono_path_seg_str(src, target.segs[target.segs.len() - 1usize]);
-                if tn.as_str() == "u8" {
-                    return Option::Some(v & 0xffu64);
-                }
-                if tn.as_str() == "u16" {
-                    return Option::Some(v & 0xffffu64);
-                }
-                if tn.as_str() == "u32" {
-                    return Option::Some(v & 0xffff_ffffu64);
-                }
+            if target.segs.len() == 0usize {
+                return Option::Some(x);
             }
-            Option::Some(v)
+            let mut segs: Vec<String> = Vec::with_capacity(target.segs.len());
+            for i in 0usize..target.segs.len() {
+                segs.push(mono_path_seg_str(src, target.segs[i]));
+            }
+            let to = const_path_prim(prog, file_idx, &segs, 0u32);
+            if const_is_int(to) {
+                Option::Some(const_word_at(x.v, to))
+            } else if to == TY_CHAR && x.ty == TY_U8 {
+                Option::Some(ConstWord { v: x.v, ty: TY_CHAR })
+            } else {
+                // A cast to another type is left to the code, which refuses what it cannot do.
+                Option::None
+            }
+        }
+        ExprKind::Call { callee, args } => {
+            if args.len() != 1usize {
+                return Option::None;
+            }
+            let Option::Some(f) = arena.exprs.get(*callee) else {
+                return Option::None;
+            };
+            let ExprKind::Path(tp) = &f.kind else {
+                return Option::None;
+            };
+            if tp.segs.len() != 2usize {
+                return Option::None;
+            }
+            let head = mono_path_seg_str(src, tp.segs[0usize].kind);
+            let name = mono_path_seg_str(src, tp.segs[1usize].kind);
+            let to = const_name_prim(prog, file_idx, head.as_str());
+            let truncates = name.as_str() == "truncate";
+            if !const_is_int(to) || !(truncates || name.as_str() == "narrow" || name.as_str() == "widen") {
+                return Option::None;
+            }
+            let Option::Some(x) = eval_const_word(prog, file_idx, args[0usize].expr, TY_UNIT, self_ty_opt, const_subst, next) else {
+                return Option::None;
+            };
+            let (_, from_signed) = const_prim_shape(x.ty);
+            let (w, signed) = const_prim_shape(to);
+            if truncates || int_fits(x.v, from_signed, w, signed) {
+                Option::Some(const_word_at(x.v, to))
+            } else {
+                Option::None
+            }
+        }
+        ExprKind::MethodCall { receiver, method, args, .. } => {
+            let name = mono_span_ident(src, *method);
+            let Option::Some(takes) = int_method_takes_arg(name.as_str()) else {
+                return Option::None;
+            };
+            if args.len() != (if takes { 1usize } else { 0usize }) {
+                return Option::None;
+            }
+            let sign_cast = name.as_str() == "cast_signed" || name.as_str() == "cast_unsigned";
+            let outer = if sign_cast { TY_UNIT } else { want };
+            let Option::Some(x) = eval_const_word(prog, file_idx, *receiver, outer, self_ty_opt, const_subst, next) else {
+                return Option::None;
+            };
+            if !const_is_int(x.ty) {
+                return Option::None;
+            }
+            let mut b = 0u64;
+            if takes {
+                let at = if name.as_str() == "wrapping_shl" || name.as_str() == "wrapping_shr" { TY_U32 } else { x.ty };
+                let Option::Some(y) = eval_const_word(prog, file_idx, args[0usize].expr, at, self_ty_opt, const_subst, next) else {
+                    return Option::None;
+                };
+                b = y.v;
+            }
+            let (w, signed) = const_prim_shape(x.ty);
+            let Option::Some((v, _)) = int_method(name.as_str(), x.v, b, w, signed) else {
+                return Option::None;
+            };
+            // `u8..usize` and `i8..isize` are numbered in the same order.
+            let ty = if !sign_cast {
+                x.ty
+            } else if signed {
+                x.ty - (TY_I8 - TY_U8)
+            } else {
+                x.ty + (TY_I8 - TY_U8)
+            };
+            Option::Some(ConstWord { v, ty })
         }
         ExprKind::Block(bid) => {
-            if let Option::Some(blk) = arena.blocks.get(*bid) {
-                if let Option::Some(tail_eid) = blk.tail {
-                    return eval_const_expr_depth(
-                        prog,
-                        file_idx,
-                        tail_eid,
-                        self_ty_opt,
-                        const_subst,
-                        depth + 1u32,
-                    );
-                }
+            let Option::Some(blk) = arena.blocks.get(*bid) else {
+                return Option::None;
+            };
+            let Option::Some(tail_eid) = blk.tail else {
+                return Option::None;
+            };
+            if blk.stmts.len() != 0u32 {
+                return Option::None;
             }
-            Option::None
+            eval_const_word(prog, file_idx, tail_eid, want, self_ty_opt, const_subst, next)
         }
+        ExprKind::Labeled { body, .. } => eval_const_word(prog, file_idx, *body, want, self_ty_opt, const_subst, next),
         _ => Option::None,
     }
 }
 
-/// Evaluates a compile-time constant expression to a `u64` value when possible.
+/// Evaluates a compile-time constant expression to its word, as the machine computes it.
 pub fn eval_const_expr(
     prog: &MonoProgram,
     file_idx: usize,
@@ -2927,7 +3360,30 @@ pub fn eval_const_expr(
     self_ty_opt: Option<u32>,
     const_subst: &Vec<(String, u64)>,
 ) -> Option<u64> with Alloc + div {
-    eval_const_expr_depth(prog, file_idx, eid, self_ty_opt, const_subst, 0u32)
+    eval_const_expr_at(prog, file_idx, eid, TY_UNIT, self_ty_opt, const_subst)
+}
+
+/// `eval_const_expr` for an expression the context types as the primitive `want`.
+pub fn eval_const_expr_at(
+    prog: &MonoProgram,
+    file_idx: usize,
+    eid: ExprId,
+    want: u32,
+    self_ty_opt: Option<u32>,
+    const_subst: &Vec<(String, u64)>,
+) -> Option<u64> with Alloc + div {
+    match eval_const_word(prog, file_idx, eid, want, self_ty_opt, const_subst, 0u32) {
+        Option::Some(w) => Option::Some(w.v),
+        Option::None => Option::None,
+    }
+}
+
+/// The value of the const item `c` of file `file_idx`, at its declared type.
+pub fn eval_const_item_value(prog: &MonoProgram, file_idx: usize, c: &ConstItem) -> Option<u64> with Alloc + div {
+    match const_decl_word(prog, file_idx, c.ty, c.value, Option::None, 0u32) {
+        Option::Some(w) => Option::Some(w.v),
+        Option::None => Option::None,
+    }
 }
 
 // ---- `TypeAst` -> Concrete `MonoTyId` Resolution (`resolve_type_ast`) -------------------------------
@@ -3279,9 +3735,11 @@ fn resolve_type_ast_depth(
                 const_subst,
                 depth + 1u32,
             );
-            let n = match eval_const_expr(prog, file_idx, *count_eid, self_ty_opt, const_subst) {
+            // A length with no value here (an unbound const parameter in a hint, or a form the
+            // evaluator lacks) is refused if such a type is ever laid out.
+            let n = match eval_const_expr_at(prog, file_idx, *count_eid, TY_USIZE, self_ty_opt, const_subst) {
                 Option::Some(v) => v,
-                Option::None => 0u64,
+                Option::None => MONO_UNKNOWN_LEN,
             };
             arena.intern(MonoTy::Array(e, n))
         }
@@ -3455,7 +3913,7 @@ fn resolve_type_ast_depth(
             for si in 0usize..path.segs.len() {
                 segs.push(mono_path_seg_str(src, path.segs[si].kind));
             }
-            if let Option::Some((dmod, dname)) = prog.resolve_path_item(file_idx, &segs) {
+            if let Option::Some((dmod, dname)) = prog.resolve_path_item_under(ty_subst, file_idx, &segs) {
                 return resolve_named_def_with_args(
                     prog,
                     arena,
@@ -3799,13 +4257,16 @@ pub struct MonoWorklist {
     pub queue: Vec<usize>,
     pub queue_head: usize,
     pub next_fid: u64,
+    /// The first method use that could mean more than one `impl` member; a back end that finds it
+    /// set refuses the program.
+    pub ambiguous: String,
 }
 
 impl Drop for MonoWorklist {
     effect E = Alloc;
     fn drop(self) with Alloc {
-        let MonoWorklist { tys, insts, inst_map, queue, queue_head: _, next_fid: _ } = self;
-        let _ = (tys, insts, inst_map, queue);
+        let MonoWorklist { tys, insts, inst_map, queue, queue_head: _, next_fid: _, ambiguous } = self;
+        let _ = (tys, insts, inst_map, queue, ambiguous);
     }
 }
 
@@ -3889,6 +4350,7 @@ impl MonoWorklist {
             queue: Vec::with_capacity(256usize),
             queue_head: 0usize,
             next_fid: 1u64,
+            ambiguous: String::new(),
         }
     }
 
@@ -4473,7 +4935,7 @@ impl MonoWorklist {
         for i in 0usize..prefix_len {
             segs.push(mono_path_seg_str(src, path.segs[i].kind));
         }
-        if let Option::Some((dmod, dname)) = prog.resolve_path_item(file_idx, &segs) {
+        if let Option::Some((dmod, dname)) = prog.resolve_path_item_under(ty_subst, file_idx, &segs) {
             let fk = mono_join_two(dmod.as_str(), dname.as_str());
             if prog.structs.contains_key(&fk)
                 || prog.enums.contains_key(&fk)
@@ -4763,7 +5225,7 @@ impl MonoWorklist {
         };
         let src = prog.file_src(fidx);
         match &ty.kind {
-            TypeKind::Path(tp) => {
+            TypeKind::Path { path: tp, .. } => {
                 if tp.segs.len() == 1usize && tp.segs[0usize].args.is_none() {
                     let nm = mono_path_seg_str(src, tp.segs[0usize].kind);
                     for gi in 0usize..generics.len() {
@@ -4938,13 +5400,14 @@ impl MonoWorklist {
         caller_file_idx: usize,
         path: &TypePathAst,
         arity: usize,
+        caller_ty_subst: &Vec<(String, u32)>,
     ) -> Vec<Option<u32>> with Alloc + div {
         let src = prog.file_src(caller_file_idx);
         let mut segs: Vec<String> = Vec::with_capacity(path.segs.len());
         for i in 0usize..path.segs.len() {
             segs.push(mono_path_seg_str(src, path.segs[i].kind));
         }
-        let Option::Some((rmod, rname)) = prog.resolve_path_item(caller_file_idx, &segs) else {
+        let Option::Some((rmod, rname)) = prog.resolve_path_item_under(caller_ty_subst, caller_file_idx, &segs) else {
             return Vec::new();
         };
         let fk = mono_join_two(rmod.as_str(), rname.as_str());
@@ -4987,6 +5450,153 @@ impl MonoWorklist {
             }
         }
         cands[0usize]
+    }
+
+    /// Whether the `impl` of candidate `c` is for `self_ty` itself, not for another instance of the
+    /// same type constructor.
+    fn impl_is_for(&mut self, prog: &MonoProgram, c: (usize, ItemId, usize), self_ty: u32) -> bool
+        with Alloc + div
+    {
+        let (fidx, iid, _) = c;
+        let Option::Some(it) = prog.file_arena(fidx).items.get(iid) else {
+            return false;
+        };
+        let ItemKind::Impl(imp) = &it.kind else {
+            return false;
+        };
+        let mut isub: Vec<(String, u32)> = Vec::new();
+        let mut csub: Vec<(String, u64)> = Vec::new();
+        bind_impl_generics_into(prog, &self.tys, fidx, imp, self_ty, &mut isub, &mut csub);
+        resolve_type_ast(prog, &mut self.tys, fidx, imp.self_ty, Option::None, &isub, &csub) == self_ty
+    }
+
+    fn impl_takes(&self, prog: &MonoProgram, c: (usize, ItemId, usize), arity: usize) -> bool {
+        let (fidx, iid, mi) = c;
+        if let Option::Some(it) = prog.file_arena(fidx).items.get(iid) {
+            if let ItemKind::Impl(imp) = &it.kind {
+                if mi < imp.members.len() {
+                    if let ImplMemberKind::Fn(f) = &imp.members[mi].kind {
+                        return count_non_ghost_params(f) == arity;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    fn note_ambiguous(&mut self, key: &str) with Alloc {
+        if self.ambiguous.is_empty() {
+            let mut msg = String::from_str("a method name that several `impl`s share cannot be resolved here: `");
+            msg.push_str(key);
+            msg.push_str("`; rename one");
+            self.ambiguous = msg;
+        }
+    }
+
+    /// Whether candidate `c`'s parameters have exactly the types `arg_tys` when it is for `self_ty`.
+    fn impl_params_are(
+        &mut self,
+        prog: &MonoProgram,
+        c: (usize, ItemId, usize),
+        self_ty: u32,
+        arg_tys: &Vec<u32>,
+    ) -> bool with Alloc + div {
+        let (fidx, iid, mi) = c;
+        let Option::Some(it) = prog.file_arena(fidx).items.get(iid) else {
+            return false;
+        };
+        let ItemKind::Impl(imp) = &it.kind else {
+            return false;
+        };
+        if mi >= imp.members.len() {
+            return false;
+        }
+        let ImplMemberKind::Fn(f) = &imp.members[mi].kind else {
+            return false;
+        };
+        let mut isub: Vec<(String, u32)> = Vec::new();
+        let mut csub: Vec<(String, u64)> = Vec::new();
+        bind_impl_generics_into(prog, &self.tys, fidx, imp, self_ty, &mut isub, &mut csub);
+        let mut n = 0usize;
+        for i in 0usize..f.params.params.len() {
+            if f.params.params[i].is_ghost {
+                continue;
+            }
+            if n >= arg_tys.len() {
+                return false;
+            }
+            let pt = f.params.params[i].ty;
+            if resolve_type_ast(prog, &mut self.tys, fidx, pt, Option::Some(self_ty), &isub, &csub) != arg_tys[n] {
+                return false;
+            }
+            n += 1usize;
+        }
+        n == arg_tys.len()
+    }
+
+    /// The member `self_ty.method(..)` or `SelfTy::method(..)` means. The tables are keyed by the
+    /// type's constructor alone, so when several `impl` members share a name, inherent ones shadow
+    /// trait ones and the `impl` must be for `self_ty` itself. Several left (two traits, two
+    /// instances of one trait) are told apart by the argument types; when those do not, or none is
+    /// left, it is recorded in `ambiguous`.
+    fn choose_impl(
+        &mut self,
+        prog: &MonoProgram,
+        self_ty: u32,
+        method: &str,
+        arg_tys: &Vec<u32>,
+        by_arity: bool,
+    ) -> Option<(usize, ItemId, usize)> with Alloc + div {
+        let mk = mono_join_two(self.tys.type_key(self_ty).as_str(), method);
+        let mut cands: Vec<(usize, ItemId, usize)> = Vec::new();
+        let mut inherent = 0usize;
+        if let Option::Some(c) = prog.inherent_methods.get(&mk) {
+            for i in 0usize..c.len() {
+                cands.push(c[i]);
+            }
+            inherent = c.len();
+        }
+        if let Option::Some(c) = prog.trait_methods.get(&mk) {
+            for i in 0usize..c.len() {
+                cands.push(c[i]);
+            }
+        }
+        if cands.len() == 0usize {
+            return Option::None;
+        }
+        if cands.len() == 1usize {
+            return Option::Some(cands[0usize]);
+        }
+        let mut left: Vec<(usize, ItemId, usize)> = Vec::new();
+        let mut own = false;
+        for i in 0usize..cands.len() {
+            if by_arity && !self.impl_takes(prog, cands[i], arg_tys.len()) {
+                continue;
+            }
+            if !self.impl_is_for(prog, cands[i], self_ty) {
+                continue;
+            }
+            if i < inherent {
+                own = true;
+                left.push(cands[i]);
+            } else if !own {
+                left.push(cands[i]);
+            }
+        }
+        if left.len() == 1usize {
+            return Option::Some(left[0usize]);
+        }
+        let mut typed: Vec<(usize, ItemId, usize)> = Vec::new();
+        for i in 0usize..left.len() {
+            if self.impl_params_are(prog, left[i], self_ty, arg_tys) {
+                typed.push(left[i]);
+            }
+        }
+        if typed.len() == 1usize {
+            return Option::Some(typed[0usize]);
+        }
+        self.note_ambiguous(mk.as_str());
+        Option::Some(if left.len() > 0usize { left[0usize] } else { cands[0usize] })
     }
 
     fn instantiate_impl_member(
@@ -5113,54 +5723,26 @@ impl MonoWorklist {
             decreases 5u32 - derefs
         {
             let tkey = self.tys.type_key(cur);
-            let mk = mono_join_two(tkey.as_str(), method_name);
 
-            // 1. Inherent methods
-            if let Option::Some(cands) = prog.inherent_methods.get(&mk) {
-                if cands.len() > 0usize {
-                    let chosen = self.pick_impl_candidate(prog, cands, arg_tys.len(), true);
-                    let (inst_idx, auto_ref) = self.instantiate_impl_member(
-                        prog,
-                        caller_file_idx,
-                        chosen,
-                        cur,
-                        turbofish,
-                        caller_self_ty,
-                        caller_ty_subst,
-                        caller_const_subst,
-                        arg_tys,
-                        true,
-                    );
-                    return Option::Some(ResolvedMethod {
-                        inst_idx,
-                        deref_steps: derefs,
-                        auto_ref,
-                    });
-                }
-            }
-
-            // 2. Explicit trait methods on this type
-            if let Option::Some(cands) = prog.trait_methods.get(&mk) {
-                if cands.len() > 0usize {
-                    let chosen = self.pick_impl_candidate(prog, cands, arg_tys.len(), true);
-                    let (inst_idx, auto_ref) = self.instantiate_impl_member(
-                        prog,
-                        caller_file_idx,
-                        chosen,
-                        cur,
-                        turbofish,
-                        caller_self_ty,
-                        caller_ty_subst,
-                        caller_const_subst,
-                        arg_tys,
-                        true,
-                    );
-                    return Option::Some(ResolvedMethod {
-                        inst_idx,
-                        deref_steps: derefs,
-                        auto_ref,
-                    });
-                }
+            // 1. Inherent methods, then 2. explicit trait methods on this type
+            if let Option::Some(chosen) = self.choose_impl(prog, cur, method_name, arg_tys, true) {
+                let (inst_idx, auto_ref) = self.instantiate_impl_member(
+                    prog,
+                    caller_file_idx,
+                    chosen,
+                    cur,
+                    turbofish,
+                    caller_self_ty,
+                    caller_ty_subst,
+                    caller_const_subst,
+                    arg_tys,
+                    true,
+                );
+                return Option::Some(ResolvedMethod {
+                    inst_idx,
+                    deref_steps: derefs,
+                    auto_ref,
+                });
             }
 
             // 3. `#[derive(Eq, Clone, Copy, Hash, Ord)]` synthesis
@@ -5199,13 +5781,19 @@ impl MonoWorklist {
                 };
                 let has_explicit_copy = prog.trait_methods.contains_key(&mono_join_three("Copy", tkey.as_str(), "copy"));
                 let attrs = prog.type_item_attrs(tkey.as_str());
+                // The derived `hash` is written against `FxHasher`'s one-word state.
+                let other_hasher = arg_tys.len() > 0usize
+                    && match self.tys.get(arg_tys[0usize]) {
+                        MonoTy::Struct { name, .. } => name.as_str() != "FxHasher",
+                        _ => false,
+                    };
                 let has_d = (is_tuple_or_arr
                     && (dk == DERIVE_KIND_EQ || dk == DERIVE_KIND_CLONE || dk == DERIVE_KIND_COPY || dk == DERIVE_KIND_ORD))
                     || (is_fieldless_enum && (dk == DERIVE_KIND_CLONE || dk == DERIVE_KIND_COPY || dk == DERIVE_KIND_EQ || dk == DERIVE_KIND_ORD))
                     || (dk == DERIVE_KIND_EQ && attrs.derive_eq)
                     || (dk == DERIVE_KIND_CLONE && (attrs.derive_clone || attrs.derive_copy || has_explicit_copy))
                     || (dk == DERIVE_KIND_COPY && attrs.derive_copy)
-                    || (dk == DERIVE_KIND_HASH && attrs.derive_hash)
+                    || (dk == DERIVE_KIND_HASH && attrs.derive_hash && !other_hasher)
                     || (dk == DERIVE_KIND_ORD && attrs.derive_ord);
                 if has_d {
                     let inst_idx = self.ensure_derived_fn(prog, cur, dk);
@@ -5230,6 +5818,41 @@ impl MonoWorklist {
         Option::None
     }
 
+    /// `method` of an `impl {trait_name} for` the type itself: what operators and derives bind, so,
+    /// unlike method syntax, an inherent method of the same name does not shadow it.
+    pub fn resolve_trait_impl(
+        &mut self,
+        prog: &MonoProgram,
+        self_ty: u32,
+        trait_name: &str,
+        method: &str,
+        arg_tys: &Vec<u32>,
+    ) -> Option<usize> with Alloc + div {
+        let k = mono_join_three(trait_name, self.tys.type_key(self_ty).as_str(), method);
+        let Option::Some(cands) = prog.trait_methods.get(&k) else {
+            return Option::None;
+        };
+        let mut chosen = self.pick_impl_candidate(prog, cands, arg_tys.len(), true);
+        if cands.len() > 1usize {
+            let mut own = 0usize;
+            for i in 0usize..cands.len() {
+                if self.impl_takes(prog, cands[i], arg_tys.len()) && self.impl_is_for(prog, cands[i], self_ty) {
+                    own += 1usize;
+                    chosen = cands[i];
+                }
+            }
+            if own != 1usize {
+                self.note_ambiguous(k.as_str());
+            }
+        }
+        let empty_t: Vec<(String, u32)> = Vec::new();
+        let empty_c: Vec<(String, u64)> = Vec::new();
+        let (inst_idx, _) = self.instantiate_impl_member(
+            prog, 0usize, chosen, self_ty, &Option::None, Option::None, &empty_t, &empty_c, arg_tys, true,
+        );
+        Option::Some(inst_idx)
+    }
+
     /// Resolves an associated function `SelfTy::fn_name(args)` when `concrete_self` is known
     /// (e.g. `let mut v: Vec<u32> = Vec::new();` where `concrete_self` comes from expected type).
     pub fn resolve_assoc_fn(
@@ -5245,42 +5868,20 @@ impl MonoWorklist {
         arg_tys: &Vec<u32>,
     ) -> Option<usize> with Alloc + div {
         let tkey = self.tys.type_key(concrete_self);
-        let mk = mono_join_two(tkey.as_str(), fn_name);
-        if let Option::Some(cands) = prog.inherent_methods.get(&mk) {
-            if cands.len() > 0usize {
-                let chosen = self.pick_impl_candidate(prog, cands, arg_tys.len(), false);
-                let (inst_idx, _) = self.instantiate_impl_member(
-                    prog,
-                    caller_file_idx,
-                    chosen,
-                    concrete_self,
-                    turbofish,
-                    caller_self_ty,
-                    caller_ty_subst,
-                    caller_const_subst,
-                    arg_tys,
-                    false,
-                );
-                return Option::Some(inst_idx);
-            }
-        }
-        if let Option::Some(cands) = prog.trait_methods.get(&mk) {
-            if cands.len() > 0usize {
-                let chosen = self.pick_impl_candidate(prog, cands, arg_tys.len(), false);
-                let (inst_idx, _) = self.instantiate_impl_member(
-                    prog,
-                    caller_file_idx,
-                    chosen,
-                    concrete_self,
-                    turbofish,
-                    caller_self_ty,
-                    caller_ty_subst,
-                    caller_const_subst,
-                    arg_tys,
-                    false,
-                );
-                return Option::Some(inst_idx);
-            }
+        if let Option::Some(chosen) = self.choose_impl(prog, concrete_self, fn_name, arg_tys, false) {
+            let (inst_idx, _) = self.instantiate_impl_member(
+                prog,
+                caller_file_idx,
+                chosen,
+                concrete_self,
+                turbofish,
+                caller_self_ty,
+                caller_ty_subst,
+                caller_const_subst,
+                arg_tys,
+                false,
+            );
+            return Option::Some(inst_idx);
         }
         if fn_name == "default" && arg_tys.len() == 0usize {
             let is_tuple_or_arr = match self.tys.get(concrete_self) {
@@ -5527,7 +6128,7 @@ impl MonoWorklist {
         for i in 0usize..path.segs.len() {
             segs.push(mono_path_seg_str(src, path.segs[i].kind));
         }
-        if let Option::Some((dmod, dname)) = prog.resolve_path_item(caller_file_idx, &segs) {
+        if let Option::Some((dmod, dname)) = prog.resolve_path_item_under(caller_ty_subst, caller_file_idx, &segs) {
             let fk = mono_join_two(dmod.as_str(), dname.as_str());
             if let Option::Some(loc_ref) = prog.fns.get(&fk) {
                 let (dfidx, diid) = *loc_ref;

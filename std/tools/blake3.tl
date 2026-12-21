@@ -4,6 +4,8 @@
 //! certificate keys, and object/image hashes with zero `#[ffi]` or
 //! `#[syscall]` dependencies. All trait impls are written by hand without `#[derive]`.
 
+use crate::alloc::alloc::Alloc;
+use crate::alloc::string::String;
 use crate::clone::Clone;
 use crate::cmp::View;
 use crate::default::Default;
@@ -275,6 +277,17 @@ impl Digest {
             let _ = buf.push_char(lo);
         }
         buf
+    }
+
+    /// `to_hex_buf` on the heap: the C back end has no layout for const-generic structs.
+    pub fn to_hex_string(&self) -> String with Alloc {
+        let mut s = String::with_capacity(64usize);
+        for i in 0usize..OUT_LEN {
+            let b = self.bytes[i];
+            s.push(hex_nibble_char((b >> 4u32) & 0x0fu8));
+            s.push(hex_nibble_char(b & 0x0fu8));
+        }
+        s
     }
 
     /// Parses a 64-character ASCII hexadecimal digest string (lowercase or uppercase).

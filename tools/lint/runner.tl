@@ -1591,7 +1591,7 @@ pub fn format_lint_report_text(rep: &LintRunReport) -> (text: String) with Alloc
         out.push('\n');
         if let Option::Some(sp) = d.span {
             out.push_str("  --> ");
-            let hex = sp.file.to_hex_buf();
+            let hex = sp.file.to_hex_string();
             out.push_str(hex.as_str().sub_slice(0usize, 12usize));
             out.push(':');
             let _ = Display::fmt(&sp.line, &mut out);

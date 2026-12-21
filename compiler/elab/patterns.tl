@@ -12,7 +12,7 @@
 //!   `[prefix.., rest, ..suffix]`.
 //! - Shares arm join blocks across `Or`-pattern alternatives so arm bodies are never duplicated.
 
-use crate::core_build::{BlockEnv, BlockId, CoreFunBuilder, CoreOpndX, LocalSlot};
+use crate::core_build::{bound_value, BlockEnv, BlockId, CoreFunBuilder, CoreOpndX, LocalSlot};
 use crate::resolve_ops::{hir_type_to_operand_ty, resolve_hir_binop, resolve_hir_unop, tag_structural_op};
 use compiler::front::hir::{
     HirArena, HirBinOp, HirExprId, HirExprKind, HirItemId, HirItemKind, HirLocalId, HirMatchArm,
@@ -1743,7 +1743,8 @@ fn bind_pat_bindings(
         }
         let val = emit_pat_occurrence(builder, scrutinee, &b.occ, span);
         let is_lin = builder_ty_is_linear(builder, b.occ.ty);
-        builder.env.bind(b.local, val, b.occ.ty, is_lin, false);
+        let (val, ty) = bound_value(hir, builder, b.local, val, b.occ.ty, span);
+        builder.env.bind(b.local, val, ty, is_lin, false);
     }
 }
 
@@ -2031,7 +2032,8 @@ fn emit_irrefutable_pat_rec(
                 Option::None => is_lin,
             };
             if !(*is_ghost && !loc_lin) {
-                builder.env.bind(*local, val.clone(), val_ty, is_lin || loc_lin, false);
+                let (bound, bound_ty) = bound_value(hir, builder, *local, val.clone(), val_ty, pat.span.copy());
+                builder.env.bind(*local, bound, bound_ty, is_lin || loc_lin, false);
             }
             match *subpat {
                 Option::Some(sub) => {
@@ -2126,7 +2128,7 @@ fn emit_irrefutable_pat_rec(
         }
         HirPatKind::LitInt { .. }
         | HirPatKind::LitBool(_)
-        | HirPatKind::LitChar(_)
+        | HirPatKind::LitChar(_) | HirPatKind::Range { .. }
         | HirPatKind::Slice { .. } => {
             report_pat_diag(
                 "refutable-pattern",

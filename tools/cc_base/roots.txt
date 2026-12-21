@@ -1,0 +1,59 @@
+# Roots of the base of the proven compiler (compiler/proved): `MODULE CONSTANT` per line. The
+# base holds the closure of these over the pinned Init base.
+
+# the statement
+machine.lean.X64.CcStatement X64.Cc.Correct
+
+# what the compiler's contracts name
+machine.lean.X64.CcProof X64.Cc.Body
+machine.lean.X64.CcProof X64.Cc.OpStep
+machine.lean.X64.CcProof X64.Cc.Body.nil
+machine.lean.X64.CcProof X64.Cc.Body.step
+machine.lean.X64.CcProof X64.Cc.Correct.of_body
+machine.lean.X64.CcProof X64.Cc.OpStep.const
+machine.lean.X64.CcProof X64.Cc.OpStep.param0
+machine.lean.X64.CcProof X64.Cc.OpStep.param1
+machine.lean.X64.CcProof X64.Cc.OpStep.param2
+machine.lean.X64.CcProof X64.Cc.OpStep.param3
+machine.lean.X64.CcProof X64.Cc.OpStep.param4
+machine.lean.X64.CcProof X64.Cc.OpStep.param5
+machine.lean.X64.CcProof X64.Cc.OpStep.add
+machine.lean.X64.CcProof X64.Cc.OpStep.sub
+machine.lean.X64.CcProof X64.Cc.OpStep.lt
+machine.lean.X64.CcProof X64.Cc.OpStep.le
+machine.lean.X64.CcProof X64.Cc.OpStep.gt
+machine.lean.X64.CcProof X64.Cc.OpStep.ge
+machine.lean.X64.CcProof X64.Cc.OpStep.eq
+machine.lean.X64.CcProof X64.Cc.OpStep.ne
+machine.lean.X64.CcProof X64.Cc.OpStep.ite
+machine.lean.X64.CcProof X64.Cc.OpStep.else_
+machine.lean.X64.CcProof X64.Cc.OpStep.fi
+machine.lean.X64.CcProof X64.Cc.OpStep.second
+machine.lean.X64.CcProof X64.Cc.OpStep.var
+machine.lean.X64.CcProof X64.Cc.OpStep.setup
+machine.lean.X64.CcProof X64.Cc.EnterTail
+machine.lean.X64.CcProof X64.Cc.EnterTail.of
+machine.lean.X64.CcProof X64.Cc.OpStep.enter
+machine.lean.X64.CcProof X64.Cc.OpStep.next
+machine.lean.X64.CcProof X64.Cc.OpStep.close
+machine.lean.X64.CcProof X64.Cc.OpStep.get
+machine.lean.X64.CcProof X64.Cc.OpStep.wadd
+
+# M1: `sum_u32_widened` compiled returns `SumSpec.sumList`, and two claims that must fail
+machine.lean.X64.CcSumStatement X64.Cc.SumProgram
+machine.lean.X64.CcSumStatement X64.Cc.SumsU32
+machine.lean.X64.CcProof X64.Cc.Correct.sums_u32
+machine.lean.X64.CcProof X64.Cc.not_sums_tail
+machine.lean.X64.CcProof X64.Cc.trapping_sum_not
+
+# the statement is not vacuous: calls exist, programs exist, and it can fail
+machine.lean.X64.CcProof X64.Cc.atEntry_entryState
+machine.lean.X64.CcProof X64.Cc.encodes_total
+machine.lean.X64.CcProof X64.Cc.not_correct_ret
+machine.lean.X64.CcProof X64.Cc.Correct.without_slice
+machine.lean.X64.CcProof X64.Cc.sliceArg_sliceState
+
+# that code agrees with the Core0 program `tlc --emit-core` prints for the example
+machine.lean.X64.CcCoreStatement X64.Cc.AgreesWithCore0
+machine.lean.X64.CcCore X64.Cc.SumsU32.agrees_with_core0
+machine.lean.X64.CcCore X64.Cc.Correct.agrees_with_core0

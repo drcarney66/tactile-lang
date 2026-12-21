@@ -19,8 +19,8 @@ use crate::prove_synth::{
     KernelFnBinding, TactileBranchGuard, TactileContractProofKind, TactileLoopAccumOp, TactileLoopDir,
     TactileLoopProofMeta, push_u64_dec,
 };
-use compiler::elab::core_build::CoreElabOutput;
-use compiler::lower::lower::{CoreToMirConfig, lower_core_fun};
+use compiler::elab::core_build::{CoreElabOutput, ty_is_type_list};
+use compiler::lower::lower::{CoreToMirConfig, convert_fun_dialect, lower_core_fun};
 use compiler::lower::notrap::{FunNoTrapSet, LoweredCheckOp, NoTrapEntry, lower_trapping_core_op};
 use compiler::model::theorems::{TranslateLemmaKind, select_op_translate_lemma};
 use door::types::DeclHash;
@@ -49,7 +49,7 @@ use machine::a64::emit::{
 use machine::a64::frame::FrameLayout;
 use machine::a64::ra::CalleeSaveRecordX;
 use machine::a64::trap::{PendingTrapSite, TrapTable, emit_trap_stubs};
-use machine::mir::dialect::{MirD, MirOpX, MirValX};
+use machine::mir::dialect::{MirD, MirDX, MirOpX, MirValX};
 use machine::mir::layout::{LayoutId, ScalarKind, TypeDesc, build_layout_table};
 use pcb::corelang::ext::EmptyExts;
 use std::alloc::alloc::Alloc;
@@ -224,13 +224,20 @@ pub fn run_real_core_to_mir_lowering(
         let mut ty_map: Vec<LayoutId> = Vec::with_capacity(ntys);
         for ti in 0usize..ntys {
             let desc = match fun.spec.types.get(ti) {
+                // A type list has no bytes.
+                Option::Some(_) if ty_is_type_list(fun.spec.types.as_slice(), TyIx::new(u32::truncate(ti))) => {
+                    TypeDesc::Scalar(ScalarKind::Unit)
+                }
                 Option::Some(sh) => ty_shape_to_type_desc(sh, ti),
                 Option::None => TypeDesc::Scalar(ScalarKind::U64),
             };
             descs.push(desc);
             ty_map.push(LayoutId(u32::truncate(ti)));
         }
-        let Result::Ok(lt) = build_layout_table(descs.as_slice()) else { continue; };
+        let Result::Ok(lt) = build_layout_table(descs.as_slice()) else {
+            if first_err.is_empty() { first_err.push_str("layout table construction failed"); }
+            continue;
+        };
         let has_trap_eff = fun.spec.contract.rows.has_trap;
         let mut nt = FunNoTrapSet::empty(fid);
         let mut fn_cited_count: usize = 0usize;
@@ -318,7 +325,7 @@ pub fn run_real_core_to_mir_lowering(
                     sym_name,
                     short_name,
                     core_fun_idx: fi,
-                    mir_fun,
+                    mir_fun: convert_fun_dialect::<MirDX, MirD<DefaultOracle, EmptyExts>>(&mir_fun),
                     notrap_facts_cited: fn_facts,
                     has_trap_eff,
                     is_proved: all_trapping_sites_covered,
@@ -1036,10 +1043,13 @@ fn prune_dead_block_params(blocks: &mut Vec<SsaBlock>) with Alloc {
         live.push(v);
     }
 
+    // Each pass that changes anything marks another param live, so this bound never cuts it short.
+    let mut bound: usize = 1usize;
+    for bi in 0usize..nblks { bound += blocks[bi].num_params as usize; }
     let mut changed = true;
     let mut iter: usize = 0usize;
-    while changed && iter < 16usize
-        decreases 16usize - iter
+    while changed && iter < bound
+        decreases bound - iter
     {
         changed = false;
         iter += 1usize;
@@ -1139,11 +1149,11 @@ fn prune_dead_block_params(blocks: &mut Vec<SsaBlock>) with Alloc {
         for ii in 0usize..ninst {
             for ai in 0usize..blocks[bi].insts[ii].args.len() {
                 let nv = map_p(blocks[bi].insts[ii].args[ai], maps[bi].as_slice());
-                blocks.update(bi, |blk| { blk.insts.update(ii, |ins| { ins.args.update(ai, |x| *x = nv); }); });
+                blocks.update(bi, |blk: &mut SsaBlock| { blk.insts.update(ii, |ins: &mut SsaInst| { ins.args.update(ai, |x| *x = nv); }); });
             }
             for ai in 0usize..blocks[bi].insts[ii].src_args.len() {
                 let nv = map_p(blocks[bi].insts[ii].src_args[ai], maps[bi].as_slice());
-                blocks.update(bi, |blk| { blk.insts.update(ii, |ins| { ins.src_args.update(ai, |x| *x = nv); }); });
+                blocks.update(bi, |blk: &mut SsaBlock| { blk.insts.update(ii, |ins: &mut SsaInst| { ins.src_args.update(ai, |x| *x = nv); }); });
             }
         }
         let nterm = match &blocks[bi].term {
@@ -1207,8 +1217,28 @@ fn prune_dead_block_params(blocks: &mut Vec<SsaBlock>) with Alloc {
     }
 }
 
+/// Appends `movz rd, #v` and returns the value it defines.
+fn push_mov_lit(out_insts: &mut Vec<SsaInst>, v: u64) -> SsaVal with Alloc {
+    let mid = u32::truncate(out_insts.len());
+    let mut ma: Vec<SsaVal> = Vec::with_capacity(1usize);
+    ma.push(SsaVal::Lit(v));
+    let mut msa: Vec<SsaVal> = Vec::with_capacity(1usize);
+    msa.push(SsaVal::Lit(v));
+    out_insts.push(SsaInst {
+        op: SsaOp::Mov,
+        src_op: SsaOp::Mov,
+        args: ma,
+        src_args: msa,
+        trap_site: Option::None,
+        dead: false,
+        dst_reg: 255u32,
+    });
+    SsaVal::Res(mid)
+}
+
 /// Materializes immediate operands into `SsaOp::Mov(Lit(v))` (`movz`) where A64 hardware requires a
-/// register operand (e.g., bitwise `And`/`Or`/`Xor` with an immediate, or `Select` with an immediate),
+/// register operand (e.g., bitwise `And`/`Or`/`Xor` with an immediate, `Select` with an immediate, or
+/// a `cbz`/`cbnz` on a nonzero literal, which would otherwise be encoded as `xzr`),
 /// ensuring every instruction maps 1-to-1 to a single `MirA64.lean`-decodable 32-bit A64 word!
 fn materialize_non_imm_lits(blocks: &mut Vec<SsaBlock>) with Alloc {
     for bi in 0usize..blocks.len() {
@@ -1246,22 +1276,9 @@ fn materialize_non_imm_lits(blocks: &mut Vec<SsaBlock>) with Alloc {
                 };
                 if needs_reg {
                     if let SsaVal::Lit(v) = raw_a {
-                        let mid = u32::truncate(out_insts.len());
-                        let mut ma: Vec<SsaVal> = Vec::with_capacity(1usize);
-                        ma.push(SsaVal::Lit(v));
-                        let mut msa: Vec<SsaVal> = Vec::with_capacity(1usize);
-                        msa.push(SsaVal::Lit(v));
-                        out_insts.push(SsaInst {
-                            op: SsaOp::Mov,
-                            src_op: SsaOp::Mov,
-                            args: ma,
-                            src_args: msa,
-                            trap_site: Option::None,
-                            dead: false,
-                            dst_reg: 255u32,
-                        });
-                        new_args.push(SsaVal::Res(mid));
-                        new_sargs.push(SsaVal::Res(mid));
+                        let mid = push_mov_lit(&mut out_insts, v);
+                        new_args.push(mid);
+                        new_sargs.push(mid);
                     }
                 } else {
                     new_args.push(raw_a);
@@ -1283,6 +1300,16 @@ fn materialize_non_imm_lits(blocks: &mut Vec<SsaBlock>) with Alloc {
         let remap = |v: SsaVal, m: &[u32]| -> SsaVal {
             match v { SsaVal::Res(r) => SsaVal::Res(m[r as usize]), other => other }
         };
+        // `Lit(0)` is `xzr`; any other literal condition needs its own register.
+        let lit_cond: Option<SsaVal> = match &blocks[bi].term {
+            SsaTerm::Branch { cond: BrCondKind::Cbz(SsaVal::Lit(v)), .. }
+            | SsaTerm::Branch { cond: BrCondKind::Cbnz(SsaVal::Lit(v)), .. } =>
+                if *v != 0u64 { Option::Some(push_mov_lit(&mut out_insts, *v)) } else { Option::None },
+            _ => Option::None,
+        };
+        let cond_val = |v: SsaVal, m: &[u32]| -> SsaVal {
+            match lit_cond { Option::Some(r) => r, Option::None => remap(v, m) }
+        };
         let nterm = match &blocks[bi].term {
             SsaTerm::Unset => SsaTerm::Unset,
             SsaTerm::Jump { to, args } => {
@@ -1292,8 +1319,8 @@ fn materialize_non_imm_lits(blocks: &mut Vec<SsaBlock>) with Alloc {
             }
             SsaTerm::Branch { cond, t_to, t_args, f_to, f_args } => {
                 let nc = match *cond {
-                    BrCondKind::Cbz(v) => BrCondKind::Cbz(remap(v, old_to_new.as_slice())),
-                    BrCondKind::Cbnz(v) => BrCondKind::Cbnz(remap(v, old_to_new.as_slice())),
+                    BrCondKind::Cbz(v) => BrCondKind::Cbz(cond_val(v, old_to_new.as_slice())),
+                    BrCondKind::Cbnz(v) => BrCondKind::Cbnz(cond_val(v, old_to_new.as_slice())),
                     BrCondKind::Flags(cc, v) => BrCondKind::Flags(cc, remap(v, old_to_new.as_slice())),
                 };
                 let mut nta: Vec<SsaVal> = Vec::with_capacity(t_args.len());
@@ -1785,15 +1812,26 @@ fn allocate_registers_and_lower_moves(blocks: &mut Vec<SsaBlock>) -> bool with A
             }
         }
 
+        if remaining > 0usize {
+            return false;
+        }
+
         // Append each ordered move as a `SsaOp::Mov` instruction and update terminator operands!
         let mut moved_map: Vec<(SsaVal, u32, SsaVal)> = Vec::with_capacity(ordered.len());
         for mi in 0usize..ordered.len() {
-            let (sv, _sr, dr) = ordered[mi];
+            let (sv, sr, dr) = ordered[mi];
+            // Closing a cycle: the source register is already overwritten, so read the `x15` copy.
+            let mut src = sv;
+            if sr == 15u32 {
+                for k in 0usize..moved_map.len() {
+                    if moved_map[k].1 == 15u32 && ssa_val_eq(moved_map[k].0, sv) { src = moved_map[k].2; }
+                }
+            }
             let new_res = SsaVal::Res(u32::truncate(blocks[bi].insts.len()));
             let mut ma: Vec<SsaVal> = Vec::with_capacity(1usize);
-            ma.push(sv);
+            ma.push(src);
             let mut msa: Vec<SsaVal> = Vec::with_capacity(1usize);
-            msa.push(sv);
+            msa.push(src);
             blocks.update(bi, |blk| {
                 blk.insts.push(SsaInst {
                     op: SsaOp::Mov,
@@ -1818,7 +1856,7 @@ fn allocate_registers_and_lower_moves(blocks: &mut Vec<SsaBlock>) -> bool with A
             };
             let lookup_moved_any = |v: SsaVal, mm: &[(SsaVal, u32, SsaVal)]| -> SsaVal {
                 for k in 0usize..mm.len() {
-                    if ssa_val_eq(mm[k].0, v) { return mm[k].2; }
+                    if ssa_val_eq(mm[k].0, v) && mm[k].1 != 15u32 { return mm[k].2; }
                 }
                 v
             };
@@ -2043,10 +2081,18 @@ fn emit_ssa_to_a64_and_pcc(
     for bi in 0usize..nblks {
         blk_word_starts.push(u32::truncate(words.len()));
         let blk = &blocks[bi];
+        // The `Cmp` whose result NZCV holds, so a `Flags` branch or `Select` never reads flags
+        // clobbered by a later `subs`/`adds`; anything else goes to the framed backend.
+        let mut nzcv_of: u32 = 0xffff_ffffu32;
 
         for ii in 0usize..blk.insts.len() {
             let ins = &blk.insts[ii];
             let rd = ins.dst_reg;
+            match ins.op {
+                SsaOp::Index | SsaOp::Index32 | SsaOp::ChkAdd | SsaOp::ChkSub => nzcv_of = 0xffff_ffffu32,
+                SsaOp::CmpEq | SsaOp::CmpNe | SsaOp::CmpLt | SsaOp::CmpLe => nzcv_of = u32::truncate(ii),
+                _ => {}
+            }
             match ins.op {
                 SsaOp::Mov => {
                     match ins.args[0usize] {
@@ -2264,15 +2310,12 @@ fn emit_ssa_to_a64_and_pcc(
                 SsaOp::Select => {
                     let rn = ssa_val_reg(blk, ins.args[1usize]);
                     let rm = ssa_val_reg(blk, ins.args[2usize]);
-                    let cond = match ins.args[0usize] {
-                        SsaVal::Res(ck) => match blk.insts[ck as usize].op {
-                            SsaOp::CmpEq => A64CondX::Eq,
-                            SsaOp::CmpNe => A64CondX::Ne,
-                            SsaOp::CmpLt => A64CondX::Cc,
-                            SsaOp::CmpLe => A64CondX::Ls,
-                            _ => A64CondX::Cc,
-                        },
-                        _ => A64CondX::Cc,
+                    if !ssa_val_eq(ins.args[0usize], SsaVal::Res(nzcv_of)) { return Option::None; }
+                    let cond = match blk.insts[nzcv_of as usize].op {
+                        SsaOp::CmpEq => A64CondX::Eq,
+                        SsaOp::CmpNe => A64CondX::Ne,
+                        SsaOp::CmpLt => A64CondX::Cc,
+                        _ => A64CondX::Ls,
                     };
                     let Result::Ok(w) = encode_cond_sel(W::W64, false, cond, rd, rn, rm) else { return Option::None; };
                     words.push(w);
@@ -2307,7 +2350,8 @@ fn emit_ssa_to_a64_and_pcc(
                         let Result::Ok(w) = encode_cbz_cbnz(W::W64, true, rt, 0i32) else { return Option::None; };
                         words.push(w);
                     }
-                    BrCondKind::Flags(cc, _) => {
+                    BrCondKind::Flags(cc, v) => {
+                        if !ssa_val_eq(v, SsaVal::Res(nzcv_of)) { return Option::None; }
                         let ccode: u32 = match cc {
                             A64CondX::Eq => 0u32, A64CondX::Ne => 1u32,
                             A64CondX::Cs => 2u32, A64CondX::Cc => 3u32,
@@ -2355,22 +2399,19 @@ fn emit_ssa_to_a64_and_pcc(
     let stub_base = u32::truncate(words.len()) * 4u32;
     let mut trap_table = TrapTable::new();
     if pending_traps.len() > 0usize {
-        if let Result::Ok(stubs) = emit_trap_stubs(stub_base, pending_traps.as_slice(), &mut trap_table) {
-            for si in 0usize..stubs.len() {
-                for wi in 0usize..stubs[si].words.len() {
-                    words.push(stubs[si].words[wi]);
-                }
+        let Result::Ok(stubs) = emit_trap_stubs(stub_base, pending_traps.as_slice(), &mut trap_table) else { return Option::None; };
+        for si in 0usize..stubs.len() {
+            for wi in 0usize..stubs[si].words.len() {
+                words.push(stubs[si].words[wi]);
             }
-            for ti in 0usize..trap_patches.len() {
-                let (widx, pidx, cond) = trap_patches[ti];
-                if pidx < stubs.len() {
-                    let tgt_w = (stubs[pidx].stub_entry_off / 4u32).cast_signed();
-                    let rel = tgt_w - i32::truncate(widx);
-                    if let Result::Ok(pw) = encode_b_cond(cond, rel) {
-                        words.update(widx, |x| *x = pw);
-                    }
-                }
-            }
+        }
+        for ti in 0usize..trap_patches.len() {
+            let (widx, pidx, cond) = trap_patches[ti];
+            if pidx >= stubs.len() { return Option::None; }
+            let tgt_w = (stubs[pidx].stub_entry_off / 4u32).cast_signed();
+            let rel = tgt_w - i32::truncate(widx);
+            let Result::Ok(pw) = encode_b_cond(cond, rel) else { return Option::None; };
+            words.update(widx, |x| *x = pw);
         }
     }
 
@@ -2389,12 +2430,10 @@ fn emit_ssa_to_a64_and_pcc(
     };
     let frame = FrameLayout {
         is_frameless_leaf: true,
-        local_bytes: 0u32,
-        spill_bytes: 0u32,
-        callee_save_bytes: 0u32,
         outgoing_arg_bytes: 0u32,
         frame_bytes: 0u32,
         needs_probe: false,
+        has_probe: false,
         slots: Vec::new(),
         callee_save: CalleeSaveRecordX {
             clobbered_mask: BitSet::empty(),
@@ -2686,44 +2725,32 @@ fn emit_ssa_to_a64_and_pcc(
 // ---- General SSA <-> `FunArena<MirD<DefaultOracle, EmptyExts>>` Bridge ------------------------------
 // ---- Textbook CFG Passes on `SsaBlock` (Empty-Block Folding & Loop Rotation) ------------------------
 
-fn subst_ssa_val(v: SsaVal, args: &[SsaVal]) -> SsaVal {
+/// Moves a value of a block being merged into a predecessor: its params become the predecessor's
+/// edge arguments and its results are renumbered past the predecessor's instructions.
+fn subst_ssa_val(v: SsaVal, args: &[SsaVal], res_base: u32) -> SsaVal {
     match v {
         SsaVal::Param(p) => {
             let idx = p as usize;
             if idx < args.len() { args[idx] } else { v }
         }
-        other => other,
+        SsaVal::Res(r) => SsaVal::Res(res_base + r),
+        SsaVal::Lit(_) => v,
     }
 }
 
-fn subst_ssa_vec(vs: &[SsaVal], args: &[SsaVal]) -> Vec<SsaVal> with Alloc {
+fn subst_ssa_vec(vs: &[SsaVal], args: &[SsaVal], res_base: u32) -> Vec<SsaVal> with Alloc {
     let mut out: Vec<SsaVal> = Vec::with_capacity(vs.len());
     for i in 0usize..vs.len() {
-        out.push(subst_ssa_val(vs[i], args));
+        out.push(subst_ssa_val(vs[i], args, res_base));
     }
     out
 }
 
 fn subst_br_cond(c: BrCondKind, args: &[SsaVal], res_base: u32) -> BrCondKind {
     match c {
-        BrCondKind::Cbz(v) => {
-            match v {
-                SsaVal::Res(r) => BrCondKind::Cbz(SsaVal::Res(res_base + r)),
-                _ => BrCondKind::Cbz(subst_ssa_val(v, args)),
-            }
-        }
-        BrCondKind::Cbnz(v) => {
-            match v {
-                SsaVal::Res(r) => BrCondKind::Cbnz(SsaVal::Res(res_base + r)),
-                _ => BrCondKind::Cbnz(subst_ssa_val(v, args)),
-            }
-        }
-        BrCondKind::Flags(cc, v) => {
-            match v {
-                SsaVal::Res(r) => BrCondKind::Flags(cc, SsaVal::Res(res_base + r)),
-                _ => BrCondKind::Flags(cc, subst_ssa_val(v, args)),
-            }
-        }
+        BrCondKind::Cbz(v) => BrCondKind::Cbz(subst_ssa_val(v, args, res_base)),
+        BrCondKind::Cbnz(v) => BrCondKind::Cbnz(subst_ssa_val(v, args, res_base)),
+        BrCondKind::Flags(cc, v) => BrCondKind::Flags(cc, subst_ssa_val(v, args, res_base)),
     }
 }
 
@@ -2752,13 +2779,13 @@ fn fold_empty_jump_and_ret_blocks(blocks: &mut Vec<SsaBlock>) with Alloc {
                 if ti < n && ti != bi && !blocks[ti].is_loop_head && blocks[ti].insts.is_empty() {
                     match &blocks[ti].term {
                         SsaTerm::Return(rvs) => {
-                            new_term_opt = Option::Some(SsaTerm::Return(subst_ssa_vec(rvs.as_slice(), args.as_slice())));
+                            new_term_opt = Option::Some(SsaTerm::Return(subst_ssa_vec(rvs.as_slice(), args.as_slice(), 0u32)));
                         }
                         SsaTerm::Jump { to: to2, args: a2 } => {
                             if (*to2 as usize) != ti {
                                 new_term_opt = Option::Some(SsaTerm::Jump {
                                     to: *to2,
-                                    args: subst_ssa_vec(a2.as_slice(), args.as_slice()),
+                                    args: subst_ssa_vec(a2.as_slice(), args.as_slice(), 0u32),
                                 });
                             }
                         }
@@ -2785,7 +2812,7 @@ fn fold_empty_jump_and_ret_blocks(blocks: &mut Vec<SsaBlock>) with Alloc {
                 if ti < n && ti != bi && !blocks[ti].is_loop_head && blocks[ti].insts.is_empty() {
                     if let SsaTerm::Jump { to: to2, args: a2 } = &blocks[ti].term {
                         if (*to2 as usize) != ti {
-                            let cand_args = subst_ssa_vec(a2.as_slice(), nt_args.as_slice());
+                            let cand_args = subst_ssa_vec(a2.as_slice(), nt_args.as_slice(), 0u32);
                             if *to2 != nf_to || ssa_vecs_eq(cand_args.as_slice(), nf_args.as_slice()) {
                                 nt_args = cand_args;
                                 nt_to = *to2;
@@ -2798,7 +2825,7 @@ fn fold_empty_jump_and_ret_blocks(blocks: &mut Vec<SsaBlock>) with Alloc {
                 if fi < n && fi != bi && !blocks[fi].is_loop_head && blocks[fi].insts.is_empty() {
                     if let SsaTerm::Jump { to: to2, args: a2 } = &blocks[fi].term {
                         if (*to2 as usize) != fi {
-                            let cand_args = subst_ssa_vec(a2.as_slice(), nf_args.as_slice());
+                            let cand_args = subst_ssa_vec(a2.as_slice(), nf_args.as_slice(), 0u32);
                             if *to2 != nt_to || ssa_vecs_eq(cand_args.as_slice(), nt_args.as_slice()) {
                                 nf_args = cand_args;
                                 nf_to = *to2;
@@ -2896,16 +2923,16 @@ fn rotate_simple_while_loops(blocks: &mut Vec<SsaBlock>) with Alloc {
                     extra_insts.push(SsaInst {
                         op: h_insts_copy[ii].op,
                         src_op: h_insts_copy[ii].src_op,
-                        args: subst_ssa_vec(h_insts_copy[ii].args.as_slice(), jargs.as_slice()),
-                        src_args: subst_ssa_vec(h_insts_copy[ii].src_args.as_slice(), jargs.as_slice()),
+                        args: subst_ssa_vec(h_insts_copy[ii].args.as_slice(), jargs.as_slice(), res_base),
+                        src_args: subst_ssa_vec(h_insts_copy[ii].src_args.as_slice(), jargs.as_slice(), res_base),
                         trap_site: h_insts_copy[ii].trap_site,
                         dead: false,
                         dst_reg: 255u32,
                     });
                 }
                 let new_cond = subst_br_cond(h_cond, jargs.as_slice(), res_base);
-                let nt_args = subst_ssa_vec(h_t_args.as_slice(), jargs.as_slice());
-                let nf_args = subst_ssa_vec(h_f_args.as_slice(), jargs.as_slice());
+                let nt_args = subst_ssa_vec(h_t_args.as_slice(), jargs.as_slice(), res_base);
+                let nf_args = subst_ssa_vec(h_f_args.as_slice(), jargs.as_slice(), res_base);
                 blocks.update(bi, |b| {
                     for ei in 0usize..extra_insts.len() {
                         b.insts.push(SsaInst {
@@ -3541,19 +3568,11 @@ fn build_leaf_ssa_blocks_from_core_mir(
 
 // ---- Core0 Contract & Loop/Branch Metadata Extraction (ZERO AST!) -----------------------------------
 
-fn find_kbind_lean_name_core(kbinds: &[KernelFnBinding], tl_nm: &str) -> Option<String> with Alloc {
+/// The Lean constant bound to the spec extern `raw`, matched by identity, never by name.
+fn find_kbind_lean_name_core(kbinds: &[KernelFnBinding], raw: u64) -> Option<String> with Alloc {
     for i in 0usize..kbinds.len() {
-        if kbinds[i].tl_name.as_str() == tl_nm {
+        if kbinds[i].ext_raw == raw {
             return Option::Some(kbinds[i].lean_name.clone());
-        }
-    }
-    Option::None
-}
-
-fn lookup_spec_ext_name(core_out: &CoreElabOutput, raw: u64) -> Option<String> with Alloc {
-    for i in 0usize..core_out.spec_ext_names.len() {
-        if core_out.spec_ext_names[i].0 == raw {
-            return Option::Some(core_out.spec_ext_names[i].1.clone());
         }
     }
     Option::None
@@ -3588,8 +3607,7 @@ fn core_expr_to_lean_prop(
             Option::Some(String::from_str(if *b { "True" } else { "False" }))
         }
         CoreExpr::Call(eref, args) => {
-            let Option::Some(tl_nm) = lookup_spec_ext_name(core_out, eref.raw()) else { return Option::None; };
-            let Option::Some(lean_c) = find_kbind_lean_name_core(kbinds, tl_nm.as_str()) else { return Option::None; };
+            let Option::Some(lean_c) = find_kbind_lean_name_core(kbinds, eref.raw()) else { return Option::None; };
             let mut out = String::new();
             if !top_level && args.len() > 0usize { out.push('('); }
             out.push_str(lean_c.as_str());
@@ -3602,6 +3620,11 @@ fn core_expr_to_lean_prop(
             Option::Some(out)
         }
         CoreExpr::Op(op, args) => {
+            // The checked-range wrapper keeps the value; the kernel obligations carry its bound.
+            if let SpecOp::WordOp(CoreOp::Narrow(Sg::U, _, Sg::U, _)) = *op {
+                if args.len() != 1usize { return Option::None; }
+                return core_expr_to_lean_prop(core_out, &args[0usize], param_names, ret_name, kbinds, top_level, next);
+            }
             if *op == SpecOp::Not && args.len() == 1usize {
                 let Option::Some(inner) = core_expr_to_lean_prop(core_out, &args[0usize], param_names, ret_name, kbinds, false, next) else { return Option::None; };
                 let mut out = String::from_str("¬");
@@ -3662,10 +3685,8 @@ fn collect_kbind_calls_in_core_expr(
     let next = fuel - 1u32;
     match expr {
         CoreExpr::Call(eref, args) => {
-            if let Option::Some(tl_nm) = lookup_spec_ext_name(core_out, eref.raw()) {
-                if let Option::Some(lc) = find_kbind_lean_name_core(kbinds, tl_nm.as_str()) {
-                    out.push(lc);
-                }
+            if let Option::Some(lc) = find_kbind_lean_name_core(kbinds, eref.raw()) {
+                out.push(lc);
             }
             for i in 0usize..args.len() {
                 collect_kbind_calls_in_core_expr(core_out, &args[i], kbinds, out, next);
@@ -3887,23 +3908,21 @@ fn extract_pcc_contract_meta_from_core(
                         else if let CoreExpr::Result(_) = &args[1usize] { kcall_idx = 0usize; }
                         if kcall_idx < args.len() {
                             if let CoreExpr::Call(eref, cargs) = &args[kcall_idx] {
-                                if let Option::Some(tl_nm) = lookup_spec_ext_name(core_out, eref.raw()) {
-                                    if let Option::Some(lc) = find_kbind_lean_name_core(kbinds, tl_nm.as_str()) {
-                                        let mut eq_s = ret_name.clone();
-                                        eq_s.push_str(" = ");
-                                        eq_s.push_str(lc.as_str());
-                                        let mut ok_args = true;
-                                        for ai in 0usize..cargs.len() {
-                                            match core_expr_to_lean_prop(core_out, &cargs[ai], param_names.as_slice(), ret_name.as_str(), kbinds, false, 16u32) {
-                                                Option::Some(as_s) => { eq_s.push(' '); eq_s.push_str(as_s.as_str()); }
-                                                Option::None => { ok_args = false; }
-                                            }
+                                if let Option::Some(lc) = find_kbind_lean_name_core(kbinds, eref.raw()) {
+                                    let mut eq_s = ret_name.clone();
+                                    eq_s.push_str(" = ");
+                                    eq_s.push_str(lc.as_str());
+                                    let mut ok_args = true;
+                                    for ai in 0usize..cargs.len() {
+                                        match core_expr_to_lean_prop(core_out, &cargs[ai], param_names.as_slice(), ret_name.as_str(), kbinds, false, 16u32) {
+                                            Option::Some(as_s) => { eq_s.push(' '); eq_s.push_str(as_s.as_str()); }
+                                            Option::None => { ok_args = false; }
                                         }
-                                        if ok_args {
-                                            kernel_eq_lean_const = lc;
-                                            kernel_eq_ens = eq_s;
-                                            break;
-                                        }
+                                    }
+                                    if ok_args {
+                                        kernel_eq_lean_const = lc;
+                                        kernel_eq_ens = eq_s;
+                                        break;
                                     }
                                 }
                             }

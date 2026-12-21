@@ -246,10 +246,10 @@ fn build_linear_row(
         return Result::Err(TacFail::Budget);
     };
     let mut weights: Vec<i64> = Vec::filled(sweep_len, 0i64);
-    weights.update(lhs as usize, |w| {
+    weights.update(lhs as usize, |w: &mut i64| {
         *w = w.wrapping_add(1i64);
     });
-    weights.update(rhs as usize, |w| {
+    weights.update(rhs as usize, |w: &mut i64| {
         *w = w.wrapping_sub(1i64);
     });
 
@@ -878,11 +878,11 @@ pub fn solve_row_system(
                 let a = terms[t].atom as usize;
                 if a < num_atoms {
                     if terms[t].coef > 0i64 {
-                        pos_cnt.update(a, |c| {
+                        pos_cnt.update(a, |c: &mut usize| {
                             *c = c.saturating_add(1usize);
                         });
                     } else if terms[t].coef < 0i64 {
-                        neg_cnt.update(a, |c| {
+                        neg_cnt.update(a, |c: &mut usize| {
                             *c = c.saturating_add(1usize);
                         });
                     }

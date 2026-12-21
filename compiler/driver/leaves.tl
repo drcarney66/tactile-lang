@@ -617,7 +617,7 @@ fn name_to_path_string(name: &Name) -> (s: String) with Alloc {
 
 /// Formats a `Digest` to its canonical 12-hex-char display prefix.
 fn digest_short_path(d: Digest) -> (s: String) with Alloc {
-    let hex = d.to_hex_buf();
+    let hex = d.to_hex_string();
     String::from_str(hex.sub_slice(0usize, 12usize))
 }
 

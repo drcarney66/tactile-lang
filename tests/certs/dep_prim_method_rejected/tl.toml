@@ -1,0 +1,9 @@
+[package]
+name = "dep_prim_method_rejected"
+version = "0.1.0"
+kind = "bin"
+entry = "main.tl"
+
+[dependencies]
+dep = { path = "dep" }
+lang = { path = "../../../lang" }

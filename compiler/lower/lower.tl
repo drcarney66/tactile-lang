@@ -351,12 +351,12 @@ fn convert_edge_dialect<A: Dialect, B: Dialect<ValX = A::ValX>>(e: &Edge<A>) -> 
 }
 
 /// Converts a `FunArena<A>` into `FunArena<B>` for dialects sharing identical exec mirrors.
-fn convert_fun_dialect<
+pub fn convert_fun_dialect<
     A: Dialect,
     B: Dialect<ValX = A::ValX, OpX = A::OpX, TyX = A::TyX, SpecX = A::SpecX>,
 >(
     fa: &FunArena<A>,
-) -> (fb: FunArena<B>) with Alloc
+) -> (fb: FunArena<B>) from *fa with Alloc
     requires tree_entries_sorted(fa.blocks.view())
     requires tree_entries_sorted(fa.sites.view())
     ensures tree_entries_sorted(fb.blocks.view())
@@ -1475,7 +1475,8 @@ pub fn lower_core_prog(
         let mask = fp_entries[i].1.to_mach_iface_mask();
         match mir_prog.funs.remove(&fid) {
             Option::Some(mut f) => {
-                f.spec.footprint = mask.clone();
+                let spec: &mut MirFunSpecX = &mut f.spec;
+                spec.footprint = mask.clone();
                 let _ = mir_prog.funs.insert(fid, f);
             }
             Option::None => {}

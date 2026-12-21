@@ -1,0 +1,9 @@
+[package]
+name = "ghost_name_collision_rejected"
+version = "0.1.0"
+kind = "bin"
+entry = "main.tl"
+
+[dependencies]
+lang = { path = "../../../lang" }
+std = { path = "../../../std" }

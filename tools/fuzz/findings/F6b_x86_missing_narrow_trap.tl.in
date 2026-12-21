@@ -1,0 +1,9 @@
+// x86_64: the same zero extension as F6 loses a trap. `usize::narrow` of -1i8 traps when `p` is
+// read directly; of the same value from `wrapping_sub` it reads 255 and exits 255.
+use lang::int::{u8, i8, usize};
+fn f(p: i8) -> usize {
+    usize::narrow(p.wrapping_sub(1i8))
+}
+pub fn main() -> u8 {
+    u8::truncate(f(0i8))
+}

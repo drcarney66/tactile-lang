@@ -123,6 +123,10 @@ pub enum ParsedOracleAttr {
     },
     /// `#![oracle(run_trap)]`: passes Stages 1–4 and halts on a hardware trap at Stage 5.
     RunTrap,
+    /// `#![oracle(faithful)]`: compiled and run as written (`#![run(N)]`), or refused with no output.
+    Faithful,
+    /// `#![oracle(rejected)]`: no stage may report `verdict=pass`.
+    Rejected,
     /// `#![oracle(unsound_accepted)]`: strictly for `tests/K_unsound` — proved, kernel-accepted,
     /// and contradicted by the native `#![run(N)]` exit status.
     UnsoundAccepted,
@@ -145,6 +149,8 @@ impl Drop for ParsedOracleAttr {
             ParsedOracleAttr::Pass
             | ParsedOracleAttr::ParseErr
             | ParsedOracleAttr::RunTrap
+            | ParsedOracleAttr::Faithful
+            | ParsedOracleAttr::Rejected
             | ParsedOracleAttr::UnsoundAccepted => {}
         }
     }
@@ -160,6 +166,8 @@ impl ParsedOracleAttr {
             ParsedOracleAttr::Refuted { .. } => exp == OracleExpectation::Refuted,
             ParsedOracleAttr::Unproved { .. } => exp == OracleExpectation::Unproved,
             ParsedOracleAttr::RunTrap => exp == OracleExpectation::RunTrap,
+            ParsedOracleAttr::Faithful => exp == OracleExpectation::Faithful { expected_exit: run_exit },
+            ParsedOracleAttr::Rejected => exp == OracleExpectation::Rejected,
             ParsedOracleAttr::UnsoundAccepted => {
                 exp == OracleExpectation::UnsoundAccepted { contradicting_exit: run_exit }
             }
@@ -172,6 +180,8 @@ impl ParsedOracleAttr {
             ParsedOracleAttr::Refuted { .. } => OracleExpectation::Refuted,
             ParsedOracleAttr::Unproved { .. } => OracleExpectation::Unproved,
             ParsedOracleAttr::RunTrap => OracleExpectation::RunTrap,
+            ParsedOracleAttr::Faithful => OracleExpectation::Faithful { expected_exit: run_exit },
+            ParsedOracleAttr::Rejected => OracleExpectation::Rejected,
             ParsedOracleAttr::UnsoundAccepted => {
                 OracleExpectation::UnsoundAccepted { contradicting_exit: run_exit }
             }
@@ -981,6 +991,10 @@ fn parse_oracle_inner(inner: &[u8]) -> (res: Result<ParsedOracleAttr, HeaderPars
         Result::Ok(ParsedOracleAttr::ParseErr)
     } else if bytes_eq(t, b"run_trap") {
         Result::Ok(ParsedOracleAttr::RunTrap)
+    } else if bytes_eq(t, b"faithful") {
+        Result::Ok(ParsedOracleAttr::Faithful)
+    } else if bytes_eq(t, b"rejected") {
+        Result::Ok(ParsedOracleAttr::Rejected)
     } else if bytes_eq(t, b"unsound_accepted") {
         Result::Ok(ParsedOracleAttr::UnsoundAccepted)
     } else if t.len() >= 11usize && bytes_starts_with(t, b"check_err(") && bytes_ends_with(t, b")") {

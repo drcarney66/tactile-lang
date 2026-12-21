@@ -485,7 +485,7 @@ impl<T> [T] {
             invariant forall j in 0usize..i { f.ensures(old(self)[j], self[j], ()) }
             invariant forall j in i..self.len() { self[j] == old(self)[j] }
         {
-            IndexMut::update(self, i, |elem| f(elem));
+            f(&mut self[i]);
         }
     }
 
@@ -508,11 +508,7 @@ impl<T> [T] {
         let lo = if a < b { a } else { b };
         let hi = if a < b { b } else { a };
         self.split_at_mut(hi, |left, right| {
-            IndexMut::update(left, lo, |x| {
-                IndexMut::update(right, 0usize, |y| {
-                    crate::mem::swap(x, y);
-                });
-            });
+            crate::mem::swap(&mut left[lo], &mut right[0usize]);
         });
     }
 
@@ -550,8 +546,8 @@ impl<T> [T] {
         if mid == 0usize || mid == n {
             return;
         }
-        IndexMut::update(self, Range { start: 0usize, end: mid }, |s| s.reverse());
-        IndexMut::update(self, Range { start: mid, end: n }, |s| s.reverse());
+        IndexMut::update(self, Range { start: 0usize, end: mid }, |s: &mut [T]| s.reverse());
+        IndexMut::update(self, Range { start: mid, end: n }, |s: &mut [T]| s.reverse());
         self.reverse();
     }
 

@@ -18,7 +18,7 @@
 use crate::core_build::{CoreFunBuilder, CoreOpndX, ensure_tree_sorted, fun_id_for_hir_item};
 use crate::resolve_ops::tag_structural_op;
 use compiler::front::hir::{
-    BuiltinAttrKind, HirArena, HirAttrKind, HirExprId, HirGenericKind, HirItemId, HirItemKind,
+    ARRAY_LEN_UNKNOWN, BuiltinAttrKind, HirArena, HirAttrKind, HirExprId, HirGenericKind, HirItemId, HirItemKind,
     HirTyId, HirType,
 };
 use door::types::{DiagSeverity, Diagnostic, SourceSpan};
@@ -250,7 +250,7 @@ fn resolve_copy_dispatch_bounded(
         | HirType::Ref { .. }
         | HirType::GhostFn { .. } => Option::Some(CopyDispatch::DirectCopyFn(synth_copy_fun_id(hir_ty))),
         HirType::Array { elem, len } => {
-            if (elem.index() as usize) >= hir.types.len() {
+            if (elem.index() as usize) >= hir.types.len() || *len == ARRAY_LEN_UNKNOWN {
                 return Option::None;
             }
             if resolve_copy_dispatch_bounded(hir, *elem, lang_array_copy, fuel - 1u32).is_none() {

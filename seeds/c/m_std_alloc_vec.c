@@ -38,10 +38,12 @@ static void tl_st_u32(u8 *p, u32 v){memcpy(p,&v,4);}
 static void tl_st_u64(u8 *p, u64 v){memcpy(p,&v,8);}
 static void tl_st_ptr(u8 *p, u8 *v){memcpy(p,&v,sizeof(u8 *));}
 static i64 tl_u64_to_i64(u64 u){i64 r;memcpy(&r,&u,8);return r;}
-static u64 tl_add_u64(u64 a,u64 b){return a+b;}
-static u64 tl_sub_u64(u64 a,u64 b){return a-b;}
-static u64 tl_mul_u64(u64 a,u64 b){return a*b;}
+static u64 tl_add_u64(u64 a,u64 b){u64 r=a+b;if(r<a){tl_a64_trap(5UL);}return r;}
+static u64 tl_sub_u64(u64 a,u64 b){if(a<b){tl_a64_trap(5UL);}return a-b;}
+static u64 tl_mul_u64(u64 a,u64 b){if(((a|b)>>32)!=0UL&&a!=0UL&&b>18446744073709551615UL/a){tl_a64_trap(5UL);}return a*b;}
 static u64 tl_div_u64(u64 a,u64 b){if(b==0UL){tl_a64_trap(4UL);return 0UL;}return a/b;}
+static u64 tl_wadd_u64(u64 a,u64 b){return a+b;}
+static void tl_bounds(u64 i,u64 n){if(i>=n){tl_a64_trap(6UL);}}
 extern void tl_compiler_obj_elf__derive_clone__49a9880b(u8 *__ret, u8 *p0);
 extern u64 tl_lang_int__cast_unsigned__6c098a96(i64 p0);
 extern u64 tl_lang_int__copy__2010e18a(u8 *p0);
@@ -80,6 +82,7 @@ extern u8 * tl_lang_ptr__add__5bd72d60(u8 *p0, u64 p1);
 extern u8 * tl_lang_ptr__add__6f1c913a(u8 *p0, u64 p1);
 extern u8 * tl_lang_ptr__add__847a6752(u8 *p0, u64 p1);
 extern u8 * tl_lang_ptr__add__91987c0c(u8 *p0, u64 p1);
+extern u8 * tl_lang_ptr__add__9d65e9ba(u8 *p0, u64 p1);
 extern u8 * tl_lang_ptr__add__a27121e4(u8 *p0, u64 p1);
 extern u8 * tl_lang_ptr__add__b8844d5a(u8 *p0, u64 p1);
 extern u8 * tl_lang_ptr__add__b8e36956(u8 *p0, u64 p1);
@@ -126,6 +129,7 @@ extern void tl_lang_ptr__write__88da9913(u8 *p0, const u8 *p1);
 extern void tl_lang_ptr__write__88f71421(u8 *p0, const u8 *p1);
 extern void tl_lang_ptr__write__8dd446b3(u8 *p0, u8 p1);
 extern void tl_lang_ptr__write__aa162c25(u8 *p0, const u8 *p1);
+extern void tl_lang_ptr__write__b5f7959d(u8 *p0, const u8 *p1);
 extern void tl_lang_ptr__write__d2c733f7(u8 *p0, const u8 *p1);
 extern void tl_lang_ptr__write__ebfa45e7(u8 *p0, const u8 *p1);
 extern void tl_lang_ptr__write__f991934b(u8 *p0, const u8 *p1);
@@ -143,6 +147,7 @@ extern u8 * tl_std_alloc_alloc__alloc_array__096fa1b2(u64 p0);
 extern u8 * tl_std_alloc_alloc__alloc_array__098fbc66(u64 p0);
 extern u8 * tl_std_alloc_alloc__alloc_array__0a8b8f06(u64 p0);
 extern u8 * tl_std_alloc_alloc__alloc_array__0be6d8c0(u64 p0);
+extern u8 * tl_std_alloc_alloc__alloc_array__0d4733a6(u64 p0);
 extern u8 * tl_std_alloc_alloc__alloc_array__11ed0896(u64 p0);
 extern u8 * tl_std_alloc_alloc__alloc_array__1440f8d4(u64 p0);
 extern u8 * tl_std_alloc_alloc__alloc_array__15580882(u64 p0);
@@ -151,19 +156,19 @@ extern u8 * tl_std_alloc_alloc__alloc_array__17233694(u64 p0);
 extern u8 * tl_std_alloc_alloc__alloc_array__191abdc2(u64 p0);
 extern u8 * tl_std_alloc_alloc__alloc_array__1a5c022a(u64 p0);
 extern u8 * tl_std_alloc_alloc__alloc_array__1fa0ccb2(u64 p0);
+extern u8 * tl_std_alloc_alloc__alloc_array__2b45cef2(u64 p0);
 extern u8 * tl_std_alloc_alloc__alloc_array__2b78bf2a(u64 p0);
 extern u8 * tl_std_alloc_alloc__alloc_array__32b65474(u64 p0);
 extern u8 * tl_std_alloc_alloc__alloc_array__3929729a(u64 p0);
 extern u8 * tl_std_alloc_alloc__alloc_array__3ac252b2(u64 p0);
 extern u8 * tl_std_alloc_alloc__alloc_array__40c31a3a(u64 p0);
-extern u8 * tl_std_alloc_alloc__alloc_array__4edefeca(u64 p0);
 extern u8 * tl_std_alloc_alloc__alloc_array__501c12d6(u64 p0);
 extern u8 * tl_std_alloc_alloc__alloc_array__58618792(u64 p0);
+extern u8 * tl_std_alloc_alloc__alloc_array__659393c4(u64 p0);
 extern u8 * tl_std_alloc_alloc__alloc_array__65c6ab0a(u64 p0);
 extern u8 * tl_std_alloc_alloc__alloc_array__6ba8f05a(u64 p0);
 extern u8 * tl_std_alloc_alloc__alloc_array__7250693e(u64 p0);
 extern u8 * tl_std_alloc_alloc__alloc_array__7a7ce9fa(u64 p0);
-extern u8 * tl_std_alloc_alloc__alloc_array__7d58c5a4(u64 p0);
 extern u8 * tl_std_alloc_alloc__alloc_array__7efc82a2(u64 p0);
 extern u8 * tl_std_alloc_alloc__alloc_array__81993094(u64 p0);
 extern u8 * tl_std_alloc_alloc__alloc_array__8272db3a(u64 p0);
@@ -206,6 +211,7 @@ extern void tl_std_alloc_alloc__dealloc_array__4ceada78(u8 *p0, u64 p1);
 extern void tl_std_alloc_alloc__dealloc_array__4e99e04c(u8 *p0, u64 p1);
 extern void tl_std_alloc_alloc__dealloc_array__52500cac(u8 *p0, u64 p1);
 extern void tl_std_alloc_alloc__dealloc_array__553c79c6(u8 *p0, u64 p1);
+extern void tl_std_alloc_alloc__dealloc_array__64c75cb4(u8 *p0, u64 p1);
 extern void tl_std_alloc_alloc__dealloc_array__693f0518(u8 *p0, u64 p1);
 extern void tl_std_alloc_alloc__dealloc_array__6a351f0c(u8 *p0, u64 p1);
 extern void tl_std_alloc_alloc__dealloc_array__706ce174(u8 *p0, u64 p1);
@@ -251,6 +257,7 @@ extern u64 tl_std_mem__size_of__8cabc272(void);
 extern u64 tl_std_mem__size_of__9f40b476(void);
 extern u64 tl_std_mem__size_of__a44b70ff(void);
 extern u64 tl_std_mem__size_of__bac535b6(void);
+extern u64 tl_std_mem__size_of__c8350723(void);
 extern u64 tl_std_mem__size_of__ca8049c6(void);
 extern u64 tl_std_mem__size_of__d19ec326(void);
 extern u64 tl_std_mem__size_of__dc101bb8(void);
@@ -264,6 +271,7 @@ extern u8 * tl_std_ptr__as_ref_at__5f254e1c(u8 *p0, u64 p1);
 extern u8 * tl_std_ptr__as_ref_at__89d221bc(u8 *p0, u64 p1);
 extern u8 * tl_std_ptr__as_ref_at__bc432aec(u8 *p0, u64 p1);
 extern u8 * tl_std_ptr__as_ref_at__e5089ff2(u8 *p0, u64 p1);
+extern void tl_std_ptr__drop_prefix__4a95be72(u8 *p0, u64 p1);
 extern void tl_std_ptr__drop_prefix__f8b267ee(u8 *p0, u64 p1);
 extern void tl_std_ptr__move_nonoverlapping__02d5f4c7(u8 *p0, u8 *p1, u64 p2);
 extern void tl_std_ptr__move_nonoverlapping__02d84857(u8 *p0, u8 *p1, u64 p2);
@@ -302,8 +310,11 @@ extern void tl_std_ptr__move_nonoverlapping__c771a227(u8 *p0, u8 *p1, u64 p2);
 extern void tl_std_ptr__move_nonoverlapping__cd02de2f(u8 *p0, u8 *p1, u64 p2);
 extern void tl_std_ptr__move_nonoverlapping__dcd08657(u8 *p0, u8 *p1, u64 p2);
 extern void tl_std_ptr__move_nonoverlapping__dfbec8cf(u8 *p0, u8 *p1, u64 p2);
+extern void tl_std_ptr__move_nonoverlapping__fb3cc981(u8 *p0, u8 *p1, u64 p2);
 extern void tl_std_ptr__replace_at__ed870699(u8 *__ret, u8 *p0, u64 p1, const u8 *p2);
 extern u8 tl_std_ptr__take_at__1c1b141b(u8 *p0, u64 p1);
+extern void tl_std_ptr__take_at__1c7ca61f(u8 *__ret, u8 *p0, u64 p1);
+extern void tl_std_ptr__take_at__2144d9b5(u8 *__ret, u8 *p0, u64 p1);
 extern u32 tl_std_ptr__take_at__22391e4d(u8 *p0, u64 p1);
 extern void tl_std_ptr__take_at__33d932ed(u8 *__ret, u8 *p0, u64 p1);
 extern void tl_std_ptr__take_at__34b247bf(u8 *__ret, u8 *p0, u64 p1);
@@ -320,6 +331,7 @@ extern void tl_std_ptr__write_at__7d4c77f0(u8 *p0, u64 p1, const u8 *p2);
 u8 * tl_std_alloc_vec__as_ptr__130f2e9d(u8 *p0);
 void tl_std_alloc_vec__as_slice__0fc2f43a(u8 *__ret, u8 *p0);
 u64 tl_std_alloc_vec__capacity__072d12d4(u8 *p0);
+void tl_std_alloc_vec__clear__9efdc444(u8 *p0);
 void tl_std_alloc_vec__clear__c6dfb2b9(u8 *p0);
 void tl_std_alloc_vec__clone__278fe49b(u8 *__ret, u8 *p0);
 void tl_std_alloc_vec__clone__d0c272a3(u8 *__ret, u8 *p0);
@@ -378,6 +390,7 @@ void tl_std_alloc_vec__grow__b65e7cc7(u8 *p0);
 void tl_std_alloc_vec__grow__bcded0d5(u8 *p0);
 void tl_std_alloc_vec__grow__d72d0651(u8 *p0);
 void tl_std_alloc_vec__grow__d8035515(u8 *p0);
+void tl_std_alloc_vec__grow__e1692c24(u8 *p0);
 void tl_std_alloc_vec__grow__fd8411a0(u8 *p0);
 u8 tl_std_alloc_vec__is_empty__09232fd3(u8 *p0);
 void tl_std_alloc_vec__last__8089f38b(u8 *__ret, u8 *p0);
@@ -386,7 +399,9 @@ void tl_std_alloc_vec__new__24f75f2b(u8 *__ret);
 void tl_std_alloc_vec__new__3424ebb3(u8 *__ret);
 void tl_std_alloc_vec__pop__44a1abbe(u8 *__ret, u8 *p0);
 void tl_std_alloc_vec__pop__4667bf48(u8 *__ret, u8 *p0);
+void tl_std_alloc_vec__pop__55cc4c7a(u8 *__ret, u8 *p0);
 void tl_std_alloc_vec__pop__56143a80(u8 *__ret, u8 *p0);
+void tl_std_alloc_vec__pop__7738d1e8(u8 *__ret, u8 *p0);
 void tl_std_alloc_vec__pop__8240656a(u8 *__ret, u8 *p0);
 void tl_std_alloc_vec__pop__844b7fb2(u8 *__ret, u8 *p0);
 void tl_std_alloc_vec__pop__a0257656(u8 *__ret, u8 *p0);
@@ -434,12 +449,14 @@ void tl_std_alloc_vec__push__b61f2b1e(u8 *p0, const u8 *p1);
 void tl_std_alloc_vec__push__b83ad858(u8 *p0, const u8 *p1);
 void tl_std_alloc_vec__push__bccde0c0(u8 *p0, u64 p1);
 void tl_std_alloc_vec__push__c0e91250(u8 *p0, const u8 *p1);
+void tl_std_alloc_vec__push__c9967bfa(u8 *p0, const u8 *p1);
 void tl_std_alloc_vec__push__ca969e22(u8 *p0, const u8 *p1);
 void tl_std_alloc_vec__push__ccef0f16(u8 *p0, const u8 *p1);
 void tl_std_alloc_vec__push__d525e6c8(u8 *p0, const u8 *p1);
 void tl_std_alloc_vec__push__f02329f6(u8 *p0, const u8 *p1);
 void tl_std_alloc_vec__reserve__0246fa3f(u8 *p0, u64 p1);
 void tl_std_alloc_vec__reserve__04706ee9(u8 *p0, u64 p1);
+void tl_std_alloc_vec__reserve__068b0f21(u8 *p0, u64 p1);
 void tl_std_alloc_vec__reserve__0865509f(u8 *p0, u64 p1);
 void tl_std_alloc_vec__reserve__10e88ed6(u8 *p0, u64 p1);
 void tl_std_alloc_vec__reserve__128799d9(u8 *p0, u64 p1);
@@ -450,21 +467,21 @@ void tl_std_alloc_vec__reserve__26628c8c(u8 *p0, u64 p1);
 void tl_std_alloc_vec__reserve__28c33d0d(u8 *p0, u64 p1);
 void tl_std_alloc_vec__reserve__28e821b2(u8 *p0, u64 p1);
 void tl_std_alloc_vec__reserve__293d0416(u8 *p0, u64 p1);
-void tl_std_alloc_vec__reserve__2fb6d884(u8 *p0, u64 p1);
+void tl_std_alloc_vec__reserve__31d4fe53(u8 *p0, u64 p1);
 void tl_std_alloc_vec__reserve__32b19252(u8 *p0, u64 p1);
 void tl_std_alloc_vec__reserve__3357a407(u8 *p0, u64 p1);
 void tl_std_alloc_vec__reserve__36ba8c31(u8 *p0, u64 p1);
-void tl_std_alloc_vec__reserve__37eb60cb(u8 *p0, u64 p1);
 void tl_std_alloc_vec__reserve__3b2693cb(u8 *p0, u64 p1);
 void tl_std_alloc_vec__reserve__3bab5de5(u8 *p0, u64 p1);
 void tl_std_alloc_vec__reserve__3bad0176(u8 *p0, u64 p1);
 void tl_std_alloc_vec__reserve__3ee88f15(u8 *p0, u64 p1);
 void tl_std_alloc_vec__reserve__3f13abda(u8 *p0, u64 p1);
 void tl_std_alloc_vec__reserve__43121957(u8 *p0, u64 p1);
-void tl_std_alloc_vec__reserve__48f749c7(u8 *p0, u64 p1);
+void tl_std_alloc_vec__reserve__438c9d0d(u8 *p0, u64 p1);
 void tl_std_alloc_vec__reserve__4a3f3d02(u8 *p0, u64 p1);
 void tl_std_alloc_vec__reserve__4ea44374(u8 *p0, u64 p1);
 void tl_std_alloc_vec__reserve__545c80aa(u8 *p0, u64 p1);
+void tl_std_alloc_vec__reserve__5a50730c(u8 *p0, u64 p1);
 void tl_std_alloc_vec__reserve__61632475(u8 *p0, u64 p1);
 void tl_std_alloc_vec__reserve__6174b995(u8 *p0, u64 p1);
 void tl_std_alloc_vec__reserve__6e5bf634(u8 *p0, u64 p1);
@@ -482,22 +499,22 @@ void tl_std_alloc_vec__reserve__f2045279(u8 *p0, u64 p1);
 void tl_std_alloc_vec__swap__f31d6062(u8 *p0, u64 p1, u64 p2);
 void tl_std_alloc_vec__update__033dfa8b(u8 *p0, u64 p1, const u8 *p2);
 void tl_std_alloc_vec__update__035efeb6(u8 *p0, u64 p1, const u8 *p2);
-void tl_std_alloc_vec__update__111ed93b(u8 *p0, u64 p1, const u8 *p2);
-void tl_std_alloc_vec__update__124d288a(u8 *p0, u64 p1, const u8 *p2);
 void tl_std_alloc_vec__update__17600f7c(u8 *p0, u64 p1, const u8 *p2);
-void tl_std_alloc_vec__update__203afc38(u8 *p0, u64 p1, const u8 *p2);
 void tl_std_alloc_vec__update__21f3beda(u8 *p0, u64 p1, const u8 *p2);
-void tl_std_alloc_vec__update__2918f227(u8 *p0, u64 p1, const u8 *p2);
+void tl_std_alloc_vec__update__285a3975(u8 *p0, u64 p1, const u8 *p2);
 void tl_std_alloc_vec__update__2d26b240(u8 *p0, u64 p1, const u8 *p2);
-void tl_std_alloc_vec__update__37cb44a5(u8 *p0, u64 p1, const u8 *p2);
-void tl_std_alloc_vec__update__4df215c8(u8 *p0, u64 p1, const u8 *p2);
-void tl_std_alloc_vec__update__5e9b213b(u8 *p0, u64 p1, const u8 *p2);
+void tl_std_alloc_vec__update__339dfbf8(u8 *p0, u64 p1, const u8 *p2);
+void tl_std_alloc_vec__update__4f17977c(u8 *p0, u64 p1, const u8 *p2);
+void tl_std_alloc_vec__update__5f67b794(u8 *p0, u64 p1, const u8 *p2);
+void tl_std_alloc_vec__update__67d0f74d(u8 *p0, u64 p1, const u8 *p2);
+void tl_std_alloc_vec__update__6b69a994(u8 *p0, u64 p1, const u8 *p2);
 void tl_std_alloc_vec__update__729fc68d(u8 *p0, u64 p1, const u8 *p2);
-void tl_std_alloc_vec__update__bfe19812(u8 *p0, u64 p1, const u8 *p2);
-void tl_std_alloc_vec__update__e18592a0(u8 *p0, u64 p1, const u8 *p2);
+void tl_std_alloc_vec__update__9d55fcc3(u8 *p0, u64 p1, const u8 *p2);
+void tl_std_alloc_vec__update__dab4781d(u8 *p0, u64 p1, const u8 *p2);
 void tl_std_alloc_vec__update__e888e258(u8 *p0, u64 p1, const u8 *p2);
+void tl_std_alloc_vec__update__f3a91a87(u8 *p0, u64 p1, const u8 *p2);
+void tl_std_alloc_vec__update__fbc0822a(u8 *p0, u64 p1, const u8 *p2);
 i64 tl_std_alloc_vec__update_slice__1fbabe96(u8 *p0, const u8 *p1);
-void tl_std_alloc_vec__update_slice__9a9f980f(u8 *p0, const u8 *p1);
 void tl_std_alloc_vec__with_capacity__01c5045f(u8 *__ret, u64 p0);
 void tl_std_alloc_vec__with_capacity__01d68fda(u8 *__ret, u64 p0);
 void tl_std_alloc_vec__with_capacity__08689df3(u8 *__ret, u64 p0);
@@ -527,7 +544,6 @@ void tl_std_alloc_vec__with_capacity__cb3a6db6(u8 *__ret, u64 p0);
 void tl_std_alloc_vec__with_capacity__cc061fec(u8 *__ret, u64 p0);
 void tl_std_alloc_vec__with_capacity__cd81e3c4(u8 *__ret, u64 p0);
 void tl_std_alloc_vec__with_capacity__f2114935(u8 *__ret, u64 p0);
-void tl_std_alloc_vec__with_mut_slice_raw__08a2b17b(u8 *p0, u64 p1, const u8 *p2);
 i64 tl_std_alloc_vec__with_mut_slice_raw__7430c432(u8 *p0, u64 p1, const u8 *p2);
 
 /* <std::alloc::vec::Vec<u8>>::as_ptr<u8> */
@@ -554,6 +570,12 @@ L1:;
 u64 tl_std_alloc_vec__capacity__072d12d4(u8 *p0){
  return tl_ld_u64(tl_ptr_add(p0,8UL));
 }
+/* <std::alloc::vec::Vec<u8>>::clear<u8> */
+void tl_std_alloc_vec__clear__9efdc444(u8 *p0){
+ tl_std_ptr__drop_prefix__4a95be72(tl_ld_ptr(p0),tl_ld_u64(tl_ptr_add(p0,16UL)));
+ tl_st_u64(tl_ptr_add(p0,16UL),0UL);
+ return;
+}
 /* <std::alloc::vec::Vec<usize>>::clear<usize> */
 void tl_std_alloc_vec__clear__c6dfb2b9(u8 *p0){
  tl_std_ptr__drop_prefix__f8b267ee(tl_ld_ptr(p0),tl_ld_u64(tl_ptr_add(p0,16UL)));
@@ -562,24 +584,24 @@ void tl_std_alloc_vec__clear__c6dfb2b9(u8 *p0){
 }
 /* <std::alloc::vec::Vec<compiler::obj::elf::ObjSymbol> as Clone>::clone<compiler::obj::elf::ObjSymbol> */
 void tl_std_alloc_vec__clone__278fe49b(u8 *__ret, u8 *p0){
- u64 v8=0,v9=0;
+ u64 v6=0,v9=0;
  u8 *v13=0;
  u64 v1[3],v4[3],v16[13],v17[13];
  tl_std_alloc_vec__with_capacity__299e689e((u8*)v4,tl_ld_u64(tl_ptr_add(p0,16UL)));
  if(tl_a64_fail_is_active()) goto L0;
  tl_memmove((u8*)v1,(u8*)v4,24u);
- v8=0UL;
+ v6=0UL;
  v9=tl_ld_u64(tl_ptr_add(p0,16UL));
 L1:;
- if((v8)>=(v9)) goto L3;
- v13=tl_std_ptr__as_ref_at__0a714922(tl_ld_ptr(p0),v8);
+ if((v6)>=(v9)) goto L3;
+ v13=tl_std_ptr__as_ref_at__0a714922(tl_ld_ptr(p0),v6);
  if(tl_a64_fail_is_active()) goto L0;
  tl_compiler_obj_elf__derive_clone__49a9880b((u8*)v16,v13);
  if(tl_a64_fail_is_active()) goto L0;
  tl_memmove((u8*)v17,(u8*)v16,104u);
  tl_std_alloc_vec__push__129e3fda((u8*)v1,(u8*)v17);
  if(tl_a64_fail_is_active()) goto L0;
- v8=tl_add_u64(v8,1UL);
+ v6=tl_wadd_u64(v6,1UL);
  goto L1;
 L3:;
  tl_memcpy(__ret,(u8*)v1,24u);
@@ -590,23 +612,23 @@ L0:;
 /* <std::alloc::vec::Vec<u8> as Clone>::clone<u8> */
 void tl_std_alloc_vec__clone__d0c272a3(u8 *__ret, u8 *p0){
  u8 v16=0;
- u64 v8=0,v9=0;
+ u64 v6=0,v9=0;
  u8 *v13=0;
  u64 v1[3],v4[3];
  tl_std_alloc_vec__with_capacity__08689df3((u8*)v4,tl_ld_u64(tl_ptr_add(p0,16UL)));
  if(tl_a64_fail_is_active()) goto L0;
  tl_memmove((u8*)v1,(u8*)v4,24u);
- v8=0UL;
+ v6=0UL;
  v9=tl_ld_u64(tl_ptr_add(p0,16UL));
 L1:;
- if((v8)>=(v9)) goto L3;
- v13=tl_std_ptr__as_ref_at__bc432aec(tl_ld_ptr(p0),v8);
+ if((v6)>=(v9)) goto L3;
+ v13=tl_std_ptr__as_ref_at__bc432aec(tl_ld_ptr(p0),v6);
  if(tl_a64_fail_is_active()) goto L0;
  v16=tl_lang_int__copy__af80c049(v13);
  if(tl_a64_fail_is_active()) goto L0;
  tl_std_alloc_vec__push__69816026((u8*)v1,v16);
  if(tl_a64_fail_is_active()) goto L0;
- v8=tl_add_u64(v8,1UL);
+ v6=tl_wadd_u64(v6,1UL);
  goto L1;
 L3:;
  tl_memcpy(__ret,(u8*)v1,24u);
@@ -616,48 +638,52 @@ L0:;
 }
 /* <std::alloc::vec::Vec<u8>>::contains<u8> */
 u8 tl_std_alloc_vec__contains__60004a1c(u8 *p0, u8 *p1){
- u64 v5=0,v6=0;
+ u64 v3=0,v6=0;
  u8 *v12=0;
- v5=0UL;
+ v3=0UL;
  v6=tl_ld_u64(tl_ptr_add(p0,16UL));
 L0:;
- if((v5)>=(v6)) goto L2;
- v12=tl_std_ptr__as_ref_at__bc432aec(tl_ld_ptr(p0),v5);
+ if((v3)>=(v6)) goto L2;
+ v12=tl_std_ptr__as_ref_at__bc432aec(tl_ld_ptr(p0),v3);
  if((tl_lang_int__eq__8cf1b47b(v12,p1))==0u) goto L3;
  return ((u8)1u);
 L3:;
- v5=tl_add_u64(v5,1UL);
+ v3=tl_wadd_u64(v3,1UL);
  goto L0;
 L2:;
  return ((u8)0u);
 }
 /* <std::alloc::vec::Vec<u8> as Eq>::eq<u8> */
 u8 tl_std_alloc_vec__eq__0afa8d2f(u8 *p0, u8 *p1){
- u64 v4[2],v7[2];
+ u64 v4[2],v7[2],v8[2];
  tl_std_alloc_vec__as_slice__0fc2f43a((u8*)v4,p0);
+ tl_memmove((u8*)v8,(u8*)v4,16u);
  tl_std_alloc_vec__as_slice__0fc2f43a((u8*)v7,p1);
- return tl_lang_slice__eq__2eea22b7((u8*)v4,(u8*)v7);
+ return tl_lang_slice__eq__2eea22b7((u8*)v8,(u8*)v7);
 }
 /* <std::alloc::vec::Vec<u8>>::extend_from_slice<u8> */
 void tl_std_alloc_vec__extend_from_slice__76c92a68(u8 *p0, const u8 *p1){
- u8 v17=0;
- u64 v2=0,v6=0,v7=0,v8=0;
- u8 *v14=0,*v19=0;
+ u8 v18=0;
+ u64 v2=0,v6=0,v8=0,v9=0,v14=0;
+ u8 *v15=0,*v19=0,*v21=0;
  u64 v1[2];
  tl_memcpy(v1,p1,16u);
  v2=tl_lang_slice__len__1de54fcb((u8*)v1);
  tl_std_alloc_vec__reserve__3bad0176(p0,v2);
- v6=tl_lang_slice__len__1de54fcb((u8*)v1);
- v7=0UL;
- v8=v6;
+ v6=0UL;
+ v8=tl_lang_slice__len__1de54fcb((u8*)v1);
 L0:;
- if((v7)>=(v8)) goto L2;
- v14=tl_ld_ptr((u8*)v1);
- v17=tl_lang_int__copy__af80c049(tl_ptr_add(v14,(u64)(v7)*1UL));
- tl_std_ptr__write_at__0427e0fc(tl_ld_ptr(p0),tl_ld_u64(tl_ptr_add(p0,16UL)),v17);
- v19=tl_ptr_add(p0,16UL);
- tl_st_u64(v19,tl_add_u64(tl_ld_u64(v19),1UL));
- v7=tl_add_u64(v7,1UL);
+ if((v6)>=(v8)) goto L2;
+ v9=v6;
+ v19=tl_ld_ptr(p0);
+ v14=tl_ld_u64(tl_ptr_add(p0,16UL));
+ v15=tl_ld_ptr((u8*)v1);
+ tl_bounds((u64)(v9),tl_ld_u64((u8*)v1+8));
+ v18=tl_lang_int__copy__af80c049(tl_ptr_add(v15,(u64)(v9)*1UL));
+ tl_std_ptr__write_at__0427e0fc(v19,v14,v18);
+ v21=tl_ptr_add(p0,16UL);
+ tl_st_u64(v21,tl_add_u64(tl_ld_u64(v21),1UL));
+ v6=tl_wadd_u64(v6,1UL);
  goto L0;
 L2:;
  return;
@@ -676,7 +702,7 @@ L0:;
  if((v5)>=(v6)) goto L2;
  v9=tl_lang_int__copy__af80c049((u8*)&v1);
  tl_std_alloc_vec__push__69816026((u8*)v2,v9);
- v5=tl_add_u64(v5,1UL);
+ v5=tl_wadd_u64(v5,1UL);
  goto L0;
 L2:;
  tl_memcpy(__ret,(u8*)v2,24u);
@@ -695,7 +721,7 @@ L0:;
  if((v5)>=(v6)) goto L2;
  v9=tl_lang_int__copy__2010e18a((u8*)&v1);
  tl_std_alloc_vec__push__bccde0c0((u8*)v2,v9);
- v5=tl_add_u64(v5,1UL);
+ v5=tl_wadd_u64(v5,1UL);
  goto L0;
 L2:;
  tl_memcpy(__ret,(u8*)v2,24u);
@@ -715,7 +741,7 @@ L0:;
  if((v5)>=(v6)) goto L2;
  v9=tl_lang_int__copy__c1452c4e((u8*)&v1);
  tl_std_alloc_vec__push__304c0640((u8*)v2,v9);
- v5=tl_add_u64(v5,1UL);
+ v5=tl_wadd_u64(v5,1UL);
  goto L0;
 L2:;
  tl_memcpy(__ret,(u8*)v2,24u);
@@ -858,7 +884,7 @@ L1:;
 }
 /* <std::alloc::vec::Vec<(std::alloc::string::String, std::alloc::string::String, std::alloc::string::String)>>::grow<(std::alloc::string::String, std::alloc::string::String, std::alloc::string::String)> */
 void tl_std_alloc_vec__grow__06b808ea(u8 *p0){
- tl_std_alloc_vec__reserve__3b2693cb(p0,1UL);
+ tl_std_alloc_vec__reserve__438c9d0d(p0,1UL);
  return;
 }
 /* <std::alloc::vec::Vec<compiler::passes::plugin_wire::LiveSlotInfo>>::grow<compiler::passes::plugin_wire::LiveSlotInfo> */
@@ -873,7 +899,7 @@ void tl_std_alloc_vec__grow__0ab2e96d(u8 *p0){
 }
 /* <std::alloc::vec::Vec<std::alloc::vec::Vec<usize>>>::grow<std::alloc::vec::Vec<usize>> */
 void tl_std_alloc_vec__grow__0ab47705(u8 *p0){
- tl_std_alloc_vec__reserve__2fb6d884(p0,1UL);
+ tl_std_alloc_vec__reserve__068b0f21(p0,1UL);
  return;
 }
 /* <std::alloc::vec::Vec<compiler::driver::a64_lower::PeepSlive>>::grow<compiler::driver::a64_lower::PeepSlive> */
@@ -938,7 +964,7 @@ void tl_std_alloc_vec__grow__263c06a3(u8 *p0){
 }
 /* <std::alloc::vec::Vec<(std::alloc::string::String, compiler::driver::a64_lower::LoweredVal)>>::grow<(std::alloc::string::String, compiler::driver::a64_lower::LoweredVal)> */
 void tl_std_alloc_vec__grow__26d1d1c5(u8 *p0){
- tl_std_alloc_vec__reserve__37eb60cb(p0,1UL);
+ tl_std_alloc_vec__reserve__31d4fe53(p0,1UL);
  return;
 }
 /* <std::alloc::vec::Vec<std::alloc::arena::Id<compiler::front::parse::Pat>>>::grow<std::alloc::arena::Id<compiler::front::parse::Pat>> */
@@ -978,7 +1004,7 @@ void tl_std_alloc_vec__grow__5100f539(u8 *p0){
 }
 /* <std::alloc::vec::Vec<compiler::driver::a64_mono::MonoTy>>::grow<compiler::driver::a64_mono::MonoTy> */
 void tl_std_alloc_vec__grow__5b282113(u8 *p0){
- tl_std_alloc_vec__reserve__48f749c7(p0,1UL);
+ tl_std_alloc_vec__reserve__3b2693cb(p0,1UL);
  return;
 }
 /* <std::alloc::vec::Vec<compiler::front::parse::PatElem>>::grow<compiler::front::parse::PatElem> */
@@ -1013,7 +1039,7 @@ void tl_std_alloc_vec__grow__895d99d9(u8 *p0){
 }
 /* <std::alloc::vec::Vec<compiler::front::lex::FmtPiece>>::grow<compiler::front::lex::FmtPiece> */
 void tl_std_alloc_vec__grow__9005b86b(u8 *p0){
- tl_std_alloc_vec__reserve__04706ee9(p0,1UL);
+ tl_std_alloc_vec__reserve__5a50730c(p0,1UL);
  return;
 }
 /* <std::alloc::vec::Vec<compiler::driver::workspace::DepSpec>>::grow<compiler::driver::workspace::DepSpec> */
@@ -1054,6 +1080,11 @@ void tl_std_alloc_vec__grow__d72d0651(u8 *p0){
 /* <std::alloc::vec::Vec<compiler::driver::workspace::CratePlanNode>>::grow<compiler::driver::workspace::CratePlanNode> */
 void tl_std_alloc_vec__grow__d8035515(u8 *p0){
  tl_std_alloc_vec__reserve__32b19252(p0,1UL);
+ return;
+}
+/* <std::alloc::vec::Vec<compiler::driver::workspace::LoadedFile>>::grow<compiler::driver::workspace::LoadedFile> */
+void tl_std_alloc_vec__grow__e1692c24(u8 *p0){
+ tl_std_alloc_vec__reserve__04706ee9(p0,1UL);
  return;
 }
 /* <std::alloc::vec::Vec<compiler::front::parse::TupleFieldAst>>::grow<compiler::front::parse::TupleFieldAst> */
@@ -1156,6 +1187,25 @@ L1:;
  tl_memcpy(__ret,(u8*)v1,16u);
  return;
 }
+/* <std::alloc::vec::Vec<compiler::front::parse::Item>>::pop<compiler::front::parse::Item> */
+void tl_std_alloc_vec__pop__55cc4c7a(u8 *__ret, u8 *p0){
+ u8 *v7=0;
+ u64 v1[70],v14[69];
+ if((((u8)((tl_ld_u64(tl_ptr_add(p0,16UL)))==(0UL)?1u:0u)))==0u) goto L0;
+ memset((u8*)v1,0,560u);
+ tl_st_u32((u8*)v1,0u);
+ goto L1;
+L0:;
+ v7=tl_ptr_add(p0,16UL);
+ tl_st_u64(v7,tl_sub_u64(tl_ld_u64(v7),1UL));
+ memset((u8*)v1,0,560u);
+ tl_st_u32((u8*)v1,1u);
+ tl_std_ptr__take_at__1c7ca61f((u8*)v14,tl_ld_ptr(p0),tl_ld_u64(tl_ptr_add(p0,16UL)));
+ tl_memmove(tl_ptr_add((u8*)v1,8UL),(u8*)v14,552u);
+L1:;
+ tl_memcpy(__ret,(u8*)v1,560u);
+ return;
+}
 /* <std::alloc::vec::Vec<compiler::driver::c_lower::CLocal>>::pop<compiler::driver::c_lower::CLocal> */
 void tl_std_alloc_vec__pop__56143a80(u8 *__ret, u8 *p0){
  u8 *v7=0;
@@ -1173,6 +1223,25 @@ L0:;
  tl_memmove(tl_ptr_add((u8*)v1,8UL),(u8*)v14,72u);
 L1:;
  tl_memcpy(__ret,(u8*)v1,80u);
+ return;
+}
+/* <std::alloc::vec::Vec<compiler::driver::c_lower::CLoop>>::pop<compiler::driver::c_lower::CLoop> */
+void tl_std_alloc_vec__pop__7738d1e8(u8 *__ret, u8 *p0){
+ u8 *v7=0;
+ u64 v1[11],v14[10];
+ if((((u8)((tl_ld_u64(tl_ptr_add(p0,16UL)))==(0UL)?1u:0u)))==0u) goto L0;
+ memset((u8*)v1,0,88u);
+ tl_st_u32((u8*)v1,0u);
+ goto L1;
+L0:;
+ v7=tl_ptr_add(p0,16UL);
+ tl_st_u64(v7,tl_sub_u64(tl_ld_u64(v7),1UL));
+ memset((u8*)v1,0,88u);
+ tl_st_u32((u8*)v1,1u);
+ tl_std_ptr__take_at__2144d9b5((u8*)v14,tl_ld_ptr(p0),tl_ld_u64(tl_ptr_add(p0,16UL)));
+ tl_memmove(tl_ptr_add((u8*)v1,8UL),(u8*)v14,80u);
+L1:;
+ tl_memcpy(__ret,(u8*)v1,88u);
  return;
 }
 /* <std::alloc::vec::Vec<compiler::driver::a64_lower::LoopEntry>>::pop<compiler::driver::a64_lower::LoopEntry> */
@@ -1235,20 +1304,20 @@ L1:;
 /* <std::alloc::vec::Vec<compiler::driver::workspace::CratePlanNode>>::pop<compiler::driver::workspace::CratePlanNode> */
 void tl_std_alloc_vec__pop__a807cf8a(u8 *__ret, u8 *p0){
  u8 *v7=0;
- u64 v1[77],v14[76];
+ u64 v1[81],v14[80];
  if((((u8)((tl_ld_u64(tl_ptr_add(p0,16UL)))==(0UL)?1u:0u)))==0u) goto L0;
- memset((u8*)v1,0,616u);
+ memset((u8*)v1,0,648u);
  tl_st_u32((u8*)v1,0u);
  goto L1;
 L0:;
  v7=tl_ptr_add(p0,16UL);
  tl_st_u64(v7,tl_sub_u64(tl_ld_u64(v7),1UL));
- memset((u8*)v1,0,616u);
+ memset((u8*)v1,0,648u);
  tl_st_u32((u8*)v1,1u);
  tl_std_ptr__take_at__34b247bf((u8*)v14,tl_ld_ptr(p0),tl_ld_u64(tl_ptr_add(p0,16UL)));
- tl_memmove(tl_ptr_add((u8*)v1,8UL),(u8*)v14,608u);
+ tl_memmove(tl_ptr_add((u8*)v1,8UL),(u8*)v14,640u);
 L1:;
- tl_memcpy(__ret,(u8*)v1,616u);
+ tl_memcpy(__ret,(u8*)v1,648u);
  return;
 }
 /* <std::alloc::vec::Vec<compiler::driver::a64_lower::FailFrameEntry>>::pop<compiler::driver::a64_lower::FailFrameEntry> */
@@ -1504,8 +1573,8 @@ L1:;
 /* <std::alloc::vec::Vec<compiler::driver::workspace::CratePlanNode>>::push<compiler::driver::workspace::CratePlanNode> */
 void tl_std_alloc_vec__push__2e3f6650(u8 *p0, const u8 *p1){
  u8 *v13=0,*v15=0;
- u64 v1[76];
- tl_memcpy(v1,p1,608u);
+ u64 v1[80];
+ tl_memcpy(v1,p1,640u);
  if((((u8)((tl_ld_u64(tl_ptr_add(p0,16UL)))==(tl_ld_u64(tl_ptr_add(p0,8UL)))?1u:0u)))==0u) goto L0;
  tl_std_alloc_vec__grow__d8035515(p0);
  goto L1;
@@ -1678,8 +1747,8 @@ L1:;
 /* <std::alloc::vec::Vec<compiler::front::parse::TraitMember>>::push<compiler::front::parse::TraitMember> */
 void tl_std_alloc_vec__push__4176e1c2(u8 *p0, const u8 *p1){
  u8 *v13=0,*v15=0;
- u64 v1[68];
- tl_memcpy(v1,p1,544u);
+ u64 v1[69];
+ tl_memcpy(v1,p1,552u);
  if((((u8)((tl_ld_u64(tl_ptr_add(p0,16UL)))==(tl_ld_u64(tl_ptr_add(p0,8UL)))?1u:0u)))==0u) goto L0;
  tl_std_alloc_vec__grow__23e5ae60(p0);
  goto L1;
@@ -1756,8 +1825,8 @@ L1:;
 /* <std::alloc::vec::Vec<compiler::driver::workspace::LoadedCrate>>::push<compiler::driver::workspace::LoadedCrate> */
 void tl_std_alloc_vec__push__5df73670(u8 *p0, const u8 *p1){
  u8 *v13=0,*v15=0;
- u64 v1[121];
- tl_memcpy(v1,p1,968u);
+ u64 v1[127];
+ tl_memcpy(v1,p1,1016u);
  if((((u8)((tl_ld_u64(tl_ptr_add(p0,16UL)))==(tl_ld_u64(tl_ptr_add(p0,8UL)))?1u:0u)))==0u) goto L0;
  tl_std_alloc_vec__grow__2278e50d(p0);
  goto L1;
@@ -1793,7 +1862,7 @@ void tl_std_alloc_vec__push__7a955184(u8 *p0, const u8 *p1){
  goto L1;
 L0:;
 L1:;
- v13=tl_lang_ptr__add__5a8a5cc2(tl_ld_ptr(p0),tl_ld_u64(tl_ptr_add(p0,16UL)));
+ v13=tl_lang_ptr__add__9d65e9ba(tl_ld_ptr(p0),tl_ld_u64(tl_ptr_add(p0,16UL)));
  tl_lang_ptr__write__7e5e781f(v13,(u8*)v1);
  v15=tl_ptr_add(p0,16UL);
  tl_st_u64(v15,tl_add_u64(tl_ld_u64(v15),1UL));
@@ -1941,11 +2010,27 @@ L1:;
  tl_st_u64(v15,tl_add_u64(tl_ld_u64(v15),1UL));
  return;
 }
+/* <std::alloc::vec::Vec<compiler::driver::workspace::LoadedFile>>::push<compiler::driver::workspace::LoadedFile> */
+void tl_std_alloc_vec__push__c9967bfa(u8 *p0, const u8 *p1){
+ u8 *v13=0,*v15=0;
+ u64 v1[31];
+ tl_memcpy(v1,p1,248u);
+ if((((u8)((tl_ld_u64(tl_ptr_add(p0,16UL)))==(tl_ld_u64(tl_ptr_add(p0,8UL)))?1u:0u)))==0u) goto L0;
+ tl_std_alloc_vec__grow__e1692c24(p0);
+ goto L1;
+L0:;
+L1:;
+ v13=tl_lang_ptr__add__5a8a5cc2(tl_ld_ptr(p0),tl_ld_u64(tl_ptr_add(p0,16UL)));
+ tl_lang_ptr__write__b5f7959d(v13,(u8*)v1);
+ v15=tl_ptr_add(p0,16UL);
+ tl_st_u64(v15,tl_add_u64(tl_ld_u64(v15),1UL));
+ return;
+}
 /* <std::alloc::vec::Vec<compiler::driver::a64_mono::MonoExtraFile>>::push<compiler::driver::a64_mono::MonoExtraFile> */
 void tl_std_alloc_vec__push__ca969e22(u8 *p0, const u8 *p1){
  u8 *v13=0,*v15=0;
- u64 v1[48];
- tl_memcpy(v1,p1,384u);
+ u64 v1[54];
+ tl_memcpy(v1,p1,432u);
  if((((u8)((tl_ld_u64(tl_ptr_add(p0,16UL)))==(tl_ld_u64(tl_ptr_add(p0,8UL)))?1u:0u)))==0u) goto L0;
  tl_std_alloc_vec__grow__2e4693dc(p0);
  goto L1;
@@ -2075,7 +2160,7 @@ void tl_std_alloc_vec__reserve__04706ee9(u8 *p0, u64 p1){
  return;
 L0:;
  v11=tl_std_alloc_alloc__checked_cap_add(tl_ld_u64(tl_ptr_add(p0,16UL)),p1);
- v13=tl_std_mem__size_of__6dabaafc();
+ v13=tl_std_mem__size_of__c8350723();
  v14=tl_lang_int__cast_unsigned__6c098a96(tl_u64_to_i64(9223372036854775807UL));
  if((((u8)((tl_ld_u64(tl_ptr_add(p0,8UL)))==(0UL)?1u:0u)))==0u) goto L2;
  if((((u8)((v11)<(4UL)?1u:0u)))==0u) goto L4;
@@ -2116,13 +2201,73 @@ L9:;
 L3:;
  v54=v30;
  tl_std_alloc_alloc__check_array_size(v54,v13);
- v56=tl_std_alloc_alloc__alloc_array__066625ce(v54);
+ v56=tl_std_alloc_alloc__alloc_array__659393c4(v54);
  tl_std_ptr__move_nonoverlapping__30e63487(tl_ld_ptr(p0),v56,tl_ld_u64(tl_ptr_add(p0,16UL)));
  v63=tl_ld_ptr(p0);
  v66=tl_ld_u64(tl_ptr_add(p0,8UL));
  tl_st_ptr(p0,v56);
  tl_st_u64(tl_ptr_add(p0,8UL),v54);
  tl_std_alloc_alloc__dealloc_array__553c79c6(v63,v66);
+ return;
+}
+/* <std::alloc::vec::Vec<(usize, compiler::driver::c_lower::CVal)>>::reserve<(usize, compiler::driver::c_lower::CVal)> */
+void tl_std_alloc_vec__reserve__068b0f21(u8 *p0, u64 p1){
+ u8 v22=0,v42=0;
+ u64 v6=0,v11=0,v13=0,v14=0,v26=0,v29=0,v30=0,v35=0,v40=0,v48=0,v49=0,v54=0,v66=0;
+ u8 *v56=0,*v63=0;
+ v6=tl_sub_u64(tl_ld_u64(tl_ptr_add(p0,8UL)),tl_ld_u64(tl_ptr_add(p0,16UL)));
+ if((((u8)((p1)<=(v6)?1u:0u)))==0u) goto L0;
+ return;
+L0:;
+ v11=tl_std_alloc_alloc__checked_cap_add(tl_ld_u64(tl_ptr_add(p0,16UL)),p1);
+ v13=tl_std_mem__size_of__29b50ddc();
+ v14=tl_lang_int__cast_unsigned__6c098a96(tl_u64_to_i64(9223372036854775807UL));
+ if((((u8)((tl_ld_u64(tl_ptr_add(p0,8UL)))==(0UL)?1u:0u)))==0u) goto L2;
+ if((((u8)((v11)<(4UL)?1u:0u)))==0u) goto L4;
+ if((((u8)((v13)==(0UL)?1u:0u)))!=0u) goto L6;
+ v26=tl_div_u64(v14,v13);
+ v22=((u8)((4UL)<=(v26)?1u:0u));
+ goto L7;
+L6:;
+ v22=(u8)1u;
+L7:;
+ if((v22)==0u) goto L4;
+ v29=4UL;
+ goto L5;
+L4:;
+ v29=v11;
+L5:;
+ v30=v29;
+ goto L3;
+L2:;
+ v35=tl_div_u64(18446744073709551615UL,2UL);
+ if((((u8)((tl_ld_u64(tl_ptr_add(p0,8UL)))<=(v35)?1u:0u)))==0u) goto L8;
+ v40=tl_mul_u64(tl_ld_u64(tl_ptr_add(p0,8UL)),2UL);
+ if((((u8)((v40)>=(v11)?1u:0u)))==0u) goto L8;
+ if((((u8)((v13)==(0UL)?1u:0u)))!=0u) goto L10;
+ v48=tl_mul_u64(tl_ld_u64(tl_ptr_add(p0,8UL)),2UL);
+ v49=tl_div_u64(v14,v13);
+ v42=((u8)((v48)<=(v49)?1u:0u));
+ goto L11;
+L10:;
+ v42=(u8)1u;
+L11:;
+ if((v42)==0u) goto L8;
+ v30=tl_mul_u64(tl_ld_u64(tl_ptr_add(p0,8UL)),2UL);
+ goto L9;
+L8:;
+ v30=v11;
+L9:;
+L3:;
+ v54=v30;
+ tl_std_alloc_alloc__check_array_size(v54,v13);
+ v56=tl_std_alloc_alloc__alloc_array__2b45cef2(v54);
+ tl_std_ptr__move_nonoverlapping__0e789071(tl_ld_ptr(p0),v56,tl_ld_u64(tl_ptr_add(p0,16UL)));
+ v63=tl_ld_ptr(p0);
+ v66=tl_ld_u64(tl_ptr_add(p0,8UL));
+ tl_st_ptr(p0,v56);
+ tl_st_u64(tl_ptr_add(p0,8UL),v54);
+ tl_std_alloc_alloc__dealloc_array__05730b92(v63,v66);
  return;
 }
 /* <std::alloc::vec::Vec<std::alloc::arena::Id<compiler::front::parse::TypeAst>>>::reserve<std::alloc::arena::Id<compiler::front::parse::TypeAst>> */
@@ -2725,8 +2870,8 @@ L3:;
  tl_std_alloc_alloc__dealloc_array__4e99e04c(v63,v66);
  return;
 }
-/* <std::alloc::vec::Vec<std::alloc::vec::Vec<std::alloc::arena::Id<compiler::front::parse::Block>>>>::reserve<std::alloc::vec::Vec<std::alloc::arena::Id<compiler::front::parse::Block>>> */
-void tl_std_alloc_vec__reserve__2fb6d884(u8 *p0, u64 p1){
+/* <std::alloc::vec::Vec<(std::alloc::string::String, usize, std::alloc::arena::Id<compiler::front::parse::Item>)>>::reserve<(std::alloc::string::String, usize, std::alloc::arena::Id<compiler::front::parse::Item>)> */
+void tl_std_alloc_vec__reserve__31d4fe53(u8 *p0, u64 p1){
  u8 v22=0,v42=0;
  u64 v6=0,v11=0,v13=0,v14=0,v26=0,v29=0,v30=0,v35=0,v40=0,v48=0,v49=0,v54=0,v66=0;
  u8 *v56=0,*v63=0;
@@ -2735,7 +2880,7 @@ void tl_std_alloc_vec__reserve__2fb6d884(u8 *p0, u64 p1){
  return;
 L0:;
  v11=tl_std_alloc_alloc__checked_cap_add(tl_ld_u64(tl_ptr_add(p0,16UL)),p1);
- v13=tl_std_mem__size_of__29b50ddc();
+ v13=tl_std_mem__size_of__463fd2f5();
  v14=tl_lang_int__cast_unsigned__6c098a96(tl_u64_to_i64(9223372036854775807UL));
  if((((u8)((tl_ld_u64(tl_ptr_add(p0,8UL)))==(0UL)?1u:0u)))==0u) goto L2;
  if((((u8)((v11)<(4UL)?1u:0u)))==0u) goto L4;
@@ -2776,13 +2921,13 @@ L9:;
 L3:;
  v54=v30;
  tl_std_alloc_alloc__check_array_size(v54,v13);
- v56=tl_std_alloc_alloc__alloc_array__7d58c5a4(v54);
- tl_std_ptr__move_nonoverlapping__0e789071(tl_ld_ptr(p0),v56,tl_ld_u64(tl_ptr_add(p0,16UL)));
+ v56=tl_std_alloc_alloc__alloc_array__096fa1b2(v54);
+ tl_std_ptr__move_nonoverlapping__066de637(tl_ld_ptr(p0),v56,tl_ld_u64(tl_ptr_add(p0,16UL)));
  v63=tl_ld_ptr(p0);
  v66=tl_ld_u64(tl_ptr_add(p0,8UL));
  tl_st_ptr(p0,v56);
  tl_st_u64(tl_ptr_add(p0,8UL),v54);
- tl_std_alloc_alloc__dealloc_array__05730b92(v63,v66);
+ tl_std_alloc_alloc__dealloc_array__0381e0bc(v63,v66);
  return;
 }
 /* <std::alloc::vec::Vec<compiler::driver::workspace::CratePlanNode>>::reserve<compiler::driver::workspace::CratePlanNode> */
@@ -2965,66 +3110,6 @@ L3:;
  tl_std_alloc_alloc__dealloc_array__d2de251c(v63,v66);
  return;
 }
-/* <std::alloc::vec::Vec<(std::alloc::string::String, u32, u32, bool)>>::reserve<(std::alloc::string::String, u32, u32, bool)> */
-void tl_std_alloc_vec__reserve__37eb60cb(u8 *p0, u64 p1){
- u8 v22=0,v42=0;
- u64 v6=0,v11=0,v13=0,v14=0,v26=0,v29=0,v30=0,v35=0,v40=0,v48=0,v49=0,v54=0,v66=0;
- u8 *v56=0,*v63=0;
- v6=tl_sub_u64(tl_ld_u64(tl_ptr_add(p0,8UL)),tl_ld_u64(tl_ptr_add(p0,16UL)));
- if((((u8)((p1)<=(v6)?1u:0u)))==0u) goto L0;
- return;
-L0:;
- v11=tl_std_alloc_alloc__checked_cap_add(tl_ld_u64(tl_ptr_add(p0,16UL)),p1);
- v13=tl_std_mem__size_of__463fd2f5();
- v14=tl_lang_int__cast_unsigned__6c098a96(tl_u64_to_i64(9223372036854775807UL));
- if((((u8)((tl_ld_u64(tl_ptr_add(p0,8UL)))==(0UL)?1u:0u)))==0u) goto L2;
- if((((u8)((v11)<(4UL)?1u:0u)))==0u) goto L4;
- if((((u8)((v13)==(0UL)?1u:0u)))!=0u) goto L6;
- v26=tl_div_u64(v14,v13);
- v22=((u8)((4UL)<=(v26)?1u:0u));
- goto L7;
-L6:;
- v22=(u8)1u;
-L7:;
- if((v22)==0u) goto L4;
- v29=4UL;
- goto L5;
-L4:;
- v29=v11;
-L5:;
- v30=v29;
- goto L3;
-L2:;
- v35=tl_div_u64(18446744073709551615UL,2UL);
- if((((u8)((tl_ld_u64(tl_ptr_add(p0,8UL)))<=(v35)?1u:0u)))==0u) goto L8;
- v40=tl_mul_u64(tl_ld_u64(tl_ptr_add(p0,8UL)),2UL);
- if((((u8)((v40)>=(v11)?1u:0u)))==0u) goto L8;
- if((((u8)((v13)==(0UL)?1u:0u)))!=0u) goto L10;
- v48=tl_mul_u64(tl_ld_u64(tl_ptr_add(p0,8UL)),2UL);
- v49=tl_div_u64(v14,v13);
- v42=((u8)((v48)<=(v49)?1u:0u));
- goto L11;
-L10:;
- v42=(u8)1u;
-L11:;
- if((v42)==0u) goto L8;
- v30=tl_mul_u64(tl_ld_u64(tl_ptr_add(p0,8UL)),2UL);
- goto L9;
-L8:;
- v30=v11;
-L9:;
-L3:;
- v54=v30;
- tl_std_alloc_alloc__check_array_size(v54,v13);
- v56=tl_std_alloc_alloc__alloc_array__096fa1b2(v54);
- tl_std_ptr__move_nonoverlapping__066de637(tl_ld_ptr(p0),v56,tl_ld_u64(tl_ptr_add(p0,16UL)));
- v63=tl_ld_ptr(p0);
- v66=tl_ld_u64(tl_ptr_add(p0,8UL));
- tl_st_ptr(p0,v56);
- tl_st_u64(tl_ptr_add(p0,8UL),v54);
- tl_std_alloc_alloc__dealloc_array__0381e0bc(v63,v66);
- return;
-}
 /* <std::alloc::vec::Vec<compiler::driver::c_lower::CLoop>>::reserve<compiler::driver::c_lower::CLoop> */
 void tl_std_alloc_vec__reserve__3b2693cb(u8 *p0, u64 p1){
  u8 v22=0,v42=0;
@@ -3035,7 +3120,7 @@ void tl_std_alloc_vec__reserve__3b2693cb(u8 *p0, u64 p1){
  return;
 L0:;
  v11=tl_std_alloc_alloc__checked_cap_add(tl_ld_u64(tl_ptr_add(p0,16UL)),p1);
- v13=tl_std_mem__size_of__173a5193();
+ v13=tl_std_mem__size_of__6500d9a2();
  v14=tl_lang_int__cast_unsigned__6c098a96(tl_u64_to_i64(9223372036854775807UL));
  if((((u8)((tl_ld_u64(tl_ptr_add(p0,8UL)))==(0UL)?1u:0u)))==0u) goto L2;
  if((((u8)((v11)<(4UL)?1u:0u)))==0u) goto L4;
@@ -3077,12 +3162,12 @@ L3:;
  v54=v30;
  tl_std_alloc_alloc__check_array_size(v54,v13);
  v56=tl_std_alloc_alloc__alloc_array__005bd25a(v54);
- tl_std_ptr__move_nonoverlapping__189c5b49(tl_ld_ptr(p0),v56,tl_ld_u64(tl_ptr_add(p0,16UL)));
+ tl_std_ptr__move_nonoverlapping__02d84857(tl_ld_ptr(p0),v56,tl_ld_u64(tl_ptr_add(p0,16UL)));
  v63=tl_ld_ptr(p0);
  v66=tl_ld_u64(tl_ptr_add(p0,8UL));
  tl_st_ptr(p0,v56);
  tl_st_u64(tl_ptr_add(p0,8UL),v54);
- tl_std_alloc_alloc__dealloc_array__2ff8b3e6(v63,v66);
+ tl_std_alloc_alloc__dealloc_array__16d1cf7c(v63,v66);
  return;
 }
 /* <std::alloc::vec::Vec<compiler::front::parse::ImplMember>>::reserve<compiler::front::parse::ImplMember> */
@@ -3385,8 +3470,8 @@ L3:;
  tl_std_alloc_alloc__dealloc_array__9a38ba5a(v63,v66);
  return;
 }
-/* <std::alloc::vec::Vec<compiler::passes::plugin_wire::FunFrameLayout>>::reserve<compiler::passes::plugin_wire::FunFrameLayout> */
-void tl_std_alloc_vec__reserve__48f749c7(u8 *p0, u64 p1){
+/* <std::alloc::vec::Vec<compiler::driver::workspace::ModuleExports>>::reserve<compiler::driver::workspace::ModuleExports> */
+void tl_std_alloc_vec__reserve__438c9d0d(u8 *p0, u64 p1){
  u8 v22=0,v42=0;
  u64 v6=0,v11=0,v13=0,v14=0,v26=0,v29=0,v30=0,v35=0,v40=0,v48=0,v49=0,v54=0,v66=0;
  u8 *v56=0,*v63=0;
@@ -3395,7 +3480,7 @@ void tl_std_alloc_vec__reserve__48f749c7(u8 *p0, u64 p1){
  return;
 L0:;
  v11=tl_std_alloc_alloc__checked_cap_add(tl_ld_u64(tl_ptr_add(p0,16UL)),p1);
- v13=tl_std_mem__size_of__6500d9a2();
+ v13=tl_std_mem__size_of__173a5193();
  v14=tl_lang_int__cast_unsigned__6c098a96(tl_u64_to_i64(9223372036854775807UL));
  if((((u8)((tl_ld_u64(tl_ptr_add(p0,8UL)))==(0UL)?1u:0u)))==0u) goto L2;
  if((((u8)((v11)<(4UL)?1u:0u)))==0u) goto L4;
@@ -3436,13 +3521,13 @@ L9:;
 L3:;
  v54=v30;
  tl_std_alloc_alloc__check_array_size(v54,v13);
- v56=tl_std_alloc_alloc__alloc_array__4edefeca(v54);
- tl_std_ptr__move_nonoverlapping__02d84857(tl_ld_ptr(p0),v56,tl_ld_u64(tl_ptr_add(p0,16UL)));
+ v56=tl_std_alloc_alloc__alloc_array__0d4733a6(v54);
+ tl_std_ptr__move_nonoverlapping__189c5b49(tl_ld_ptr(p0),v56,tl_ld_u64(tl_ptr_add(p0,16UL)));
  v63=tl_ld_ptr(p0);
  v66=tl_ld_u64(tl_ptr_add(p0,8UL));
  tl_st_ptr(p0,v56);
  tl_st_u64(tl_ptr_add(p0,8UL),v54);
- tl_std_alloc_alloc__dealloc_array__16d1cf7c(v63,v66);
+ tl_std_alloc_alloc__dealloc_array__2ff8b3e6(v63,v66);
  return;
 }
 /* <std::alloc::vec::Vec<usize>>::reserve<usize> */
@@ -3623,6 +3708,66 @@ L3:;
  tl_st_ptr(p0,v56);
  tl_st_u64(tl_ptr_add(p0,8UL),v54);
  tl_std_alloc_alloc__dealloc_array__a86ce7cc(v63,v66);
+ return;
+}
+/* <std::alloc::vec::Vec<compiler::front::lex::FmtPiece>>::reserve<compiler::front::lex::FmtPiece> */
+void tl_std_alloc_vec__reserve__5a50730c(u8 *p0, u64 p1){
+ u8 v22=0,v42=0;
+ u64 v6=0,v11=0,v13=0,v14=0,v26=0,v29=0,v30=0,v35=0,v40=0,v48=0,v49=0,v54=0,v66=0;
+ u8 *v56=0,*v63=0;
+ v6=tl_sub_u64(tl_ld_u64(tl_ptr_add(p0,8UL)),tl_ld_u64(tl_ptr_add(p0,16UL)));
+ if((((u8)((p1)<=(v6)?1u:0u)))==0u) goto L0;
+ return;
+L0:;
+ v11=tl_std_alloc_alloc__checked_cap_add(tl_ld_u64(tl_ptr_add(p0,16UL)),p1);
+ v13=tl_std_mem__size_of__6dabaafc();
+ v14=tl_lang_int__cast_unsigned__6c098a96(tl_u64_to_i64(9223372036854775807UL));
+ if((((u8)((tl_ld_u64(tl_ptr_add(p0,8UL)))==(0UL)?1u:0u)))==0u) goto L2;
+ if((((u8)((v11)<(4UL)?1u:0u)))==0u) goto L4;
+ if((((u8)((v13)==(0UL)?1u:0u)))!=0u) goto L6;
+ v26=tl_div_u64(v14,v13);
+ v22=((u8)((4UL)<=(v26)?1u:0u));
+ goto L7;
+L6:;
+ v22=(u8)1u;
+L7:;
+ if((v22)==0u) goto L4;
+ v29=4UL;
+ goto L5;
+L4:;
+ v29=v11;
+L5:;
+ v30=v29;
+ goto L3;
+L2:;
+ v35=tl_div_u64(18446744073709551615UL,2UL);
+ if((((u8)((tl_ld_u64(tl_ptr_add(p0,8UL)))<=(v35)?1u:0u)))==0u) goto L8;
+ v40=tl_mul_u64(tl_ld_u64(tl_ptr_add(p0,8UL)),2UL);
+ if((((u8)((v40)>=(v11)?1u:0u)))==0u) goto L8;
+ if((((u8)((v13)==(0UL)?1u:0u)))!=0u) goto L10;
+ v48=tl_mul_u64(tl_ld_u64(tl_ptr_add(p0,8UL)),2UL);
+ v49=tl_div_u64(v14,v13);
+ v42=((u8)((v48)<=(v49)?1u:0u));
+ goto L11;
+L10:;
+ v42=(u8)1u;
+L11:;
+ if((v42)==0u) goto L8;
+ v30=tl_mul_u64(tl_ld_u64(tl_ptr_add(p0,8UL)),2UL);
+ goto L9;
+L8:;
+ v30=v11;
+L9:;
+L3:;
+ v54=v30;
+ tl_std_alloc_alloc__check_array_size(v54,v13);
+ v56=tl_std_alloc_alloc__alloc_array__066625ce(v54);
+ tl_std_ptr__move_nonoverlapping__fb3cc981(tl_ld_ptr(p0),v56,tl_ld_u64(tl_ptr_add(p0,16UL)));
+ v63=tl_ld_ptr(p0);
+ v66=tl_ld_u64(tl_ptr_add(p0,8UL));
+ tl_st_ptr(p0,v56);
+ tl_st_u64(tl_ptr_add(p0,8UL),v54);
+ tl_std_alloc_alloc__dealloc_array__64c75cb4(v63,v66);
  return;
 }
 /* <std::alloc::vec::Vec<compiler::front::parse::PathSegKind>>::reserve<compiler::front::parse::PathSegKind> */
@@ -4505,51 +4650,12 @@ void tl_std_alloc_vec__update__035efeb6(u8 *p0, u64 p1, const u8 *p2){
 L0:;
  return;
 }
-/* <std::alloc::vec::Vec<usize>>::update<(u64, u64), usize> */
-void tl_std_alloc_vec__update__111ed93b(u8 *p0, u64 p1, const u8 *p2){
- u8 *v5=0;
- u64 v2[2];
- tl_memcpy(v2,p2,16u);
- v5=tl_lang_ptr__add__05e12f38(tl_ld_ptr(p0),p1);
- if(tl_a64_fail_is_active()) goto L0;
- tl_lang_ptr__with_mut__035aea0a(v5,(u8*)v2);
- if(tl_a64_fail_is_active()) goto L0;
- return;
-L0:;
- return;
-}
-/* <std::alloc::vec::Vec<compiler::driver::a64_mono::MonoFieldLayout>>::update<(u64, u64), compiler::driver::a64_mono::MonoFieldLayout> */
-void tl_std_alloc_vec__update__124d288a(u8 *p0, u64 p1, const u8 *p2){
- u8 *v5=0;
- u64 v2[2];
- tl_memcpy(v2,p2,16u);
- v5=tl_lang_ptr__add__4e61f97e(tl_ld_ptr(p0),p1);
- if(tl_a64_fail_is_active()) goto L0;
- tl_lang_ptr__with_mut__035aea0a(v5,(u8*)v2);
- if(tl_a64_fail_is_active()) goto L0;
- return;
-L0:;
- return;
-}
 /* <std::alloc::vec::Vec<bool>>::update<(u64, u64), (), bool> */
 void tl_std_alloc_vec__update__17600f7c(u8 *p0, u64 p1, const u8 *p2){
  u8 *v5=0;
  u64 v2[2];
  tl_memcpy(v2,p2,16u);
  v5=tl_lang_ptr__add__13248446(tl_ld_ptr(p0),p1);
- if(tl_a64_fail_is_active()) goto L0;
- tl_lang_ptr__with_mut__035aea0a(v5,(u8*)v2);
- if(tl_a64_fail_is_active()) goto L0;
- return;
-L0:;
- return;
-}
-/* <std::alloc::vec::Vec<compiler::driver::c_lower::CDecl>>::update<(u64, u64), compiler::driver::c_lower::CDecl> */
-void tl_std_alloc_vec__update__203afc38(u8 *p0, u64 p1, const u8 *p2){
- u8 *v5=0;
- u64 v2[2];
- tl_memcpy(v2,p2,16u);
- v5=tl_lang_ptr__add__00138e4c(tl_ld_ptr(p0),p1);
  if(tl_a64_fail_is_active()) goto L0;
  tl_lang_ptr__with_mut__035aea0a(v5,(u8*)v2);
  if(tl_a64_fail_is_active()) goto L0;
@@ -4570,12 +4676,12 @@ void tl_std_alloc_vec__update__21f3beda(u8 *p0, u64 p1, const u8 *p2){
 L0:;
  return;
 }
-/* <std::alloc::vec::Vec<i32>>::update<(u64, u64), i32> */
-void tl_std_alloc_vec__update__2918f227(u8 *p0, u64 p1, const u8 *p2){
+/* <std::alloc::vec::Vec<compiler::driver::c_lower::CLoop>>::update<(u64, u64), (), compiler::driver::c_lower::CLoop> */
+void tl_std_alloc_vec__update__285a3975(u8 *p0, u64 p1, const u8 *p2){
  u8 *v5=0;
  u64 v2[2];
  tl_memcpy(v2,p2,16u);
- v5=tl_lang_ptr__add__1bb08a74(tl_ld_ptr(p0),p1);
+ v5=tl_lang_ptr__add__48ecb63e(tl_ld_ptr(p0),p1);
  if(tl_a64_fail_is_active()) goto L0;
  tl_lang_ptr__with_mut__035aea0a(v5,(u8*)v2);
  if(tl_a64_fail_is_active()) goto L0;
@@ -4596,12 +4702,12 @@ void tl_std_alloc_vec__update__2d26b240(u8 *p0, u64 p1, const u8 *p2){
 L0:;
  return;
 }
-/* <std::alloc::vec::Vec<compiler::obj::elf::ObjSymbol>>::update<(u64, u64), compiler::obj::elf::ObjSymbol> */
-void tl_std_alloc_vec__update__37cb44a5(u8 *p0, u64 p1, const u8 *p2){
+/* <std::alloc::vec::Vec<usize>>::update<(u64, u64), (), usize> */
+void tl_std_alloc_vec__update__339dfbf8(u8 *p0, u64 p1, const u8 *p2){
  u8 *v5=0;
  u64 v2[2];
  tl_memcpy(v2,p2,16u);
- v5=tl_lang_ptr__add__1e1e1992(tl_ld_ptr(p0),p1);
+ v5=tl_lang_ptr__add__05e12f38(tl_ld_ptr(p0),p1);
  if(tl_a64_fail_is_active()) goto L0;
  tl_lang_ptr__with_mut__035aea0a(v5,(u8*)v2);
  if(tl_a64_fail_is_active()) goto L0;
@@ -4609,12 +4715,12 @@ void tl_std_alloc_vec__update__37cb44a5(u8 *p0, u64 p1, const u8 *p2){
 L0:;
  return;
 }
-/* <std::alloc::vec::Vec<machine::a64::emit::RelocRequest>>::update<(u64, u64), machine::a64::emit::RelocRequest> */
-void tl_std_alloc_vec__update__4df215c8(u8 *p0, u64 p1, const u8 *p2){
+/* <std::alloc::vec::Vec<i32>>::update<(u64, u64), (), i32> */
+void tl_std_alloc_vec__update__4f17977c(u8 *p0, u64 p1, const u8 *p2){
  u8 *v5=0;
  u64 v2[2];
  tl_memcpy(v2,p2,16u);
- v5=tl_lang_ptr__add__0c74ea98(tl_ld_ptr(p0),p1);
+ v5=tl_lang_ptr__add__1bb08a74(tl_ld_ptr(p0),p1);
  if(tl_a64_fail_is_active()) goto L0;
  tl_lang_ptr__with_mut__035aea0a(v5,(u8*)v2);
  if(tl_a64_fail_is_active()) goto L0;
@@ -4622,12 +4728,38 @@ void tl_std_alloc_vec__update__4df215c8(u8 *p0, u64 p1, const u8 *p2){
 L0:;
  return;
 }
-/* <std::alloc::vec::Vec<compiler::driver::c_lower::CEmitFn>>::update<(u64, u64), compiler::driver::c_lower::CEmitFn> */
-void tl_std_alloc_vec__update__5e9b213b(u8 *p0, u64 p1, const u8 *p2){
+/* <std::alloc::vec::Vec<compiler::driver::c_lower::CEmitFn>>::update<(u64, u64), (), compiler::driver::c_lower::CEmitFn> */
+void tl_std_alloc_vec__update__5f67b794(u8 *p0, u64 p1, const u8 *p2){
  u8 *v5=0;
  u64 v2[2];
  tl_memcpy(v2,p2,16u);
  v5=tl_lang_ptr__add__b8844d5a(tl_ld_ptr(p0),p1);
+ if(tl_a64_fail_is_active()) goto L0;
+ tl_lang_ptr__with_mut__035aea0a(v5,(u8*)v2);
+ if(tl_a64_fail_is_active()) goto L0;
+ return;
+L0:;
+ return;
+}
+/* <std::alloc::vec::Vec<compiler::driver::a64_mono::MonoFieldLayout>>::update<(u64, u64), (), compiler::driver::a64_mono::MonoFieldLayout> */
+void tl_std_alloc_vec__update__67d0f74d(u8 *p0, u64 p1, const u8 *p2){
+ u8 *v5=0;
+ u64 v2[2];
+ tl_memcpy(v2,p2,16u);
+ v5=tl_lang_ptr__add__4e61f97e(tl_ld_ptr(p0),p1);
+ if(tl_a64_fail_is_active()) goto L0;
+ tl_lang_ptr__with_mut__035aea0a(v5,(u8*)v2);
+ if(tl_a64_fail_is_active()) goto L0;
+ return;
+L0:;
+ return;
+}
+/* <std::alloc::vec::Vec<compiler::driver::c_lower::CVal>>::update<(u64, u64), (), compiler::driver::c_lower::CVal> */
+void tl_std_alloc_vec__update__6b69a994(u8 *p0, u64 p1, const u8 *p2){
+ u8 *v5=0;
+ u64 v2[2];
+ tl_memcpy(v2,p2,16u);
+ v5=tl_lang_ptr__add__00138e4c(tl_ld_ptr(p0),p1);
  if(tl_a64_fail_is_active()) goto L0;
  tl_lang_ptr__with_mut__035aea0a(v5,(u8*)v2);
  if(tl_a64_fail_is_active()) goto L0;
@@ -4648,12 +4780,12 @@ void tl_std_alloc_vec__update__729fc68d(u8 *p0, u64 p1, const u8 *p2){
 L0:;
  return;
 }
-/* <std::alloc::vec::Vec<compiler::driver::a64_lower::LoweredVal>>::update<(u64, u64), compiler::driver::a64_lower::LoweredVal> */
-void tl_std_alloc_vec__update__bfe19812(u8 *p0, u64 p1, const u8 *p2){
+/* <std::alloc::vec::Vec<machine::a64::emit::RelocRequest>>::update<(u64, u64), (), machine::a64::emit::RelocRequest> */
+void tl_std_alloc_vec__update__9d55fcc3(u8 *p0, u64 p1, const u8 *p2){
  u8 *v5=0;
  u64 v2[2];
  tl_memcpy(v2,p2,16u);
- v5=tl_lang_ptr__add__6f1c913a(tl_ld_ptr(p0),p1);
+ v5=tl_lang_ptr__add__0c74ea98(tl_ld_ptr(p0),p1);
  if(tl_a64_fail_is_active()) goto L0;
  tl_lang_ptr__with_mut__035aea0a(v5,(u8*)v2);
  if(tl_a64_fail_is_active()) goto L0;
@@ -4661,12 +4793,12 @@ void tl_std_alloc_vec__update__bfe19812(u8 *p0, u64 p1, const u8 *p2){
 L0:;
  return;
 }
-/* <std::alloc::vec::Vec<compiler::driver::a64_mono::MonoFile>>::update<(u64, u64), compiler::driver::a64_mono::MonoFile> */
-void tl_std_alloc_vec__update__e18592a0(u8 *p0, u64 p1, const u8 *p2){
+/* <std::alloc::vec::Vec<compiler::driver::a64_lower::LoweredVal>>::update<(u64, u64), (), compiler::driver::a64_lower::LoweredVal> */
+void tl_std_alloc_vec__update__dab4781d(u8 *p0, u64 p1, const u8 *p2){
  u8 *v5=0;
  u64 v2[2];
  tl_memcpy(v2,p2,16u);
- v5=tl_lang_ptr__add__2e79bd5c(tl_ld_ptr(p0),p1);
+ v5=tl_lang_ptr__add__6f1c913a(tl_ld_ptr(p0),p1);
  if(tl_a64_fail_is_active()) goto L0;
  tl_lang_ptr__with_mut__035aea0a(v5,(u8*)v2);
  if(tl_a64_fail_is_active()) goto L0;
@@ -4687,6 +4819,32 @@ void tl_std_alloc_vec__update__e888e258(u8 *p0, u64 p1, const u8 *p2){
 L0:;
  return;
 }
+/* <std::alloc::vec::Vec<compiler::driver::a64_mono::MonoFile>>::update<(u64, u64), (), compiler::driver::a64_mono::MonoFile> */
+void tl_std_alloc_vec__update__f3a91a87(u8 *p0, u64 p1, const u8 *p2){
+ u8 *v5=0;
+ u64 v2[2];
+ tl_memcpy(v2,p2,16u);
+ v5=tl_lang_ptr__add__2e79bd5c(tl_ld_ptr(p0),p1);
+ if(tl_a64_fail_is_active()) goto L0;
+ tl_lang_ptr__with_mut__035aea0a(v5,(u8*)v2);
+ if(tl_a64_fail_is_active()) goto L0;
+ return;
+L0:;
+ return;
+}
+/* <std::alloc::vec::Vec<compiler::obj::elf::ObjSymbol>>::update<(u64, u64), (), compiler::obj::elf::ObjSymbol> */
+void tl_std_alloc_vec__update__fbc0822a(u8 *p0, u64 p1, const u8 *p2){
+ u8 *v5=0;
+ u64 v2[2];
+ tl_memcpy(v2,p2,16u);
+ v5=tl_lang_ptr__add__1e1e1992(tl_ld_ptr(p0),p1);
+ if(tl_a64_fail_is_active()) goto L0;
+ tl_lang_ptr__with_mut__035aea0a(v5,(u8*)v2);
+ if(tl_a64_fail_is_active()) goto L0;
+ return;
+L0:;
+ return;
+}
 /* <std::alloc::vec::Vec<u8>>::update_slice<(u64, u64), isize, u8> */
 i64 tl_std_alloc_vec__update_slice__1fbabe96(u8 *p0, const u8 *p1){
  u64 v4=0;
@@ -4700,458 +4858,440 @@ i64 tl_std_alloc_vec__update_slice__1fbabe96(u8 *p0, const u8 *p1){
 L0:;
  return 0;
 }
-/* <std::alloc::vec::Vec<u8>>::update_slice<(u64, u64), u8> */
-void tl_std_alloc_vec__update_slice__9a9f980f(u8 *p0, const u8 *p1){
- u64 v4=0;
- u64 v1[2];
- tl_memcpy(v1,p1,16u);
- v4=tl_ld_u64(tl_ptr_add(p0,16UL));
- tl_std_alloc_vec__with_mut_slice_raw__08a2b17b(tl_ld_ptr(p0),v4,(u8*)v1);
- if(tl_a64_fail_is_active()) goto L0;
- return;
-L0:;
- return;
-}
 /* <std::alloc::vec::Vec<compiler::driver::a64_mono::MonoFieldLayout>>::with_capacity<compiler::driver::a64_mono::MonoFieldLayout> */
 void tl_std_alloc_vec__with_capacity__01c5045f(u8 *__ret, u64 p0){
- u64 v1=0;
- u8 *v3=0;
- u64 v4[3];
- v1=tl_std_mem__size_of__51871cef();
- tl_std_alloc_alloc__check_array_size(p0,v1);
- v3=tl_std_alloc_alloc__alloc_array__1fa0ccb2(p0);
- memset((u8*)v4,0,24u);
- tl_st_ptr((u8*)v4,v3);
- tl_st_u64(tl_ptr_add((u8*)v4,8UL),p0);
- tl_st_u64(tl_ptr_add((u8*)v4,16UL),0UL);
- tl_memcpy(__ret,(u8*)v4,24u);
+ u64 v2=0;
+ u8 *v4=0;
+ u64 v5[3];
+ v2=tl_std_mem__size_of__51871cef();
+ tl_std_alloc_alloc__check_array_size(p0,v2);
+ v4=tl_std_alloc_alloc__alloc_array__1fa0ccb2(p0);
+ memset((u8*)v5,0,24u);
+ tl_st_ptr((u8*)v5,v4);
+ tl_st_u64(tl_ptr_add((u8*)v5,8UL),p0);
+ tl_st_u64(tl_ptr_add((u8*)v5,16UL),0UL);
+ tl_memcpy(__ret,(u8*)v5,24u);
  return;
 }
 /* <std::alloc::vec::Vec<compiler::driver::a64_mono::MonoTy>>::with_capacity<compiler::driver::a64_mono::MonoTy> */
 void tl_std_alloc_vec__with_capacity__01d68fda(u8 *__ret, u64 p0){
- u64 v1=0;
- u8 *v3=0;
- u64 v4[3];
- v1=tl_std_mem__size_of__6500d9a2();
- tl_std_alloc_alloc__check_array_size(p0,v1);
- v3=tl_std_alloc_alloc__alloc_array__4edefeca(p0);
- memset((u8*)v4,0,24u);
- tl_st_ptr((u8*)v4,v3);
- tl_st_u64(tl_ptr_add((u8*)v4,8UL),p0);
- tl_st_u64(tl_ptr_add((u8*)v4,16UL),0UL);
- tl_memcpy(__ret,(u8*)v4,24u);
+ u64 v2=0;
+ u8 *v4=0;
+ u64 v5[3];
+ v2=tl_std_mem__size_of__6500d9a2();
+ tl_std_alloc_alloc__check_array_size(p0,v2);
+ v4=tl_std_alloc_alloc__alloc_array__005bd25a(p0);
+ memset((u8*)v5,0,24u);
+ tl_st_ptr((u8*)v5,v4);
+ tl_st_u64(tl_ptr_add((u8*)v5,8UL),p0);
+ tl_st_u64(tl_ptr_add((u8*)v5,16UL),0UL);
+ tl_memcpy(__ret,(u8*)v5,24u);
  return;
 }
 /* <std::alloc::vec::Vec<u8>>::with_capacity<u8> */
 void tl_std_alloc_vec__with_capacity__08689df3(u8 *__ret, u64 p0){
- u64 v1=0;
- u8 *v3=0;
- u64 v4[3];
- v1=tl_std_mem__align_of__8b3f6b00();
- tl_std_alloc_alloc__check_array_size(p0,v1);
- v3=tl_std_alloc_alloc__alloc_array__1a5c022a(p0);
- memset((u8*)v4,0,24u);
- tl_st_ptr((u8*)v4,v3);
- tl_st_u64(tl_ptr_add((u8*)v4,8UL),p0);
- tl_st_u64(tl_ptr_add((u8*)v4,16UL),0UL);
- tl_memcpy(__ret,(u8*)v4,24u);
+ u64 v2=0;
+ u8 *v4=0;
+ u64 v5[3];
+ v2=tl_std_mem__align_of__8b3f6b00();
+ tl_std_alloc_alloc__check_array_size(p0,v2);
+ v4=tl_std_alloc_alloc__alloc_array__1a5c022a(p0);
+ memset((u8*)v5,0,24u);
+ tl_st_ptr((u8*)v5,v4);
+ tl_st_u64(tl_ptr_add((u8*)v5,8UL),p0);
+ tl_st_u64(tl_ptr_add((u8*)v5,16UL),0UL);
+ tl_memcpy(__ret,(u8*)v5,24u);
  return;
 }
 /* <std::alloc::vec::Vec<usize>>::with_capacity<usize> */
 void tl_std_alloc_vec__with_capacity__0ef92958(u8 *__ret, u64 p0){
- u64 v1=0;
- u8 *v3=0;
- u64 v4[3];
- v1=tl_std_mem__align_of__03908c0b();
- tl_std_alloc_alloc__check_array_size(p0,v1);
- v3=tl_std_alloc_alloc__alloc_array__17233694(p0);
- memset((u8*)v4,0,24u);
- tl_st_ptr((u8*)v4,v3);
- tl_st_u64(tl_ptr_add((u8*)v4,8UL),p0);
- tl_st_u64(tl_ptr_add((u8*)v4,16UL),0UL);
- tl_memcpy(__ret,(u8*)v4,24u);
+ u64 v2=0;
+ u8 *v4=0;
+ u64 v5[3];
+ v2=tl_std_mem__align_of__03908c0b();
+ tl_std_alloc_alloc__check_array_size(p0,v2);
+ v4=tl_std_alloc_alloc__alloc_array__17233694(p0);
+ memset((u8*)v5,0,24u);
+ tl_st_ptr((u8*)v5,v4);
+ tl_st_u64(tl_ptr_add((u8*)v5,8UL),p0);
+ tl_st_u64(tl_ptr_add((u8*)v5,16UL),0UL);
+ tl_memcpy(__ret,(u8*)v5,24u);
  return;
 }
 /* <std::alloc::vec::Vec<compiler::driver::c_lower::CDecl>>::with_capacity<compiler::driver::c_lower::CDecl> */
 void tl_std_alloc_vec__with_capacity__19da1255(u8 *__ret, u64 p0){
- u64 v1=0;
- u8 *v3=0;
- u64 v4[3];
- v1=tl_std_mem__size_of__35f7c01b();
- tl_std_alloc_alloc__check_array_size(p0,v1);
- v3=tl_std_alloc_alloc__alloc_array__32b65474(p0);
- memset((u8*)v4,0,24u);
- tl_st_ptr((u8*)v4,v3);
- tl_st_u64(tl_ptr_add((u8*)v4,8UL),p0);
- tl_st_u64(tl_ptr_add((u8*)v4,16UL),0UL);
- tl_memcpy(__ret,(u8*)v4,24u);
+ u64 v2=0;
+ u8 *v4=0;
+ u64 v5[3];
+ v2=tl_std_mem__size_of__35f7c01b();
+ tl_std_alloc_alloc__check_array_size(p0,v2);
+ v4=tl_std_alloc_alloc__alloc_array__32b65474(p0);
+ memset((u8*)v5,0,24u);
+ tl_st_ptr((u8*)v5,v4);
+ tl_st_u64(tl_ptr_add((u8*)v5,8UL),p0);
+ tl_st_u64(tl_ptr_add((u8*)v5,16UL),0UL);
+ tl_memcpy(__ret,(u8*)v5,24u);
  return;
 }
 /* <std::alloc::vec::Vec<compiler::driver::a64_mono::MonoFnInst>>::with_capacity<compiler::driver::a64_mono::MonoFnInst> */
 void tl_std_alloc_vec__with_capacity__23030103(u8 *__ret, u64 p0){
- u64 v1=0;
- u8 *v3=0;
- u64 v4[3];
- v1=tl_std_mem__size_of__fa067e8d();
- tl_std_alloc_alloc__check_array_size(p0,v1);
- v3=tl_std_alloc_alloc__alloc_array__3929729a(p0);
- memset((u8*)v4,0,24u);
- tl_st_ptr((u8*)v4,v3);
- tl_st_u64(tl_ptr_add((u8*)v4,8UL),p0);
- tl_st_u64(tl_ptr_add((u8*)v4,16UL),0UL);
- tl_memcpy(__ret,(u8*)v4,24u);
+ u64 v2=0;
+ u8 *v4=0;
+ u64 v5[3];
+ v2=tl_std_mem__size_of__fa067e8d();
+ tl_std_alloc_alloc__check_array_size(p0,v2);
+ v4=tl_std_alloc_alloc__alloc_array__3929729a(p0);
+ memset((u8*)v5,0,24u);
+ tl_st_ptr((u8*)v5,v4);
+ tl_st_u64(tl_ptr_add((u8*)v5,8UL),p0);
+ tl_st_u64(tl_ptr_add((u8*)v5,16UL),0UL);
+ tl_memcpy(__ret,(u8*)v5,24u);
  return;
 }
 /* <std::alloc::vec::Vec<compiler::obj::elf::ObjSymbol>>::with_capacity<compiler::obj::elf::ObjSymbol> */
 void tl_std_alloc_vec__with_capacity__299e689e(u8 *__ret, u64 p0){
- u64 v1=0;
- u8 *v3=0;
- u64 v4[3];
- v1=tl_std_mem__size_of__19724b06();
- tl_std_alloc_alloc__check_array_size(p0,v1);
- v3=tl_std_alloc_alloc__alloc_array__501c12d6(p0);
- memset((u8*)v4,0,24u);
- tl_st_ptr((u8*)v4,v3);
- tl_st_u64(tl_ptr_add((u8*)v4,8UL),p0);
- tl_st_u64(tl_ptr_add((u8*)v4,16UL),0UL);
- tl_memcpy(__ret,(u8*)v4,24u);
+ u64 v2=0;
+ u8 *v4=0;
+ u64 v5[3];
+ v2=tl_std_mem__size_of__19724b06();
+ tl_std_alloc_alloc__check_array_size(p0,v2);
+ v4=tl_std_alloc_alloc__alloc_array__501c12d6(p0);
+ memset((u8*)v5,0,24u);
+ tl_st_ptr((u8*)v5,v4);
+ tl_st_u64(tl_ptr_add((u8*)v5,8UL),p0);
+ tl_st_u64(tl_ptr_add((u8*)v5,16UL),0UL);
+ tl_memcpy(__ret,(u8*)v5,24u);
  return;
 }
 /* <std::alloc::vec::Vec<machine::a64::emit::EmittedFun>>::with_capacity<machine::a64::emit::EmittedFun> */
 void tl_std_alloc_vec__with_capacity__2abe86f4(u8 *__ret, u64 p0){
- u64 v1=0;
- u8 *v3=0;
- u64 v4[3];
- v1=tl_std_mem__size_of__bac535b6();
- tl_std_alloc_alloc__check_array_size(p0,v1);
- v3=tl_std_alloc_alloc__alloc_array__fd3dbc5a(p0);
- memset((u8*)v4,0,24u);
- tl_st_ptr((u8*)v4,v3);
- tl_st_u64(tl_ptr_add((u8*)v4,8UL),p0);
- tl_st_u64(tl_ptr_add((u8*)v4,16UL),0UL);
- tl_memcpy(__ret,(u8*)v4,24u);
+ u64 v2=0;
+ u8 *v4=0;
+ u64 v5[3];
+ v2=tl_std_mem__size_of__bac535b6();
+ tl_std_alloc_alloc__check_array_size(p0,v2);
+ v4=tl_std_alloc_alloc__alloc_array__fd3dbc5a(p0);
+ memset((u8*)v5,0,24u);
+ tl_st_ptr((u8*)v5,v4);
+ tl_st_u64(tl_ptr_add((u8*)v5,8UL),p0);
+ tl_st_u64(tl_ptr_add((u8*)v5,16UL),0UL);
+ tl_memcpy(__ret,(u8*)v5,24u);
  return;
 }
 /* <std::alloc::vec::Vec<compiler::driver::a64_lower::LoweredVal>>::with_capacity<compiler::driver::a64_lower::LoweredVal> */
 void tl_std_alloc_vec__with_capacity__2d154f73(u8 *__ret, u64 p0){
- u64 v1=0;
- u8 *v3=0;
- u64 v4[3];
- v1=tl_std_mem__size_of__1b5f49d5();
- tl_std_alloc_alloc__check_array_size(p0,v1);
- v3=tl_std_alloc_alloc__alloc_array__3ac252b2(p0);
- memset((u8*)v4,0,24u);
- tl_st_ptr((u8*)v4,v3);
- tl_st_u64(tl_ptr_add((u8*)v4,8UL),p0);
- tl_st_u64(tl_ptr_add((u8*)v4,16UL),0UL);
- tl_memcpy(__ret,(u8*)v4,24u);
+ u64 v2=0;
+ u8 *v4=0;
+ u64 v5[3];
+ v2=tl_std_mem__size_of__1b5f49d5();
+ tl_std_alloc_alloc__check_array_size(p0,v2);
+ v4=tl_std_alloc_alloc__alloc_array__3ac252b2(p0);
+ memset((u8*)v5,0,24u);
+ tl_st_ptr((u8*)v5,v4);
+ tl_st_u64(tl_ptr_add((u8*)v5,8UL),p0);
+ tl_st_u64(tl_ptr_add((u8*)v5,16UL),0UL);
+ tl_memcpy(__ret,(u8*)v5,24u);
  return;
 }
 /* <std::alloc::vec::Vec<compiler::front::parse::Block>>::with_capacity<compiler::front::parse::Block> */
 void tl_std_alloc_vec__with_capacity__32f9df12(u8 *__ret, u64 p0){
- u64 v1=0;
- u8 *v3=0;
- u64 v4[3];
- v1=tl_std_mem__size_of__7aa47cb6();
- tl_std_alloc_alloc__check_array_size(p0,v1);
- v3=tl_std_alloc_alloc__alloc_array__6ba8f05a(p0);
- memset((u8*)v4,0,24u);
- tl_st_ptr((u8*)v4,v3);
- tl_st_u64(tl_ptr_add((u8*)v4,8UL),p0);
- tl_st_u64(tl_ptr_add((u8*)v4,16UL),0UL);
- tl_memcpy(__ret,(u8*)v4,24u);
+ u64 v2=0;
+ u8 *v4=0;
+ u64 v5[3];
+ v2=tl_std_mem__size_of__7aa47cb6();
+ tl_std_alloc_alloc__check_array_size(p0,v2);
+ v4=tl_std_alloc_alloc__alloc_array__6ba8f05a(p0);
+ memset((u8*)v5,0,24u);
+ tl_st_ptr((u8*)v5,v4);
+ tl_st_u64(tl_ptr_add((u8*)v5,8UL),p0);
+ tl_st_u64(tl_ptr_add((u8*)v5,16UL),0UL);
+ tl_memcpy(__ret,(u8*)v5,24u);
  return;
 }
 /* <std::alloc::vec::Vec<u32>>::with_capacity<u32> */
 void tl_std_alloc_vec__with_capacity__3457ff70(u8 *__ret, u64 p0){
- u64 v1=0;
- u8 *v3=0;
- u64 v4[3];
- v1=tl_std_mem__align_of__06c5de0f();
- tl_std_alloc_alloc__check_array_size(p0,v1);
- v3=tl_std_alloc_alloc__alloc_array__11ed0896(p0);
- memset((u8*)v4,0,24u);
- tl_st_ptr((u8*)v4,v3);
- tl_st_u64(tl_ptr_add((u8*)v4,8UL),p0);
- tl_st_u64(tl_ptr_add((u8*)v4,16UL),0UL);
- tl_memcpy(__ret,(u8*)v4,24u);
+ u64 v2=0;
+ u8 *v4=0;
+ u64 v5[3];
+ v2=tl_std_mem__align_of__06c5de0f();
+ tl_std_alloc_alloc__check_array_size(p0,v2);
+ v4=tl_std_alloc_alloc__alloc_array__11ed0896(p0);
+ memset((u8*)v5,0,24u);
+ tl_st_ptr((u8*)v5,v4);
+ tl_st_u64(tl_ptr_add((u8*)v5,8UL),p0);
+ tl_st_u64(tl_ptr_add((u8*)v5,16UL),0UL);
+ tl_memcpy(__ret,(u8*)v5,24u);
  return;
 }
 /* <std::alloc::vec::Vec<compiler::passes::plugin_wire::CallSiteFrameInfo>>::with_capacity<compiler::passes::plugin_wire::CallSiteFrameInfo> */
 void tl_std_alloc_vec__with_capacity__345b70fd(u8 *__ret, u64 p0){
- u64 v1=0;
- u8 *v3=0;
- u64 v4[3];
- v1=tl_std_mem__size_of__6e260d37();
- tl_std_alloc_alloc__check_array_size(p0,v1);
- v3=tl_std_alloc_alloc__alloc_array__003a28a2(p0);
- memset((u8*)v4,0,24u);
- tl_st_ptr((u8*)v4,v3);
- tl_st_u64(tl_ptr_add((u8*)v4,8UL),p0);
- tl_st_u64(tl_ptr_add((u8*)v4,16UL),0UL);
- tl_memcpy(__ret,(u8*)v4,24u);
+ u64 v2=0;
+ u8 *v4=0;
+ u64 v5[3];
+ v2=tl_std_mem__size_of__6e260d37();
+ tl_std_alloc_alloc__check_array_size(p0,v2);
+ v4=tl_std_alloc_alloc__alloc_array__003a28a2(p0);
+ memset((u8*)v5,0,24u);
+ tl_st_ptr((u8*)v5,v4);
+ tl_st_u64(tl_ptr_add((u8*)v5,8UL),p0);
+ tl_st_u64(tl_ptr_add((u8*)v5,16UL),0UL);
+ tl_memcpy(__ret,(u8*)v5,24u);
  return;
 }
 /* <std::alloc::vec::Vec<std::alloc::vec::Vec<u8>>>::with_capacity<std::alloc::vec::Vec<u8>> */
 void tl_std_alloc_vec__with_capacity__4db53b65(u8 *__ret, u64 p0){
- u64 v1=0;
- u8 *v3=0;
- u64 v4[3];
- v1=tl_std_mem__size_of__29b50ddc();
- tl_std_alloc_alloc__check_array_size(p0,v1);
- v3=tl_std_alloc_alloc__alloc_array__7d58c5a4(p0);
- memset((u8*)v4,0,24u);
- tl_st_ptr((u8*)v4,v3);
- tl_st_u64(tl_ptr_add((u8*)v4,8UL),p0);
- tl_st_u64(tl_ptr_add((u8*)v4,16UL),0UL);
- tl_memcpy(__ret,(u8*)v4,24u);
+ u64 v2=0;
+ u8 *v4=0;
+ u64 v5[3];
+ v2=tl_std_mem__size_of__29b50ddc();
+ tl_std_alloc_alloc__check_array_size(p0,v2);
+ v4=tl_std_alloc_alloc__alloc_array__2b45cef2(p0);
+ memset((u8*)v5,0,24u);
+ tl_st_ptr((u8*)v5,v4);
+ tl_st_u64(tl_ptr_add((u8*)v5,8UL),p0);
+ tl_st_u64(tl_ptr_add((u8*)v5,16UL),0UL);
+ tl_memcpy(__ret,(u8*)v5,24u);
  return;
 }
 /* <std::alloc::vec::Vec<compiler::driver::a64_mono::MonoLayout>>::with_capacity<compiler::driver::a64_mono::MonoLayout> */
 void tl_std_alloc_vec__with_capacity__5074e4c9(u8 *__ret, u64 p0){
- u64 v1=0;
- u8 *v3=0;
- u64 v4[3];
- v1=tl_std_mem__size_of__173a5193();
- tl_std_alloc_alloc__check_array_size(p0,v1);
- v3=tl_std_alloc_alloc__alloc_array__005bd25a(p0);
- memset((u8*)v4,0,24u);
- tl_st_ptr((u8*)v4,v3);
- tl_st_u64(tl_ptr_add((u8*)v4,8UL),p0);
- tl_st_u64(tl_ptr_add((u8*)v4,16UL),0UL);
- tl_memcpy(__ret,(u8*)v4,24u);
+ u64 v2=0;
+ u8 *v4=0;
+ u64 v5[3];
+ v2=tl_std_mem__size_of__173a5193();
+ tl_std_alloc_alloc__check_array_size(p0,v2);
+ v4=tl_std_alloc_alloc__alloc_array__0d4733a6(p0);
+ memset((u8*)v5,0,24u);
+ tl_st_ptr((u8*)v5,v4);
+ tl_st_u64(tl_ptr_add((u8*)v5,8UL),p0);
+ tl_st_u64(tl_ptr_add((u8*)v5,16UL),0UL);
+ tl_memcpy(__ret,(u8*)v5,24u);
  return;
 }
 /* <std::alloc::vec::Vec<compiler::driver::a64_lower::PeepSlot>>::with_capacity<compiler::driver::a64_lower::PeepSlot> */
 void tl_std_alloc_vec__with_capacity__597fbe62(u8 *__ret, u64 p0){
- u64 v1=0;
- u8 *v3=0;
- u64 v4[3];
- v1=tl_std_mem__size_of__29b50ddc();
- tl_std_alloc_alloc__check_array_size(p0,v1);
- v3=tl_std_alloc_alloc__alloc_array__2b78bf2a(p0);
- memset((u8*)v4,0,24u);
- tl_st_ptr((u8*)v4,v3);
- tl_st_u64(tl_ptr_add((u8*)v4,8UL),p0);
- tl_st_u64(tl_ptr_add((u8*)v4,16UL),0UL);
- tl_memcpy(__ret,(u8*)v4,24u);
+ u64 v2=0;
+ u8 *v4=0;
+ u64 v5[3];
+ v2=tl_std_mem__size_of__29b50ddc();
+ tl_std_alloc_alloc__check_array_size(p0,v2);
+ v4=tl_std_alloc_alloc__alloc_array__2b78bf2a(p0);
+ memset((u8*)v5,0,24u);
+ tl_st_ptr((u8*)v5,v4);
+ tl_st_u64(tl_ptr_add((u8*)v5,8UL),p0);
+ tl_st_u64(tl_ptr_add((u8*)v5,16UL),0UL);
+ tl_memcpy(__ret,(u8*)v5,24u);
  return;
 }
 /* <std::alloc::vec::Vec<machine::a64::emit::RelocRequest>>::with_capacity<machine::a64::emit::RelocRequest> */
 void tl_std_alloc_vec__with_capacity__5aa38c25(u8 *__ret, u64 p0){
- u64 v1=0;
- u8 *v3=0;
- u64 v4[3];
- v1=tl_std_mem__size_of__09b9068f();
- tl_std_alloc_alloc__check_array_size(p0,v1);
- v3=tl_std_alloc_alloc__alloc_array__0a8b8f06(p0);
- memset((u8*)v4,0,24u);
- tl_st_ptr((u8*)v4,v3);
- tl_st_u64(tl_ptr_add((u8*)v4,8UL),p0);
- tl_st_u64(tl_ptr_add((u8*)v4,16UL),0UL);
- tl_memcpy(__ret,(u8*)v4,24u);
+ u64 v2=0;
+ u8 *v4=0;
+ u64 v5[3];
+ v2=tl_std_mem__size_of__09b9068f();
+ tl_std_alloc_alloc__check_array_size(p0,v2);
+ v4=tl_std_alloc_alloc__alloc_array__0a8b8f06(p0);
+ memset((u8*)v5,0,24u);
+ tl_st_ptr((u8*)v5,v4);
+ tl_st_u64(tl_ptr_add((u8*)v5,8UL),p0);
+ tl_st_u64(tl_ptr_add((u8*)v5,16UL),0UL);
+ tl_memcpy(__ret,(u8*)v5,24u);
  return;
 }
 /* <std::alloc::vec::Vec<(u32, bool)>>::with_capacity<(u32, bool)> */
 void tl_std_alloc_vec__with_capacity__5fdfa3b3(u8 *__ret, u64 p0){
- u64 v1=0;
- u8 *v3=0;
- u64 v4[3];
- v1=tl_std_mem__align_of__03908c0b();
- tl_std_alloc_alloc__check_array_size(p0,v1);
- v3=tl_std_alloc_alloc__alloc_array__b409b17e(p0);
- memset((u8*)v4,0,24u);
- tl_st_ptr((u8*)v4,v3);
- tl_st_u64(tl_ptr_add((u8*)v4,8UL),p0);
- tl_st_u64(tl_ptr_add((u8*)v4,16UL),0UL);
- tl_memcpy(__ret,(u8*)v4,24u);
+ u64 v2=0;
+ u8 *v4=0;
+ u64 v5[3];
+ v2=tl_std_mem__align_of__03908c0b();
+ tl_std_alloc_alloc__check_array_size(p0,v2);
+ v4=tl_std_alloc_alloc__alloc_array__b409b17e(p0);
+ memset((u8*)v5,0,24u);
+ tl_st_ptr((u8*)v5,v4);
+ tl_st_u64(tl_ptr_add((u8*)v5,8UL),p0);
+ tl_st_u64(tl_ptr_add((u8*)v5,16UL),0UL);
+ tl_memcpy(__ret,(u8*)v5,24u);
  return;
 }
 /* <std::alloc::vec::Vec<compiler::driver::c_lower::CEmitFn>>::with_capacity<compiler::driver::c_lower::CEmitFn> */
 void tl_std_alloc_vec__with_capacity__61daeb2c(u8 *__ret, u64 p0){
- u64 v1=0;
- u8 *v3=0;
- u64 v4[3];
- v1=tl_std_mem__size_of__73e0a166();
- tl_std_alloc_alloc__check_array_size(p0,v1);
- v3=tl_std_alloc_alloc__alloc_array__8272db3a(p0);
- memset((u8*)v4,0,24u);
- tl_st_ptr((u8*)v4,v3);
- tl_st_u64(tl_ptr_add((u8*)v4,8UL),p0);
- tl_st_u64(tl_ptr_add((u8*)v4,16UL),0UL);
- tl_memcpy(__ret,(u8*)v4,24u);
+ u64 v2=0;
+ u8 *v4=0;
+ u64 v5[3];
+ v2=tl_std_mem__size_of__73e0a166();
+ tl_std_alloc_alloc__check_array_size(p0,v2);
+ v4=tl_std_alloc_alloc__alloc_array__8272db3a(p0);
+ memset((u8*)v5,0,24u);
+ tl_st_ptr((u8*)v5,v4);
+ tl_st_u64(tl_ptr_add((u8*)v5,8UL),p0);
+ tl_st_u64(tl_ptr_add((u8*)v5,16UL),0UL);
+ tl_memcpy(__ret,(u8*)v5,24u);
  return;
 }
 /* <std::alloc::vec::Vec<compiler::driver::a64_lower::PeepSlive>>::with_capacity<compiler::driver::a64_lower::PeepSlive> */
 void tl_std_alloc_vec__with_capacity__6fc0efd9(u8 *__ret, u64 p0){
- u64 v1=0;
- u8 *v3=0;
- u64 v4[3];
- v1=tl_std_mem__size_of__35f7c01b();
- tl_std_alloc_alloc__check_array_size(p0,v1);
- v3=tl_std_alloc_alloc__alloc_array__16f6305c(p0);
- memset((u8*)v4,0,24u);
- tl_st_ptr((u8*)v4,v3);
- tl_st_u64(tl_ptr_add((u8*)v4,8UL),p0);
- tl_st_u64(tl_ptr_add((u8*)v4,16UL),0UL);
- tl_memcpy(__ret,(u8*)v4,24u);
+ u64 v2=0;
+ u8 *v4=0;
+ u64 v5[3];
+ v2=tl_std_mem__size_of__35f7c01b();
+ tl_std_alloc_alloc__check_array_size(p0,v2);
+ v4=tl_std_alloc_alloc__alloc_array__16f6305c(p0);
+ memset((u8*)v5,0,24u);
+ tl_st_ptr((u8*)v5,v4);
+ tl_st_u64(tl_ptr_add((u8*)v5,8UL),p0);
+ tl_st_u64(tl_ptr_add((u8*)v5,16UL),0UL);
+ tl_memcpy(__ret,(u8*)v5,24u);
  return;
 }
 /* <std::alloc::vec::Vec<compiler::front::parse::TypeAst>>::with_capacity<compiler::front::parse::TypeAst> */
 void tl_std_alloc_vec__with_capacity__76db62ff(u8 *__ret, u64 p0){
- u64 v1=0;
- u8 *v3=0;
- u64 v4[3];
- v1=tl_std_mem__size_of__1973dd75();
- tl_std_alloc_alloc__check_array_size(p0,v1);
- v3=tl_std_alloc_alloc__alloc_array__0be6d8c0(p0);
- memset((u8*)v4,0,24u);
- tl_st_ptr((u8*)v4,v3);
- tl_st_u64(tl_ptr_add((u8*)v4,8UL),p0);
- tl_st_u64(tl_ptr_add((u8*)v4,16UL),0UL);
- tl_memcpy(__ret,(u8*)v4,24u);
+ u64 v2=0;
+ u8 *v4=0;
+ u64 v5[3];
+ v2=tl_std_mem__size_of__1973dd75();
+ tl_std_alloc_alloc__check_array_size(p0,v2);
+ v4=tl_std_alloc_alloc__alloc_array__0be6d8c0(p0);
+ memset((u8*)v5,0,24u);
+ tl_st_ptr((u8*)v5,v4);
+ tl_st_u64(tl_ptr_add((u8*)v5,8UL),p0);
+ tl_st_u64(tl_ptr_add((u8*)v5,16UL),0UL);
+ tl_memcpy(__ret,(u8*)v5,24u);
  return;
 }
 /* <std::alloc::vec::Vec<compiler::driver::workspace::CratePlanNode>>::with_capacity<compiler::driver::workspace::CratePlanNode> */
 void tl_std_alloc_vec__with_capacity__8510fbc4(u8 *__ret, u64 p0){
- u64 v1=0;
- u8 *v3=0;
- u64 v4[3];
- v1=tl_std_mem__size_of__9f40b476();
- tl_std_alloc_alloc__check_array_size(p0,v1);
- v3=tl_std_alloc_alloc__alloc_array__191abdc2(p0);
- memset((u8*)v4,0,24u);
- tl_st_ptr((u8*)v4,v3);
- tl_st_u64(tl_ptr_add((u8*)v4,8UL),p0);
- tl_st_u64(tl_ptr_add((u8*)v4,16UL),0UL);
- tl_memcpy(__ret,(u8*)v4,24u);
+ u64 v2=0;
+ u8 *v4=0;
+ u64 v5[3];
+ v2=tl_std_mem__size_of__9f40b476();
+ tl_std_alloc_alloc__check_array_size(p0,v2);
+ v4=tl_std_alloc_alloc__alloc_array__191abdc2(p0);
+ memset((u8*)v5,0,24u);
+ tl_st_ptr((u8*)v5,v4);
+ tl_st_u64(tl_ptr_add((u8*)v5,8UL),p0);
+ tl_st_u64(tl_ptr_add((u8*)v5,16UL),0UL);
+ tl_memcpy(__ret,(u8*)v5,24u);
  return;
 }
 /* <std::alloc::vec::Vec<compiler::front::parse::Item>>::with_capacity<compiler::front::parse::Item> */
 void tl_std_alloc_vec__with_capacity__93f14b58(u8 *__ret, u64 p0){
- u64 v1=0;
- u8 *v3=0;
- u64 v4[3];
- v1=tl_std_mem__size_of__0f643542();
- tl_std_alloc_alloc__check_array_size(p0,v1);
- v3=tl_std_alloc_alloc__alloc_array__02629660(p0);
- memset((u8*)v4,0,24u);
- tl_st_ptr((u8*)v4,v3);
- tl_st_u64(tl_ptr_add((u8*)v4,8UL),p0);
- tl_st_u64(tl_ptr_add((u8*)v4,16UL),0UL);
- tl_memcpy(__ret,(u8*)v4,24u);
+ u64 v2=0;
+ u8 *v4=0;
+ u64 v5[3];
+ v2=tl_std_mem__size_of__0f643542();
+ tl_std_alloc_alloc__check_array_size(p0,v2);
+ v4=tl_std_alloc_alloc__alloc_array__02629660(p0);
+ memset((u8*)v5,0,24u);
+ tl_st_ptr((u8*)v5,v4);
+ tl_st_u64(tl_ptr_add((u8*)v5,8UL),p0);
+ tl_st_u64(tl_ptr_add((u8*)v5,16UL),0UL);
+ tl_memcpy(__ret,(u8*)v5,24u);
  return;
 }
 /* <std::alloc::vec::Vec<(std::alloc::string::String, compiler::driver::c_lower::CVal)>>::with_capacity<(std::alloc::string::String, compiler::driver::c_lower::CVal)> */
 void tl_std_alloc_vec__with_capacity__968eede1(u8 *__ret, u64 p0){
- u64 v1=0;
- u8 *v3=0;
- u64 v4[3];
- v1=tl_std_mem__size_of__463fd2f5();
- tl_std_alloc_alloc__check_array_size(p0,v1);
- v3=tl_std_alloc_alloc__alloc_array__096fa1b2(p0);
- memset((u8*)v4,0,24u);
- tl_st_ptr((u8*)v4,v3);
- tl_st_u64(tl_ptr_add((u8*)v4,8UL),p0);
- tl_st_u64(tl_ptr_add((u8*)v4,16UL),0UL);
- tl_memcpy(__ret,(u8*)v4,24u);
+ u64 v2=0;
+ u8 *v4=0;
+ u64 v5[3];
+ v2=tl_std_mem__size_of__463fd2f5();
+ tl_std_alloc_alloc__check_array_size(p0,v2);
+ v4=tl_std_alloc_alloc__alloc_array__096fa1b2(p0);
+ memset((u8*)v5,0,24u);
+ tl_st_ptr((u8*)v5,v4);
+ tl_st_u64(tl_ptr_add((u8*)v5,8UL),p0);
+ tl_st_u64(tl_ptr_add((u8*)v5,16UL),0UL);
+ tl_memcpy(__ret,(u8*)v5,24u);
  return;
 }
 /* <std::alloc::vec::Vec<compiler::front::parse::Pat>>::with_capacity<compiler::front::parse::Pat> */
 void tl_std_alloc_vec__with_capacity__c02beeae(u8 *__ret, u64 p0){
- u64 v1=0;
- u8 *v3=0;
- u64 v4[3];
- v1=tl_std_mem__size_of__ca8049c6();
- tl_std_alloc_alloc__check_array_size(p0,v1);
- v3=tl_std_alloc_alloc__alloc_array__8ee3043a(p0);
- memset((u8*)v4,0,24u);
- tl_st_ptr((u8*)v4,v3);
- tl_st_u64(tl_ptr_add((u8*)v4,8UL),p0);
- tl_st_u64(tl_ptr_add((u8*)v4,16UL),0UL);
- tl_memcpy(__ret,(u8*)v4,24u);
+ u64 v2=0;
+ u8 *v4=0;
+ u64 v5[3];
+ v2=tl_std_mem__size_of__ca8049c6();
+ tl_std_alloc_alloc__check_array_size(p0,v2);
+ v4=tl_std_alloc_alloc__alloc_array__8ee3043a(p0);
+ memset((u8*)v5,0,24u);
+ tl_st_ptr((u8*)v5,v4);
+ tl_st_u64(tl_ptr_add((u8*)v5,8UL),p0);
+ tl_st_u64(tl_ptr_add((u8*)v5,16UL),0UL);
+ tl_memcpy(__ret,(u8*)v5,24u);
  return;
 }
 /* <std::alloc::vec::Vec<compiler::front::parse::AttrAst>>::with_capacity<compiler::front::parse::AttrAst> */
 void tl_std_alloc_vec__with_capacity__c4a24a32(u8 *__ret, u64 p0){
- u64 v1=0;
- u8 *v3=0;
- u64 v4[3];
- v1=tl_std_mem__size_of__73a73430();
- tl_std_alloc_alloc__check_array_size(p0,v1);
- v3=tl_std_alloc_alloc__alloc_array__098fbc66(p0);
- memset((u8*)v4,0,24u);
- tl_st_ptr((u8*)v4,v3);
- tl_st_u64(tl_ptr_add((u8*)v4,8UL),p0);
- tl_st_u64(tl_ptr_add((u8*)v4,16UL),0UL);
- tl_memcpy(__ret,(u8*)v4,24u);
+ u64 v2=0;
+ u8 *v4=0;
+ u64 v5[3];
+ v2=tl_std_mem__size_of__73a73430();
+ tl_std_alloc_alloc__check_array_size(p0,v2);
+ v4=tl_std_alloc_alloc__alloc_array__098fbc66(p0);
+ memset((u8*)v5,0,24u);
+ tl_st_ptr((u8*)v5,v4);
+ tl_st_u64(tl_ptr_add((u8*)v5,8UL),p0);
+ tl_st_u64(tl_ptr_add((u8*)v5,16UL),0UL);
+ tl_memcpy(__ret,(u8*)v5,24u);
  return;
 }
 /* <std::alloc::vec::Vec<compiler::front::parse::Clause>>::with_capacity<compiler::front::parse::Clause> */
 void tl_std_alloc_vec__with_capacity__cb3a6db6(u8 *__ret, u64 p0){
- u64 v1=0;
- u8 *v3=0;
- u64 v4[3];
- v1=tl_std_mem__size_of__dc101bb8();
- tl_std_alloc_alloc__check_array_size(p0,v1);
- v3=tl_std_alloc_alloc__alloc_array__8afc908e(p0);
- memset((u8*)v4,0,24u);
- tl_st_ptr((u8*)v4,v3);
- tl_st_u64(tl_ptr_add((u8*)v4,8UL),p0);
- tl_st_u64(tl_ptr_add((u8*)v4,16UL),0UL);
- tl_memcpy(__ret,(u8*)v4,24u);
+ u64 v2=0;
+ u8 *v4=0;
+ u64 v5[3];
+ v2=tl_std_mem__size_of__dc101bb8();
+ tl_std_alloc_alloc__check_array_size(p0,v2);
+ v4=tl_std_alloc_alloc__alloc_array__8afc908e(p0);
+ memset((u8*)v5,0,24u);
+ tl_st_ptr((u8*)v5,v4);
+ tl_st_u64(tl_ptr_add((u8*)v5,8UL),p0);
+ tl_st_u64(tl_ptr_add((u8*)v5,16UL),0UL);
+ tl_memcpy(__ret,(u8*)v5,24u);
  return;
 }
 /* <std::alloc::vec::Vec<compiler::front::parse::Expr>>::with_capacity<compiler::front::parse::Expr> */
 void tl_std_alloc_vec__with_capacity__cc061fec(u8 *__ret, u64 p0){
- u64 v1=0;
- u8 *v3=0;
- u64 v4[3];
- v1=tl_std_mem__size_of__3cf58a4a();
- tl_std_alloc_alloc__check_array_size(p0,v1);
- v3=tl_std_alloc_alloc__alloc_array__7efc82a2(p0);
- memset((u8*)v4,0,24u);
- tl_st_ptr((u8*)v4,v3);
- tl_st_u64(tl_ptr_add((u8*)v4,8UL),p0);
- tl_st_u64(tl_ptr_add((u8*)v4,16UL),0UL);
- tl_memcpy(__ret,(u8*)v4,24u);
+ u64 v2=0;
+ u8 *v4=0;
+ u64 v5[3];
+ v2=tl_std_mem__size_of__3cf58a4a();
+ tl_std_alloc_alloc__check_array_size(p0,v2);
+ v4=tl_std_alloc_alloc__alloc_array__7efc82a2(p0);
+ memset((u8*)v5,0,24u);
+ tl_st_ptr((u8*)v5,v4);
+ tl_st_u64(tl_ptr_add((u8*)v5,8UL),p0);
+ tl_st_u64(tl_ptr_add((u8*)v5,16UL),0UL);
+ tl_memcpy(__ret,(u8*)v5,24u);
  return;
 }
 /* <std::alloc::vec::Vec<compiler::driver::workspace::LoadedCrate>>::with_capacity<compiler::driver::workspace::LoadedCrate> */
 void tl_std_alloc_vec__with_capacity__cd81e3c4(u8 *__ret, u64 p0){
- u64 v1=0;
- u8 *v3=0;
- u64 v4[3];
- v1=tl_std_mem__size_of__d19ec326();
- tl_std_alloc_alloc__check_array_size(p0,v1);
- v3=tl_std_alloc_alloc__alloc_array__7a7ce9fa(p0);
- memset((u8*)v4,0,24u);
- tl_st_ptr((u8*)v4,v3);
- tl_st_u64(tl_ptr_add((u8*)v4,8UL),p0);
- tl_st_u64(tl_ptr_add((u8*)v4,16UL),0UL);
- tl_memcpy(__ret,(u8*)v4,24u);
+ u64 v2=0;
+ u8 *v4=0;
+ u64 v5[3];
+ v2=tl_std_mem__size_of__d19ec326();
+ tl_std_alloc_alloc__check_array_size(p0,v2);
+ v4=tl_std_alloc_alloc__alloc_array__7a7ce9fa(p0);
+ memset((u8*)v5,0,24u);
+ tl_st_ptr((u8*)v5,v4);
+ tl_st_u64(tl_ptr_add((u8*)v5,8UL),p0);
+ tl_st_u64(tl_ptr_add((u8*)v5,16UL),0UL);
+ tl_memcpy(__ret,(u8*)v5,24u);
  return;
 }
 /* <std::alloc::vec::Vec<compiler::driver::a64_mono::MonoFile>>::with_capacity<compiler::driver::a64_mono::MonoFile> */
 void tl_std_alloc_vec__with_capacity__f2114935(u8 *__ret, u64 p0){
- u64 v1=0;
- u8 *v3=0;
- u64 v4[3];
- v1=tl_std_mem__size_of__87007907();
- tl_std_alloc_alloc__check_array_size(p0,v1);
- v3=tl_std_alloc_alloc__alloc_array__7250693e(p0);
- memset((u8*)v4,0,24u);
- tl_st_ptr((u8*)v4,v3);
- tl_st_u64(tl_ptr_add((u8*)v4,8UL),p0);
- tl_st_u64(tl_ptr_add((u8*)v4,16UL),0UL);
- tl_memcpy(__ret,(u8*)v4,24u);
+ u64 v2=0;
+ u8 *v4=0;
+ u64 v5[3];
+ v2=tl_std_mem__size_of__87007907();
+ tl_std_alloc_alloc__check_array_size(p0,v2);
+ v4=tl_std_alloc_alloc__alloc_array__7250693e(p0);
+ memset((u8*)v5,0,24u);
+ tl_st_ptr((u8*)v5,v4);
+ tl_st_u64(tl_ptr_add((u8*)v5,8UL),p0);
+ tl_st_u64(tl_ptr_add((u8*)v5,16UL),0UL);
+ tl_memcpy(__ret,(u8*)v5,24u);
  return;
-}
-/* std::alloc::vec::with_mut_slice_raw<(u64, u64), u8> */
-void tl_std_alloc_vec__with_mut_slice_raw__08a2b17b(u8 *p0, u64 p1, const u8 *p2){
- u64 _sl[2];
- tl_st_ptr((u8 *)_sl, p0); tl_st_u64((u8 *)_sl + 8, p1);
- ((void (*)(u8 *, const u8 *))tl_ld_fn(p2))(tl_ld_ptr(p2 + 8), (const u8 *)_sl);
 }
 /* std::alloc::vec::with_mut_slice_raw<(u64, u64), isize, u8> */
 i64 tl_std_alloc_vec__with_mut_slice_raw__7430c432(u8 *p0, u64 p1, const u8 *p2){

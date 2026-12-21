@@ -18,14 +18,18 @@
 //!   `Nat` default and exact `Int` widening;
 //! - scrutinee-enum fallback for unqualified unit variant patterns.
 
-use crate::lex::{FileId, IntSuffix, Span};
+use crate::lex::{FileId, IntSuffix, Span, decode_str_literal};
+use crate::const_int::{int_binop, int_canon, int_fits, int_method, int_method_takes_arg, int_neg, int_not};
 use crate::parse::{
-    ArmBody, AssignOp, AstArena, AstFile, AttrArgAst, BinOp, BlockId, BoundAst, ClauseId,
-    ClosureBody, ConstArgAst, DeclIdent, EffectMemberKind, EffectRefAst, ExprId, ExprKind,
-    FieldDeclAst, FieldInitAst, FieldPatAst, FnItem, FnTail, GenericArgAst, GenericParamAst,
-    ImplItem, ImplMemberKind, ItemId, ItemKind, LawBody, LawItem, LitAst, MatchArm, ParamsAst,
+    ArgAst, ArmBody, AssignOp, AstArena, AstFile, AttrArgAst, AttrAst, BinOp, BlockId, BoundAst, ClauseId,
+    ClauseKind, ClosureBody, ConstArgAst, DeclIdent, EffectMemberKind, EffectRefAst, ExprId, ExprKind, ExprPathOrQual,
+    FieldDeclAst, FieldInitAst, FieldPatAst, FnItem, FnSugarAst, FnTail, GenericArgAst, GenericParamAst, GenericPathSeg,
+    ImplItem, ImplMemberKind, Item, ItemId, ItemKind, LawBody, LawItem, LitAst, LoanListAst, MatchArm, ParamsAst,
+    RangeEndAst,
     PatElem, PatId, PatKind, PathSegKind, QualPathAst, QuantBinder, RetTypeAst, RowAst, StmtId,
-    StmtKind, StructBodyAst, TraitItem, TraitMemberKind, TypeId, TypeKind, TypePathAst, UnOp, WherePredAst,
+    StmtKind, StructBodyAst, TraitItem, TraitMemberKind, TypeId, TypeKind, TypePathAst, UnOp, UseTree,
+    UseTreeKind, VariantAst,
+    WherePredAst,
 };
 use crate::resolve::{
     BuiltinEffectKind, CrateId, DefId, DefKind, LocalId, ModId, PrimTyName, ResolveMap, Resolution,
@@ -49,7 +53,7 @@ use std::alloc::string::String;
 use std::alloc::vec::Vec;
 use std::clone::Clone;
 use std::hash::{Hash, Hasher};
-use std::mem::{replace, size_of};
+use std::mem::{replace, size_of, swap};
 use tactics_api::attrs::simp;
 
 // ---- Compact Type & Inference Variable Handles ------------------------------------------------------
@@ -344,6 +348,9 @@ pub enum EffectAtom {
     Div,
     /// Built-in trapping partiality effect `trap`.
     Trap,
+    /// An effect of a written row, by its last segment, for the effect check of callers in other
+    /// files. `::E` is an associated effect `T::E`, `!` an effect parameter, `?` anything else.
+    Written(String),
     /// Row inference variable on a module-private item or closure.
     Infer(EffectVarId),
 }
@@ -402,6 +409,135 @@ impl EffectRow {
     }
 }
 
+/// Adds to `out` the named effects of the destructors of `def`, another crate's type, and of the
+/// types its fields hold.
+fn extern_drop_row(def: DefId, ext_env: &WorkspaceTypeEnv, visited: &mut Vec<DefId>, out: &mut EffectRow, limit: u32) with Alloc
+    decreases (limit, 0u32)
+{
+    for i in 0usize..visited.len() {
+        if visited[i] == def {
+            return;
+        }
+    }
+    visited.push(def);
+    if let Option::Some(row) = ext_env.drop_impl_rows.get(&def) {
+        for i in 0usize..row.atoms.len() {
+            if let EffectAtom::Written(n) = &row.atoms[i] {
+                out.push_unique(EffectAtom::Written(n.clone()));
+            }
+        }
+    }
+    if let Option::Some(fields) = ext_env.adt_fields.get(&def) {
+        for i in 0usize..fields.len() {
+            extern_drop_row_of_ty(fields[i], ext_env, visited, out, limit);
+        }
+    }
+}
+
+fn extern_drop_row_of_ty(ty: TyId, ext_env: &WorkspaceTypeEnv, visited: &mut Vec<DefId>, out: &mut EffectRow, limit: u32) with Alloc
+    decreases (limit, 1u32)
+{
+    if limit == 0u32 {
+        return;
+    }
+    let next = limit - 1u32;
+    let Option::Some(t) = ext_env.arena.tys.get(ty) else { return; };
+    match &t.kind {
+        TyKind::Adt { def, args } => {
+            extern_drop_row(*def, ext_env, visited, out, next);
+            for i in 0usize..args.len() {
+                if let GenericArgTy::Type(a) = &args[i] {
+                    extern_drop_row_of_ty(*a, ext_env, visited, out, next);
+                }
+            }
+        }
+        TyKind::Tuple(es) => {
+            for i in 0usize..es.len() {
+                extern_drop_row_of_ty(es[i], ext_env, visited, out, next);
+            }
+        }
+        TyKind::Slice(elem) | TyKind::Array { elem, .. } => {
+            extern_drop_row_of_ty(*elem, ext_env, visited, out, next);
+        }
+        _ => {}
+    }
+}
+
+fn copy_tys(v: &Vec<TyId>) -> Vec<TyId> with Alloc {
+    let mut out: Vec<TyId> = Vec::with_capacity(v.len());
+    for i in 0usize..v.len() { out.push(v[i]); }
+    out
+}
+
+/// Whether `word` occurs in `text` as a whole identifier.
+fn names_word(text: &str, word: &str) -> bool {
+    let (t, w) = (text.as_bytes(), word.as_bytes());
+    if w.len() == 0usize || w.len() > t.len() { return false; }
+    for at in 0usize..t.len() - w.len() + 1usize {
+        let mut same = true;
+        for i in 0usize..w.len() {
+            if t[at + i] != w[i] { same = false; break; }
+        }
+        let before = at == 0usize || !ident_byte(t[at - 1usize]);
+        let after = at + w.len() == t.len() || !ident_byte(t[at + w.len()]);
+        if same && before && after { return true; }
+    }
+    false
+}
+
+fn ident_byte(c: u8) -> bool {
+    (c >= b'a' && c <= b'z') || (c >= b'A' && c <= b'Z') || (c >= b'0' && c <= b'9') || c == b'_' || c >= 128u8
+}
+
+fn copy_flags(v: &Vec<bool>) -> Vec<bool> with Alloc {
+    let mut out: Vec<bool> = Vec::with_capacity(v.len());
+    for i in 0usize..v.len() { out.push(v[i]); }
+    out
+}
+
+fn copy_defs(v: &Vec<DefId>) -> Vec<DefId> with Alloc {
+    let mut out: Vec<DefId> = Vec::with_capacity(v.len());
+    for i in 0usize..v.len() { out.push(v[i]); }
+    out
+}
+
+fn copy_opt_tys(v: &Option<Vec<TyId>>) -> Option<Vec<TyId>> with Alloc {
+    match v {
+        Option::Some(v) => Option::Some(copy_tys(v)),
+        Option::None => Option::None,
+    }
+}
+
+/// Bounds with the trait arguments they write, as (subject, trait, arguments).
+fn copy_bargs(v: &Vec<(TyId, String, Vec<TyId>)>) -> Vec<(TyId, String, Vec<TyId>)> with Alloc {
+    let mut out: Vec<(TyId, String, Vec<TyId>)> = Vec::with_capacity(v.len());
+    for i in 0usize..v.len() { out.push((v[i].0, v[i].1.clone(), copy_tys(&v[i].2))); }
+    out
+}
+
+/// The first of the parameter indices that stand, in a bound use, for one only an equality bound on
+/// a projection fixes (see `BoundUse::via`).
+const VIA: u32 = 0x4000_0000u32;
+
+/// Equality bounds on associated types, as (parameter index, name, type).
+fn copy_eqs(v: &Vec<(u32, String, TyId)>) -> Vec<(u32, String, TyId)> with Alloc {
+    let mut out: Vec<(u32, String, TyId)> = Vec::with_capacity(v.len());
+    for i in 0usize..v.len() { out.push((v[i].0, v[i].1.clone(), v[i].2)); }
+    out
+}
+
+/// Keeps the types a call instantiates its callee's type parameters with, `Self` aside,
+/// for lowering.
+fn note_call_insts(table: &mut TypeTable, eid: ExprId, subst: &HashMap<u32, TyId>) with Alloc {
+    let mut tys: Vec<TyId> = Vec::new();
+    subst.for_each(|k, v| {
+        if *k != u32::MAX {
+            tys.push(*v);
+        }
+    });
+    let _ = table.call_insts.insert(eid, tys);
+}
+
 fn clone_generic_arg(arg: &GenericArgTy, limit: u32) -> GenericArgTy with Alloc
     decreases limit
 {
@@ -446,6 +582,7 @@ fn clone_effect_atom(atom: &EffectAtom, limit: u32) -> EffectAtom with Alloc
         EffectAtom::Div => EffectAtom::Div,
         EffectAtom::Trap => EffectAtom::Trap,
         EffectAtom::Infer(v) => EffectAtom::Infer(*v),
+        EffectAtom::Written(n) => EffectAtom::Written(n.clone()),
     }
 }
 
@@ -509,6 +646,7 @@ fn effect_atom_eq(a: &EffectAtom, b: &EffectAtom, limit: u32) -> bool
         (EffectAtom::Div, EffectAtom::Div) => true,
         (EffectAtom::Trap, EffectAtom::Trap) => true,
         (EffectAtom::Infer(v1), EffectAtom::Infer(v2)) => *v1 == *v2,
+        (EffectAtom::Written(a), EffectAtom::Written(b)) => a.as_str() == b.as_str(),
         _ => false,
     }
 }
@@ -746,6 +884,138 @@ pub enum UnifyErr {
     UnsizedType { ty: TyId },
     /// Attempted to instantiate a `linear` (`!Discard`) type where `Discard` is required.
     NonDiscardType { ty: TyId },
+    /// An array where a slice is expected, or a slice where an array is. The two are laid out
+    /// differently: the only conversion is `&[T; N]` used as `&[T]`, which `coerce_or_unify` makes.
+    ArraySlice { expected: TyId, found: TyId },
+}
+
+/// A generic bound a use must meet, checked once the group's `impl`s are all collected.
+pub struct GhostOwner {
+    /// A struct or enum whose `ghost` fields are checked once its `impl`s are known.
+    def: DefId,
+    tys: Vec<TyId>,
+    span: Span,
+}
+
+pub struct DiscardUse {
+    /// The type a use gives a type parameter the callee may drop.
+    ty: TyId,
+    span: Span,
+    /// The `?Discard` parameters of the function making the use.
+    relaxed: Vec<u32>,
+}
+
+/// A type parameter a use instantiates, as `check_bound_uses` sees it.
+pub struct BoundUse {
+    /// The type that must meet it, as the use instantiates it.
+    ty: TyId,
+    /// The trait, by its declared name.
+    name: String,
+    span: Span,
+    /// The bounds of the function making the use, as (parameter index, trait).
+    caller: Vec<(u32, String)>,
+    /// The bounds its `where` clauses and its `impl`'s put on types.
+    wheres: Vec<(TyId, String)>,
+    /// The trait `Self` is of in the function making the use; empty elsewhere.
+    self_trait: String,
+    /// What the `Fn*` bounds of the function's type parameters take and return.
+    fn_sigs: Vec<(u32, Vec<TyId>, TyId)>,
+    /// The type arguments the bound gives its trait; `None` where they are not known.
+    args: Option<Vec<TyId>>,
+    /// Those of the caller's bounds, as (subject, trait, arguments).
+    caller_args: Vec<(TyId, String, Vec<TyId>)>,
+    /// The caller's equality bounds on associated types, as (parameter index, name, type).
+    caller_eqs: Vec<(u32, String, TyId)>,
+    /// Where an equality bound on a projection alone fixes a parameter `ty` names (as
+    /// `Param{VIA + k}`), the projection and what it equals, as (projection, type).
+    via: Vec<(TyId, TyId)>,
+    /// What inference gave such a parameter, as (parameter index, type), where no projection does.
+    via_vars: Vec<(u32, TyId)>,
+}
+
+/// What a trait `impl` binds to its parameters, checked once every trait is recorded: see
+/// `check_impl_discards`.
+pub struct ImplDiscard {
+    traits: Option<(DefId, DefId)>,
+    span: Span,
+    self_ty: TyId,
+    args: Vec<TyId>,
+    assocs: Vec<(String, TyId)>,
+    /// The bounds on the `impl`'s parameters.
+    caller: Vec<(u32, String)>,
+    /// Whether, where the trait's declaration is not loaded, no default method of it has code
+    /// here: a file checked alone loads no `lang` or `std` trait.
+    no_code: bool,
+}
+
+/// A type of this group that is not `linear` but holds a linear value in a `ghost` field, which
+/// only a `Drop` of every instance consumes: see `check_token_owners`.
+pub struct TokenOwner {
+    def: DefId,
+    span: Span,
+    /// The bounds the type declares on its parameters.
+    bounds: Vec<(u32, String)>,
+}
+
+/// A `Drop` impl of this group.
+pub struct DropShape {
+    def: DefId,
+    /// The bounds on the parameters the type's arguments are; none where the `impl` does not take
+    /// every instance of the type, or has a `where` clause.
+    bounds: Option<Vec<(u32, String)>>,
+}
+
+/// A call `T::m(..)`: the method, its parameter types as written and as this call has them, what
+/// it returns, and its generics.
+struct GenericCall {
+    def: DefId,
+    raw: Vec<TyId>,
+    params: Vec<TyId>,
+    ret: TyId,
+    subst: HashMap<u32, TyId>,
+}
+
+/// An `impl` block of this group, whose method names are checked against those the back ends
+/// would pick instead.
+pub struct ImplCheck {
+    key: DefId,
+    of_trait: bool,
+    /// The trait implemented, as named and canonically; none for an inherent `impl`, or where its
+    /// declaration is not loaded.
+    traits: Option<(DefId, DefId)>,
+    names: Vec<String>,
+    /// The methods that only call the function or method of their name with their arguments.
+    forwards: Vec<String>,
+    /// The inherent methods that are only a value: checked against blanket `impl`s alone.
+    plain: Vec<String>,
+    /// The bounds a blanket `impl<T: ..> Tr for T` puts on `T`, separated by spaces.
+    bounds: String,
+    /// Whether the self type is declared in this group of files.
+    here: bool,
+    /// Whether the trait is `Drop`.
+    drops: bool,
+    self_ty: TyId,
+    span: Span,
+}
+
+/// An `impl` of this group that gives methods to a receiver some calls are read by name on
+/// (`read_by_name`), checked at the end of the group, once its trait's methods are all noted.
+pub struct ByNameImpl {
+    /// What the receiver is (`by_name_kinds`).
+    recv: u8,
+    traits: Option<(DefId, DefId)>,
+    names: Vec<String>,
+    /// The methods that only call the function or method of their name with their arguments.
+    forwards: Vec<String>,
+    span: Span,
+}
+
+/// A receiver an inherent method was found for, checked once its types are inferred.
+pub struct RecvFit {
+    ty: TyId,
+    /// The `self` type the method's `impl` writes.
+    pat: TyId,
+    span: Span,
 }
 
 /// Deferred trait or marker obligation collected during expression/item checking.
@@ -989,6 +1259,7 @@ fn remap_effect_row_between_arenas(
             EffectAtom::Div => atoms.push(EffectAtom::Div),
             EffectAtom::Trap => atoms.push(EffectAtom::Trap),
             EffectAtom::Infer(v) => atoms.push(EffectAtom::Infer(*v)),
+            EffectAtom::Written(n) => atoms.push(EffectAtom::Written(n.clone())),
         }
     }
     EffectRow { atoms }
@@ -1140,7 +1411,12 @@ pub struct WorkspaceTypeEnv {
     pub trait_methods: HashMap<(DefId, String), FnSigTy>,
     pub trait_impl_pairs: HashMap<(DefId, DefId), bool>,
     pub assoc_ty_bindings: HashMap<(DefId, DefId, DefId), TyId>,
+    pub assoc_ty_binding_keys: Vec<(DefId, DefId, DefId)>,
+    pub pending_binds: Vec<PendingBind>,
+    pub pending_supers: Vec<PendingSuper>,
     pub drop_impl_rows: HashMap<DefId, EffectRow>,
+    /// Functions no trait bounds, so none of which calls a method of a type it is given.
+    pub unbounded_fns: HashMap<DefId, bool>,
     pub const_tys: HashMap<DefId, TyId>,
     pub const_vals: HashMap<DefId, ConstVal>,
     pub lang_defs: HashMap<String, Vec<DefId>>,
@@ -1155,6 +1431,11 @@ pub struct WorkspaceTypeEnv {
     pub assoc_def_names: HashMap<DefId, String>,
     pub trait_name_assoc: HashMap<(String, String), DefId>,
     pub fn_param_kinds: HashMap<DefId, Vec<u8>>,
+    /// Field names of record structs in layout order (`ghost` fields last).
+    pub struct_field_order: HashMap<DefId, Vec<String>>,
+    pub struct_field_order_keys: Vec<DefId>,
+    /// The `std` crate of this workspace, whose `Vec` `for` iterates element by element.
+    pub std_crate: Option<CrateId>,
 }
 
 impl WorkspaceTypeEnv {
@@ -1177,7 +1458,11 @@ impl WorkspaceTypeEnv {
             trait_methods: HashMap::new(),
             trait_impl_pairs: HashMap::new(),
             assoc_ty_bindings: HashMap::new(),
+            assoc_ty_binding_keys: Vec::new(),
+            pending_binds: Vec::new(),
+            pending_supers: Vec::new(),
             drop_impl_rows: HashMap::new(),
+            unbounded_fns: HashMap::new(),
             const_tys: HashMap::new(),
             const_vals: HashMap::new(),
             lang_defs: HashMap::new(),
@@ -1192,6 +1477,9 @@ impl WorkspaceTypeEnv {
             assoc_def_names: HashMap::new(),
             trait_name_assoc: HashMap::new(),
             fn_param_kinds: HashMap::new(),
+            struct_field_order: HashMap::new(),
+            struct_field_order_keys: Vec::new(),
+            std_crate: Option::None,
         }
     }
 
@@ -1430,18 +1718,12 @@ impl WorkspaceTypeEnv {
                 for j in 0usize..vs.len() {
                     mvs.push(vs[j]);
                 }
-                if !self.enum_variants.contains_key(&d) {
-                    self.enum_variant_keys.push(d);
-                }
                 let _ = self.enum_variants.insert(d, mvs);
             }
         }
         for i in 0usize..table.variant_parent_keys.len() {
             let d = table.variant_parent_keys[i];
             if let Option::Some(p) = table.variant_parent.get(&d) {
-                if !self.variant_parent.contains_key(&d) {
-                    self.variant_parent_keys.push(d);
-                }
                 let _ = self.variant_parent.insert(d, *p);
             }
         }
@@ -1451,9 +1733,6 @@ impl WorkspaceTypeEnv {
                 let mut mfs: Vec<TyId> = Vec::with_capacity(fs.len());
                 for j in 0usize..fs.len() {
                     mfs.push(remap_ty_between_arenas(fs[j], &table.arena, &mut self.arena, &mut cache, 32u32));
-                }
-                if !self.variant_tuple_fields.contains_key(&d) {
-                    self.variant_tuple_field_keys.push(d);
                 }
                 let _ = self.variant_tuple_fields.insert(d, mfs);
             }
@@ -1523,6 +1802,15 @@ impl WorkspaceTypeEnv {
                 let _ = self.adt_named_fields.insert((k.0, k.1.clone()), mft);
             }
         }
+        for i in 0usize..table.struct_field_order_keys.len() {
+            let d = table.struct_field_order_keys[i];
+            if let Option::Some(order) = table.struct_field_order.get(&d) {
+                if !self.struct_field_order.contains_key(&d) {
+                    self.struct_field_order_keys.push(d);
+                }
+                let _ = self.struct_field_order.insert(d, order.clone());
+            }
+        }
         for i in 0usize..table.adt_index_output_keys.len() {
             let d = table.adt_index_output_keys[i];
             if let Option::Some(ot) = table.adt_index_output.get(&d) {
@@ -1568,6 +1856,8 @@ impl WorkspaceTypeEnv {
 
     /// Indexes `(method_name -> trait_def)` for O(1) trait method lookup.
     pub fn record_trait_method_name(&mut self, mname: String, trait_def: DefId) with Alloc {
+        // A note (`#...`), not a method: nothing looks it up by name.
+        if mname.starts_with("#") { return; }
         let mut list: Vec<DefId> = match self.trait_methods_by_name.get(&mname) {
             Option::Some(existing) => {
                 let mut out: Vec<DefId> = Vec::with_capacity(existing.len() + 1usize);
@@ -1653,18 +1943,12 @@ impl WorkspaceTypeEnv {
                 for j in 0usize..vs.len() {
                     mvs.push(vs[j]);
                 }
-                if !self.enum_variants.contains_key(&d) {
-                    self.enum_variant_keys.push(d);
-                }
                 let _ = self.enum_variants.insert(d, mvs);
             }
         }
         for i in 0usize..ext.variant_parent_keys.len() {
             let d = ext.variant_parent_keys[i];
             if let Option::Some(p) = ext.variant_parent.get(&d) {
-                if !self.variant_parent.contains_key(&d) {
-                    self.variant_parent_keys.push(d);
-                }
                 let _ = self.variant_parent.insert(d, *p);
             }
         }
@@ -1674,9 +1958,6 @@ impl WorkspaceTypeEnv {
                 let mut mfs: Vec<TyId> = Vec::with_capacity(fs.len());
                 for j in 0usize..fs.len() {
                     mfs.push(remap_ty_between_arenas(fs[j], &ext.arena, &mut self.arena, &mut cache, 32u32));
-                }
-                if !self.variant_tuple_fields.contains_key(&d) {
-                    self.variant_tuple_field_keys.push(d);
                 }
                 let _ = self.variant_tuple_fields.insert(d, mfs);
             }
@@ -1986,10 +2267,53 @@ pub fn export_type_summary(
     }
 }
 
+/// Identity of a field name, so that `borrow.tl` can tell sibling fields apart. `u32::MAX` is
+/// reserved for a field that was not identified.
+fn field_name_id(name: &str) -> u32 {
+    let bs = name.as_bytes();
+    let mut h = 2166136261u32;
+    for i in 0usize..bs.len() {
+        h = (h ^ (bs[i] as u32)).wrapping_mul(16777619u32);
+    }
+    if h == u32::MAX { 0u32 } else { h }
+}
+
+/// A place path passes a `&`, or a `Deref` or `Index` with no `DerefMut` or `IndexMut`.
+pub const PATH_SHARED: u8 = 1u8;
+/// A place path passes a `&mut`, so its root need not be a `mut` binding.
+pub const PATH_MUT_REF: u8 = 2u8;
+/// What a place path passes is not known here.
+pub const PATH_UNKNOWN: u8 = 4u8;
+
+/// A supertrait an `impl` asks for that its group of files could not show, for the crate's last
+/// group to check: a later group may `impl` it.
+pub struct PendingSuper {
+    pub ty: TyId,
+    pub name: String,
+    pub span: Span,
+    pub caller: Vec<(u32, String)>,
+    pub wheres: Vec<(TyId, String)>,
+    pub args: Option<Vec<TyId>>,
+    pub caller_args: Vec<(TyId, String, Vec<TyId>)>,
+    pub caller_eqs: Vec<(u32, String, TyId)>,
+}
+
+/// An `impl`'s associated type of a trait a later group of files declares, bound once the trait's
+/// associated types are known: `key` and `own` as `bind_plain_proj` takes them.
+pub struct PendingBind {
+    pub key: DefId,
+    pub own: DefId,
+    pub trait_ident: String,
+    pub name: String,
+    pub ty: TyId,
+}
+
 /// Complete typed tables produced by `TypeChecker::check_crate`, consumed by `loans.tl`,
 /// `borrow.tl`, `effects.tl`, `modes.tl`, `proof_types.tl`, `spec_wf.tl`, `check8.tl`, and `hir.tl`.
 pub struct TypeTable {
     pub arena: TyArena,
+    pub pending_binds: Vec<PendingBind>,
+    pub pending_supers: Vec<PendingSuper>,
     pub fn_sigs: HashMap<DefId, FnSigTy>,
     pub expr_tys: HashMap<ExprId, TyId>,
     pub pat_tys: HashMap<PatId, TyId>,
@@ -1999,12 +2323,36 @@ pub struct TypeTable {
     pub resolved_pat_variants: HashMap<PatId, DefId>,
     /// Computed structural `T::Drop` rows cached per `TyId`.
     pub drop_rows: HashMap<TyId, EffectRow>,
+    /// The functions of these files that no trait bounds.
+    pub unbounded_fns: Vec<DefId>,
+    /// The associated types their declarations bound by `Copy`.
+    pub copy_assocs: HashMap<DefId, bool>,
+    /// The function each path call resolves to, where known.
+    pub callee_defs: HashMap<ExprId, DefId>,
+    /// Calls whose callee no trait bounds.
+    pub unbounded_calls: HashMap<ExprId, bool>,
+    /// `&mut` expressions given where `&` is expected, which the loan check borrows as `&`.
+    pub downgraded: HashMap<ExprId, bool>,
     /// ADT definitions known to implement `Copy` (explicit `impl Copy`, `#[derive(Copy)]`, `ghost` ADTs, plus referenced cross-crate `Copy` ADTs).
     pub copy_defs: HashMap<DefId, bool>,
     /// Definitions marked `ghost` (local + referenced cross-crate).
     pub ghost_defs: HashMap<DefId, bool>,
     /// Definitions marked `linear` (`!Discard`, local + referenced cross-crate).
     pub linear_defs: HashMap<DefId, bool>,
+    /// Associated types declared `?Discard` with no bound that implies `Discard`: a value of one
+    /// that generic code cannot name is linear.
+    pub linear_assocs: HashMap<DefId, bool>,
+    /// Types of this group that are not `linear` but hold a linear value in a `ghost` field, so
+    /// their `Drop::drop` consumes them.
+    pub token_owners: HashMap<DefId, bool>,
+    /// The body of each `Drop::drop` of this group, and the type it drops.
+    pub drop_bodies: HashMap<BlockId, DefId>,
+    /// The variants of each enum a pattern of this group has, and each variant's field types,
+    /// `ghost` and record fields too: what a pattern that does not match drops.
+    pub enum_variant_lists: HashMap<DefId, Vec<DefId>>,
+    pub variant_all_fields: HashMap<DefId, Vec<TyId>>,
+    /// The struct literals whose `..base` gives no field: the base is only discarded.
+    pub full_bases: HashMap<ExprId, bool>,
     /// Exported type aliases, ADT arities/fields, enum variants, methods, trait impls, and consts.
     pub fn_sig_keys: Vec<DefId>,
     pub copy_def_keys: Vec<DefId>,
@@ -2042,6 +2390,8 @@ pub struct TypeTable {
     pub def_name_keys: Vec<DefId>,
     pub adt_named_fields: HashMap<(DefId, String), TyId>,
     pub adt_named_field_keys: Vec<(DefId, String)>,
+    pub struct_field_order: HashMap<DefId, Vec<String>>,
+    pub struct_field_order_keys: Vec<DefId>,
     pub adt_index_output: HashMap<DefId, TyId>,
     pub adt_index_output_keys: Vec<DefId>,
     pub adt_deref_target: HashMap<DefId, TyId>,
@@ -2056,14 +2406,120 @@ pub struct TypeTable {
     pub fn_param_kind_keys: Vec<DefId>,
     /// Resolved method `DefId` per `ExprKind::MethodCall` (for `loans.tl` / `borrow.tl`).
     pub resolved_method_defs: HashMap<ExprId, DefId>,
+    /// Trait methods of the checked files that have a default body.
+    pub default_methods: HashMap<DefId, bool>,
+    /// The trait method each method of a trait `impl` implements (for `loans.tl`: a generic caller
+    /// sees only the trait's loan signature).
+    pub impl_trait_methods: HashMap<DefId, DefId>,
     /// Resolved `self` passing mode per `ExprKind::MethodCall` (`1=ByValue, 2=SharedRef, 3=MutRef`).
     pub method_self_passing: HashMap<ExprId, u8>,
+    /// Method calls resolved to no method, whose name a `&mut self` method has (for
+    /// `mutability.tl`, which takes them to borrow their receivers).
+    pub maybe_mut_self_calls: HashMap<ExprId, bool>,
+    /// What each field, tuple field, index, `*` of no reference and method receiver passes on the
+    /// way from its base, as `PATH_*` bits (for `mutability.tl`).
+    pub place_paths: HashMap<ExprId, u8>,
+    /// Method calls in contracts and ghost code, which borrow nothing at run time.
+    pub ghost_method_calls: HashMap<ExprId, bool>,
+    /// The types each call instantiates its callee's type parameters with.
+    pub call_insts: HashMap<ExprId, Vec<TyId>>,
+    /// What each call's callee declares it may do, where the callee is known (`EffectAtom::Written`
+    /// for named effects; `?` for what cannot be told).
+    pub call_rows: HashMap<ExprId, EffectRow>,
+    /// Each `effect` alias with the names it stands for, from the driver (for `lower_hir.tl`).
+    pub effect_aliases: Vec<(String, Vec<String>)>,
+    /// Effect names more than one declaration of the workspace has, from the driver.
+    pub shared_effects: Vec<String>,
+    /// Of `call_rows`, what a call's concrete types give the callee's `T::E`.
+    pub assoc_call_rows: HashMap<ExprId, EffectRow>,
+    /// For each method of an `impl` of a trait another check declared: the `impl`'s trait
+    /// reference, the method name and that trait method's row.
+    pub impl_trait_rows: Vec<(u32, String, EffectRow)>,
+    /// Associated effect names no module declares as an effect, from the driver.
+    pub assoc_names: Vec<String>,
+    /// Closures passed to a callee that handles these effects around every use of them.
+    pub absorbed: HashMap<ExprId, Vec<String>>,
+    /// `field_name_id` of the direct field each `ExprKind::Field` selects (for `loans.tl` / `borrow.tl`).
+    pub field_ids: HashMap<ExprId, u32>,
     /// Per-function-body generic type parameter indices bounded by `#[lang("copy")]`.
     pub fn_copy_params: HashMap<BlockId, Vec<u32>>,
     /// Per-function-body generic type parameter indices bounded by `#[lang("fn")]` or `#[lang("fn_mut")]`.
     pub fn_borrow_callable_params: HashMap<BlockId, Vec<u32>>,
+    /// Per-function generic type parameter indices bounded by `FnOnce` and neither `Fn` nor
+    /// `FnMut`: a closure that moves what it captured may only be given to one of these.
+    pub fn_once_params: HashMap<DefId, Vec<u32>>,
+    /// Per-function generic type parameter indices bounded by `FnMut` and not `Fn`: a closure that
+    /// writes what it captured may be given to one of these (or to an `FnOnce` one).
+    pub fn_mut_params: HashMap<DefId, Vec<u32>>,
     /// Shorthand struct field initializer `(file, lo, hi) -> LocalId` for `borrow.tl` move tracking.
     pub shorthand_field_locals: HashMap<(u32, u32, u32), LocalId>,
+    /// Array lengths that evaluate to a constant, keyed by the length expression of `[T; N]` types
+    /// and `[x; N]` repeat expressions (for `lower_hir.tl`).
+    pub array_len_vals: HashMap<ExprId, u64>,
+    pub array_len_keys: Vec<ExprId>,
+    /// Value of the constant named by a constant pattern.
+    pub pat_const_vals: HashMap<PatId, ConstVal>,
+    /// Value of the constant named by an expression path (used for constants without a local body).
+    pub expr_const_vals: HashMap<ExprId, ConstVal>,
+    /// Element types of `for` iterators that are `std` vectors, by iterator expression.
+    pub vec_for_iters: HashMap<ExprId, TyId>,
+    /// Associated constants of this crate's `impl` blocks: `(self type, name) -> const def`.
+    pub assoc_consts: HashMap<(DefId, String), DefId>,
+    pub assoc_const_keys: Vec<(DefId, String)>,
+}
+
+/// Crate-wide names of types and of their variants and associated items, gathered from source so
+/// that checking `Owner::Member` does not depend on how far name resolution got (workspace file
+/// groups are resolved one at a time).
+pub struct NameIndex {
+    /// Names of `struct`, `enum` and `trait` items and of the primitive types.
+    pub owners: HashMap<String, bool>,
+    /// Names of type aliases: `Alias::Member` is not checked.
+    pub aliases: HashMap<String, bool>,
+    /// `Owner::Member` for enum variants and the members of `impl` blocks of `Owner`.
+    pub members: HashMap<String, bool>,
+    /// Members any type may have: trait items, and items of `impl` blocks whose self type is not
+    /// a named type (`impl<T> Tr for T`, `impl Tr for [T]`, ...).
+    pub any_owner: HashMap<String, bool>,
+    /// Names of module-level `const` items (and of everything else declared at module level).
+    pub item_names: HashMap<String, bool>,
+    /// Names of enum variants, which the back ends may call unqualified (`Some(x)`).
+    pub variants: HashMap<String, bool>,
+    /// Names of the methods of `impl`s and traits that take `&mut self`.
+    pub mut_self: HashMap<String, bool>,
+}
+
+impl NameIndex {
+    pub fn new() -> NameIndex with Alloc {
+        let mut owners: HashMap<String, bool> = HashMap::new();
+        let prims = "u8 u16 u32 u64 usize i8 i16 i32 i64 isize bool char str";
+        let bytes = prims.as_bytes();
+        let mut start: usize = 0usize;
+        for i in 0usize..(bytes.len() + 1usize) {
+            if i == bytes.len() || bytes[i] == b' ' {
+                if let Option::Some(p) = prims.get(start, i) {
+                    let _ = owners.insert(String::from_str(p), true);
+                }
+                start = i + 1usize;
+            }
+        }
+        NameIndex {
+            owners,
+            aliases: HashMap::new(),
+            members: HashMap::new(),
+            any_owner: HashMap::new(),
+            item_names: HashMap::new(),
+            variants: HashMap::new(),
+            mut_self: HashMap::new(),
+        }
+    }
+
+    fn member_key(owner: &str, member: &str) -> String with Alloc {
+        let mut key = String::from_str(owner);
+        key.push_str("::");
+        key.push_str(member);
+        key
+    }
 }
 
 /// Tracked metadata for an allocated integer-literal inference variable.
@@ -2073,6 +2529,40 @@ struct IntVarEntry {
     is_shift_rhs: bool,
     is_ghost: bool,
     span: Span,
+}
+
+/// A non-ghost integer literal, range-checked once its type is final.
+struct IntLitSite {
+    expr: ExprId,
+    ty: TyId,
+    value: u64,
+    /// The direct operand of unary `-`, which may reach the magnitude of the signed minimum.
+    negated: bool,
+    span: Span,
+}
+
+/// An exec `as` cast whose source type was not yet known, checked after inference.
+#[derive(Copy)]
+struct PendingCast {
+    from_ty: TyId,
+    to: PrimTy,
+    inner: ExprId,
+    span: Span,
+}
+
+/// What the types of a trait `impl`'s methods are compared with.
+struct ImplSigEnv {
+    self_ty: TyId,
+    /// The `impl`'s associated types by name.
+    assocs: Vec<(String, TyId)>,
+    /// `(X, Y, ty)`: `<Self::X as ..>::Y` is `ty`, by the `impl` of what this one gives `X`.
+    nested: Vec<(String, String, TyId)>,
+    /// What the trait's type parameters stand for in this `impl`; `None` when not known.
+    trait_args: Vec<Option<TyId>>,
+    /// How many type and const parameters the `impl` itself declares.
+    impl_tys: u32,
+    impl_consts: u32,
+    trait_consts: u32,
 }
 
 /// Recorded `impl Trait for SelfTy` entry used for trait bound checking and associated type projection.
@@ -2091,6 +2581,14 @@ struct GhostWfNote {
     span: Span,
 }
 
+/// Whether an identifier pattern names a constant: it matches that value only, and binds nothing.
+fn pat_names_const(pat_id: PatId, res_map: &ResolveMap) -> bool {
+    match res_map.pat_res.get(&pat_id) {
+        Option::Some(Resolution::Def(DefKind::Const, _)) => true,
+        _ => false,
+    }
+}
+
 /// Converts a byte-offset `Span` into a `door::types::SourceSpan` matching `loans.tl`/`borrow.tl`.
 fn span_to_source_span(sp: Span) -> SourceSpan {
     let len = if sp.hi >= sp.lo { sp.hi - sp.lo } else { 0u32 };
@@ -2102,6 +2600,26 @@ fn span_to_source_span(sp: Span) -> SourceSpan {
         col,
         len,
     }
+}
+
+/// Whether a field pattern takes the field's value rather than discarding it.
+fn binds_value(p: &Option<PatId>, ast: &AstArena) -> bool {
+    let Option::Some(p) = p else { return true; };
+    match ast.pats.get(*p) {
+        Option::Some(n) => match &n.kind {
+            PatKind::Wild => false,
+            _ => true,
+        },
+        Option::None => true,
+    }
+}
+
+/// Whether `atoms` hold `a`.
+fn holds_atom(atoms: &Vec<String>, a: &str) -> bool {
+    for i in 0usize..atoms.len() {
+        if atoms[i].as_str() == a { return true; }
+    }
+    false
 }
 
 /// Emits a structured type-checker diagnostic through `effect Diag`.
@@ -2130,6 +2648,30 @@ fn emit_type_diag(
     });
 }
 
+/// The value of a constant expression as the machine computes it, or the subexpression it traps
+/// in. `Int` holds the pattern extended to 64 bits by `signed`; `w` is 0 when unknown.
+#[derive(Copy)]
+enum ConstEv {
+    Int { bits: u64, w: u32, signed: bool },
+    Bool(bool),
+    Param(u32),
+    Unknown,
+    Trap(ExprId),
+}
+
+/// The integer type of width `w`.
+fn int_ty_of_width(w: u32, signed: bool) -> IntTy {
+    if w == 8u32 {
+        if signed { IntTy::I8 } else { IntTy::U8 }
+    } else if w == 16u32 {
+        if signed { IntTy::I16 } else { IntTy::U16 }
+    } else if w == 32u32 {
+        if signed { IntTy::I32 } else { IntTy::U32 }
+    } else {
+        if signed { IntTy::I64 } else { IntTy::U64 }
+    }
+}
+
 fn int_suffix_to_ty(suffix: IntSuffix) -> Option<IntTy> {
     match suffix {
         IntSuffix::None => Option::None,
@@ -2143,6 +2685,24 @@ fn int_suffix_to_ty(suffix: IntSuffix) -> Option<IntTy> {
         IntSuffix::I32 => Option::Some(IntTy::I32),
         IntSuffix::I64 => Option::Some(IntTy::I64),
         IntSuffix::Isize => Option::Some(IntTy::Isize),
+    }
+}
+
+/// Whether a literal of magnitude `value` (negated when `neg`) is representable in `it`
+/// (64-bit targets). `None` is a literal wider than 64 bits.
+fn int_value_fits(it: IntTy, neg: bool, value: Option<u64>) -> bool {
+    let Option::Some(v) = value else {
+        return false;
+    };
+    match it {
+        IntTy::U8 => (!neg || v == 0u64) && v <= 0xFFu64,
+        IntTy::U16 => (!neg || v == 0u64) && v <= 0xFFFFu64,
+        IntTy::U32 => (!neg || v == 0u64) && v <= 0xFFFF_FFFFu64,
+        IntTy::U64 | IntTy::Usize => !neg || v == 0u64,
+        IntTy::I8 => if neg { v <= 0x80u64 } else { v <= 0x7Fu64 },
+        IntTy::I16 => if neg { v <= 0x8000u64 } else { v <= 0x7FFFu64 },
+        IntTy::I32 => if neg { v <= 0x8000_0000u64 } else { v <= 0x7FFF_FFFFu64 },
+        IntTy::I64 | IntTy::Isize => if neg { v <= 0x8000_0000_0000_0000u64 } else { v <= 0x7FFF_FFFF_FFFF_FFFFu64 },
     }
 }
 
@@ -2197,6 +2757,56 @@ fn prim_def_name_to_prim(name: &str) -> Option<PrimTy> {
     }
 }
 
+/// A method call, or a call of a primitive's function by path, that the type checker could not look
+/// up without `lang` and `std`.
+pub struct UncheckedMethodCall {
+    /// `builtin_self_key` of a primitive receiver; `None` for a type declared in the unit.
+    pub self_key: Option<DefId>,
+    pub name: String,
+    /// Arguments, not counting the receiver (for a call by path, all of them).
+    pub argc: usize,
+    pub recv: String,
+    pub span: Span,
+    /// `u32::name(..)` rather than `x.name(..)`.
+    pub path: bool,
+}
+
+/// A `loop`, `while`, `for` or labeled block around the code being checked, which a `break` may
+/// leave.
+struct BreakFrame {
+    /// The `'l: ..` expression naming it.
+    label: Option<ExprId>,
+    is_loop: bool,
+    /// The type of every `break` value.
+    ty: TyId,
+    /// Some `break` leaves it.
+    left: bool,
+}
+
+/// What a type is, as far as a pattern that takes a value apart is concerned.
+enum TyShape {
+    Unknown,
+    Adt(DefId),
+    Tuple,
+    Seq,
+    Ref,
+    Prim(PrimTy),
+    IntVar,
+    Proj,
+    /// An error or `!`: any pattern will do.
+    Any,
+    Other,
+}
+
+/// A method, field, element or pointee of a value whose type was not yet known.
+struct UnknownUse {
+    ty: TyId,
+    span: Span,
+    /// The method called; none for a field, element or pointee.
+    method: Option<String>,
+    in_closure: bool,
+}
+
 /// Hindley-Milner + trait/associated-type checker for a resolved crate.
 pub struct TypeChecker {
     arena: TyArena,
@@ -2209,12 +2819,29 @@ pub struct TypeChecker {
     int_ty_subst: HashMap<IntVarId, TyId>,
     const_subst: HashMap<ConstVarId, ConstVal>,
     int_vars: Vec<IntVarEntry>,
+    int_lit_sites: Vec<IntLitSite>,
+    pending_casts: Vec<PendingCast>,
     sized_vars: HashMap<TyVarId, bool>,
+    unbounded_fns: Vec<DefId>,
+    /// Set by a run-time comparison of values of a parameter's type, which needs no bound.
+    compares_param: bool,
+    comparing_fns: HashMap<DefId, bool>,
     discard_vars: HashMap<TyVarId, bool>,
     param_bounds: HashMap<u32, ImplicitBounds>,
     param_trait_bounds: HashMap<u32, Vec<DefId>>,
     copy_defs: HashMap<DefId, bool>,
     copy_def_keys: Vec<DefId>,
+    /// ADTs declared in the files being checked.
+    local_adts: HashMap<DefId, bool>,
+    /// Names of the unit's structs, enums and traits, and of its inline modules whose items are all
+    /// written out (`local_mod_members` then holds `mod::item`): paths into them are checked.
+    local_owners: HashMap<String, bool>,
+    local_mods: HashMap<String, bool>,
+    local_mod_members: HashMap<String, bool>,
+    /// Owners that derive (their members may be generated), and whether the unit expands
+    /// `comptime` items, which may declare any name.
+    derived_owners: HashMap<String, bool>,
+    has_expansions: bool,
     ghost_defs: HashMap<DefId, bool>,
     ghost_def_keys: Vec<DefId>,
     linear_defs: HashMap<DefId, bool>,
@@ -2245,6 +2872,8 @@ pub struct TypeChecker {
     const_ty_keys: Vec<DefId>,
     const_vals: HashMap<DefId, ConstVal>,
     const_val_keys: Vec<DefId>,
+    /// The integer type written on each constant, known before its type is lowered.
+    const_prim_tys: HashMap<DefId, IntTy>,
     span_to_def: HashMap<(u32, u32, u32), DefId>,
     def_names: HashMap<DefId, String>,
     def_name_keys: Vec<DefId>,
@@ -2253,6 +2882,8 @@ pub struct TypeChecker {
     extern_variant_names: HashMap<DefId, String>,
     adt_named_fields: HashMap<(DefId, String), TyId>,
     adt_named_field_keys: Vec<(DefId, String)>,
+    pub struct_field_order: HashMap<DefId, Vec<String>>,
+    struct_field_order_keys: Vec<DefId>,
     adt_index_output: HashMap<DefId, TyId>,
     adt_index_output_keys: Vec<DefId>,
     adt_deref_target: HashMap<DefId, TyId>,
@@ -2271,12 +2902,39 @@ pub struct TypeChecker {
     current_trait_assoc_defs: HashMap<String, DefId>,
     current_trait_supertrait_names: Vec<String>,
     current_param_trait_names: HashMap<u32, Vec<String>>,
+    caller_bounds: Vec<(u32, String)>,
+    caller_wheres: Vec<(TyId, String)>,
+    /// The `where` bounds of the `impl` being checked, which its members have too.
+    outer_wheres: Vec<(TyId, String)>,
+    /// The type arguments the bounds write, as (subject, trait, arguments): a method reached
+    /// through a bound takes its trait's parameters from them.
+    bound_args: Vec<(TyId, String, Vec<TyId>)>,
+    /// Those of the `impl` or trait being checked, which its members have too.
+    outer_bound_args: Vec<(TyId, String, Vec<TyId>)>,
+    current_trait_name: String,
+    bound_uses: Vec<BoundUse>,
+    discard_uses: Vec<DiscardUse>,
+    ghost_owners: Vec<GhostOwner>,
+    /// Types of this crate group with an `impl Drop`.
+    drop_impls: HashMap<DefId, bool>,
+    /// Non-zero while typing contracts, invariants, laws and assertions: their values are only
+    /// reasoned about, never moved.
+    spec_depth: u32,
+    impl_checks: Vec<ImplCheck>,
+    impl_discards: Vec<ImplDiscard>,
+    token_owners: Vec<TokenOwner>,
+    drop_shapes: Vec<DropShape>,
+    by_name_impls: Vec<ByNameImpl>,
+    recv_fits: Vec<RecvFit>,
+    /// The span of the method call being typed.
+    method_span: Span,
+    /// Where a recursion budget ran out, leaving something unchecked.
+    depth_exceeded: Option<Span>,
     fn_param_kinds: HashMap<DefId, Vec<u8>>,
     fn_param_kind_keys: Vec<DefId>,
     sources: HashMap<FileId, String>,
     shorthand_field_tys: HashMap<String, TyId>,
     active_local_by_name: HashMap<String, LocalId>,
-    next_synth_method_def: u32,
     local_lang_defs: HashMap<String, Vec<DefId>>,
     imported_fn_sigs: HashMap<DefId, FnSigTy>,
     ext_ty_cache: HashMap<TyId, TyId>,
@@ -2293,9 +2951,114 @@ pub struct TypeChecker {
     try_trait_def: Option<DefId>,
     result_def: Option<DefId>,
     option_def: Option<DefId>,
+    /// `Copy` impls of the enums a single-file unit imports: `(def, only if the arguments are)`.
+    pub imported_copy: Vec<(DefId, bool)>,
+    /// The `Option` a single-file unit imports: not the lang item, and what `std` signatures return.
+    imported_option_def: Option<DefId>,
     seq_def: Option<DefId>,
     ghost_wf_notes: Vec<GhostWfNote>,
     obligations: Vec<TraitObligation>,
+    array_len_vals: HashMap<ExprId, u64>,
+    array_len_keys: Vec<ExprId>,
+    /// Filled from the checked files; the workspace driver also seeds it with the whole crate and
+    /// its dependencies (`swap_name_index`).
+    name_index: NameIndex,
+    /// Set when the last method call was found among the receiver type's own methods (the by-name
+    /// trait fallback may pick a method of an unrelated trait).
+    method_exact: bool,
+    /// The declared row of the signature a method lookup last returned.
+    found_row: Option<EffectRow>,
+    /// Of the method call being checked, the receiver's types whose `E` the method's row names.
+    recv_heads: Option<Vec<TyId>>,
+    /// The method call last resolved: its arguments by parameter index, `u32::MAX` for `Self`.
+    method_subst: Vec<(u32, TyId)>,
+    /// Its parameter types as its signature writes them.
+    method_raw: Vec<TyId>,
+    /// Method calls so far that resolved to no method, with their names.
+    unresolved_calls: Vec<(ExprId, String)>,
+    /// The parameter types the closure about to be checked takes, from the callee's `Fn*` bound.
+    closure_params: Option<Vec<TyId>>,
+    /// Becomes `TypeTable::downgraded`.
+    downgraded: Vec<ExprId>,
+    /// The parameter types of each closure literal, by expression.
+    closure_sigs: HashMap<u32, Vec<TyId>>,
+    /// What each closure literal returns, by expression: a `&` any of its paths gives, if one does.
+    closure_rets: HashMap<u32, TyId>,
+    /// The parameter types the `Fn*` bound of each type parameter in scope gives.
+    param_fn_sigs: HashMap<u32, Vec<TyId>>,
+    /// What the `Fn*` bound of each type parameter in scope says it returns.
+    param_fn_rets: HashMap<u32, TyId>,
+    /// The values the `return`s of the closure being checked give, where it writes no type.
+    open_returns: Vec<TyId>,
+    /// Results of calls of which nothing says the type: none may turn out to be a `&mut`.
+    unknown_results: Vec<(TyId, Span)>,
+    /// Names of the type parameters in scope, by index.
+    generic_names: Vec<String>,
+    /// The `P::X` (`P`'s index, `X`) that the row of the function being checked names.
+    eff_allowed: Vec<(u32, String)>,
+    /// Of the `impl` being checked, each `effect X = ..` as (`X`, the (`P`, `Y`) its members name).
+    impl_self_effects: Vec<(String, Vec<(String, String)>)>,
+    /// Parameters of the call's method whose argument types are more of `recv_heads`.
+    late_heads: Vec<usize>,
+    /// Each `impl`'s `effect E = ..` as (self type, `E`, members), from the driver; `None`
+    /// members cannot be told without knowing the type arguments. A self type `!expands` marks a
+    /// crate where expansion may write further `impl`s.
+    pub assoc_rows: Vec<(String, String, Option<Vec<String>>)>,
+    /// Parameter count (without `self`) of the signature `lookup_inherent_sig` last returned.
+    method_params: usize,
+    /// Set when the last method call named nothing on a primitive receiver or a local type.
+    method_missing: bool,
+    /// The last method call's receiver had a type not yet known.
+    recv_unknown: bool,
+    /// The values used while their type was not yet known.
+    unknown_uses: Vec<UnknownUse>,
+    /// Clauses, assertions, invariants and ghost conditions, which must be `bool` or `Prop`.
+    conditions: Vec<(TyId, Span)>,
+    /// Ghost arguments and fields, with the type each is given to.
+    ghost_values: Vec<(TyId, TyId, Span)>,
+    /// How many closure bodies are being checked.
+    closure_depth: u32,
+    /// The loops and labeled blocks around the code being checked, innermost last.
+    break_frames: Vec<BreakFrame>,
+    /// The `'l: ..` of the loop about to be checked.
+    pending_label: Option<ExprId>,
+    /// What `resume v` answers: the result type of the operation whose handler arm is checked.
+    resume_ty: Option<TyId>,
+    /// A `return` was checked in a closure whose return type is being inferred.
+    open_return: bool,
+    /// The supertraits of the unit's traits, by the names bounds give them.
+    trait_supers: HashMap<String, Vec<String>>,
+    /// Type paths a lowering could not name, and whether because several traits declare the name:
+    /// reported unless another lowering, with the bounds in scope, named them.
+    unnamed_tys: Vec<(Span, bool)>,
+    named_tys: HashMap<(u32, u32, u32), bool>,
+    /// What the unit's traits bound their associated types by, and the effects they declare.
+    assoc_bounds: HashMap<DefId, Vec<String>>,
+    trait_effects: HashMap<String, Vec<String>>,
+    /// The associated types the `impl`s give, by the type they are for, for `Self::X`.
+    impl_assocs: HashMap<(DefId, String), TyId>,
+    /// Types matched against an associated type of a type not yet inferred, settled once it is.
+    pending_projs: Vec<(TyId, TyId, Span)>,
+    proj_mismatches: Vec<Span>,
+    pending_binds: Vec<PendingBind>,
+    /// The crate being checked, where its trait `impl`s must be of its own trait or type; none
+    /// for `lang` and `std`.
+    pub orphan_home: Option<CrateId>,
+    /// Whether no later group of files of this crate is checked, so a supertrait no `impl` here
+    /// gives is missing.
+    pub final_group: bool,
+    /// The trait arguments the next `bound_met` asks for.
+    want_args: Option<Vec<TyId>>,
+    /// The caller's bounds' arguments of the use being checked.
+    checking_args: Vec<(TyId, String, Vec<TyId>)>,
+    /// Set for a crate of `lang` or `std`, whose traits' `ensures` other code is proven against.
+    pub in_library: bool,
+    /// Set for a pass whose code is also checked with the sources it uses, where a type unknown
+    /// here may be known: that check reports the uses of values of unknown type.
+    pub unknowns_checked_elsewhere: bool,
+    /// Such calls in executable code of a unit checked without `lang`: the driver looks them up in
+    /// the library sources.
+    pub unchecked_methods: Vec<UncheckedMethodCall>,
 }
 
 impl TypeChecker {
@@ -2329,12 +3092,23 @@ impl TypeChecker {
             int_ty_subst: HashMap::new(),
             const_subst: HashMap::new(),
             int_vars: Vec::new(),
+            int_lit_sites: Vec::new(),
+            pending_casts: Vec::new(),
             sized_vars: HashMap::new(),
+            unbounded_fns: Vec::new(),
+            compares_param: false,
+            comparing_fns: HashMap::new(),
             discard_vars: HashMap::new(),
             param_bounds: HashMap::new(),
             param_trait_bounds: HashMap::new(),
             copy_defs: HashMap::new(),
             copy_def_keys: Vec::new(),
+            local_adts: HashMap::new(),
+            local_owners: HashMap::new(),
+            local_mods: HashMap::new(),
+            local_mod_members: HashMap::new(),
+            derived_owners: HashMap::new(),
+            has_expansions: false,
             ghost_defs: HashMap::new(),
             ghost_def_keys: Vec::new(),
             linear_defs: HashMap::new(),
@@ -2365,12 +3139,15 @@ impl TypeChecker {
             const_ty_keys: Vec::new(),
             const_vals: HashMap::new(),
             const_val_keys: Vec::new(),
+            const_prim_tys: HashMap::new(),
             span_to_def: HashMap::new(),
             def_names: HashMap::new(),
             def_name_keys: Vec::new(),
             extern_variant_names: HashMap::new(),
             adt_named_fields: HashMap::new(),
             adt_named_field_keys: Vec::new(),
+            struct_field_order: HashMap::new(),
+            struct_field_order_keys: Vec::new(),
             adt_index_output: HashMap::new(),
             adt_index_output_keys: Vec::new(),
             adt_deref_target: HashMap::new(),
@@ -2389,12 +3166,30 @@ impl TypeChecker {
             current_trait_assoc_defs: HashMap::new(),
             current_trait_supertrait_names: Vec::new(),
             current_param_trait_names: HashMap::new(),
+            caller_bounds: Vec::new(),
+            caller_wheres: Vec::new(),
+            outer_wheres: Vec::new(),
+            bound_args: Vec::new(),
+            outer_bound_args: Vec::new(),
+            current_trait_name: String::new(),
+            bound_uses: Vec::new(),
+            discard_uses: Vec::new(),
+            ghost_owners: Vec::new(),
+            drop_impls: HashMap::new(),
+            spec_depth: 0u32,
+            impl_checks: Vec::new(),
+            impl_discards: Vec::new(),
+            token_owners: Vec::new(),
+            drop_shapes: Vec::new(),
+            by_name_impls: Vec::new(),
+            recv_fits: Vec::new(),
+            method_span: Span::DUMMY,
+            depth_exceeded: Option::None,
             fn_param_kinds: HashMap::new(),
             fn_param_kind_keys: Vec::new(),
             sources: HashMap::new(),
             shorthand_field_tys: HashMap::new(),
             active_local_by_name: HashMap::new(),
-            next_synth_method_def: 0x7100_0000u32,
             local_lang_defs: HashMap::new(),
             imported_fn_sigs: HashMap::new(),
             ext_ty_cache: HashMap::new(),
@@ -2411,9 +3206,60 @@ impl TypeChecker {
             try_trait_def: Option::None,
             result_def: Option::None,
             option_def: Option::None,
+            imported_option_def: Option::None,
+            imported_copy: Vec::new(),
             seq_def: Option::None,
             ghost_wf_notes: Vec::new(),
             obligations: Vec::new(),
+            array_len_vals: HashMap::new(),
+            array_len_keys: Vec::new(),
+            name_index: NameIndex::new(),
+            method_exact: false,
+            method_params: 0usize,
+            found_row: Option::None,
+            recv_heads: Option::None,
+            method_subst: Vec::new(),
+            method_raw: Vec::new(),
+            unresolved_calls: Vec::new(),
+            closure_params: Option::None,
+            downgraded: Vec::new(),
+            closure_sigs: HashMap::new(),
+            closure_rets: HashMap::new(),
+            param_fn_sigs: HashMap::new(),
+            param_fn_rets: HashMap::new(),
+            open_returns: Vec::new(),
+            unknown_results: Vec::new(),
+            generic_names: Vec::new(),
+            eff_allowed: Vec::new(),
+            impl_self_effects: Vec::new(),
+            late_heads: Vec::new(),
+            assoc_rows: Vec::new(),
+            method_missing: false,
+            recv_unknown: false,
+            unknown_uses: Vec::new(),
+            conditions: Vec::new(),
+            ghost_values: Vec::new(),
+            closure_depth: 0u32,
+            break_frames: Vec::new(),
+            pending_label: Option::None,
+            resume_ty: Option::None,
+            open_return: false,
+            trait_supers: HashMap::new(),
+            unnamed_tys: Vec::new(),
+            named_tys: HashMap::new(),
+            assoc_bounds: HashMap::new(),
+            trait_effects: HashMap::new(),
+            impl_assocs: HashMap::new(),
+            pending_projs: Vec::new(),
+            proj_mismatches: Vec::new(),
+            pending_binds: Vec::new(),
+            final_group: true,
+            want_args: Option::None,
+            checking_args: Vec::new(),
+            orphan_home: Option::None,
+            in_library: false,
+            unknowns_checked_elsewhere: false,
+            unchecked_methods: Vec::new(),
         }
     }
 
@@ -2462,8 +3308,63 @@ impl TypeChecker {
         let _ = self.enum_variants.insert(enum_def, var_defs);
     }
 
+    pub fn seed_imported_copy(&mut self, def: DefId, conditional: bool) with Alloc {
+        self.imported_copy.push((def, conditional));
+    }
+
+    pub fn seed_imported_option(&mut self, def: DefId) {
+        self.imported_option_def = Option::Some(def);
+    }
+
     pub fn register_source(&mut self, file: FileId, src: String) with Alloc {
         let _ = self.sources.insert(file, src);
+    }
+
+    /// Copies enum `def` (variants and payload types) from `ext_env` into this checker's table,
+    /// so that HIR lowering knows the layout of an enum declared in a sibling file.
+    pub fn seed_enum_from_env(&mut self, def: DefId, ext_env: &WorkspaceTypeEnv) with Alloc {
+        let Option::Some(vs) = ext_env.enum_variants.get(&def) else { return; };
+        if self.enum_variants.contains_key(&def) {
+            return;
+        }
+        let mut var_defs: Vec<DefId> = Vec::with_capacity(vs.len());
+        for i in 0usize..vs.len() {
+            var_defs.push(vs[i]);
+        }
+        if let Option::Some(a) = ext_env.adt_arity.get(&def) {
+            if !self.adt_arity.contains_key(&def) {
+                self.adt_arity_keys.push(def);
+            }
+            let _ = self.adt_arity.insert(def, *a);
+        }
+        for i in 0usize..var_defs.len() {
+            let vd = var_defs[i];
+            if !self.variant_parent.contains_key(&vd) {
+                self.variant_parent_keys.push(vd);
+            }
+            let _ = self.variant_parent.insert(vd, def);
+            if let Option::Some(fs) = ext_env.variant_tuple_fields.get(&vd) {
+                let mut mfs: Vec<TyId> = Vec::with_capacity(fs.len());
+                for j in 0usize..fs.len() {
+                    mfs.push(self.import_ext_ty(fs[j], ext_env));
+                }
+                if !self.variant_tuple_fields.contains_key(&vd) {
+                    self.variant_tuple_field_keys.push(vd);
+                }
+                let _ = self.variant_tuple_fields.insert(vd, mfs);
+            } else if let Option::Some(fs) = ext_env.adt_fields.get(&vd) {
+                let mut mfs: Vec<TyId> = Vec::with_capacity(fs.len());
+                for j in 0usize..fs.len() {
+                    mfs.push(self.import_ext_ty(fs[j], ext_env));
+                }
+                if !self.adt_fields.contains_key(&vd) {
+                    self.adt_field_keys.push(vd);
+                }
+                let _ = self.adt_fields.insert(vd, mfs);
+            }
+        }
+        self.enum_variant_keys.push(def);
+        let _ = self.enum_variants.insert(def, var_defs);
     }
 
     /// Registers a local-to-canonical `DefId` bridge for the current file group so declarations
@@ -2619,6 +3520,117 @@ impl TypeChecker {
         let _ = self.extern_variant_names.insert(variant_def, String::from_str(name));
     }
 
+    /// Records under `did` the field order of a struct literal's type, so that HIR lowering
+    /// knows the layout of a struct declared elsewhere.
+    /// Records in `table` the variants of each enum a pattern here has, imported ones too, and all
+    /// their field types: the borrow checker asks what a pattern that does not match drops.
+    fn note_pattern_enums(&mut self, ext_env: &WorkspaceTypeEnv, table: &mut TypeTable) with Alloc {
+        let mut pats: Vec<TyId> = Vec::new();
+        table.pat_tys.for_each(|_, t| { pats.push(*t); });
+        let mut wanted: HashMap<DefId, bool> = HashMap::new();
+        let mut owners: HashMap<DefId, bool> = HashMap::new();
+        for i in 0usize..pats.len() {
+            let def = match self.arena.tys.get(self.resolve_ty(pats[i])) {
+                Option::Some(x) => match &x.kind { TyKind::Adt { def, .. } => *def, _ => continue },
+                Option::None => continue,
+            };
+            if wanted.contains_key(&def) { continue; }
+            let _ = wanted.insert(def, true);
+            let vs = match self.enum_variants.get(&def) {
+                Option::Some(vs) => copy_defs(vs),
+                Option::None => match ext_env.enum_variants.get(&def) {
+                    Option::Some(vs) => copy_defs(vs),
+                    Option::None => match ext_env.enum_variants.get(&ext_env.canonical_def(def)) {
+                        Option::Some(vs) => copy_defs(vs),
+                        Option::None => continue,
+                    },
+                },
+            };
+            for k in 0usize..vs.len() { let _ = owners.insert(vs[k], true); }
+            let _ = table.enum_variant_lists.insert(def, vs);
+        }
+        // Record fields are kept by name: local ones, then those of other crates.
+        let mut named: Vec<(DefId, TyId)> = Vec::new();
+        for i in 0usize..self.adt_named_field_keys.len() {
+            let k = &self.adt_named_field_keys[i];
+            if !owners.contains_key(&k.0) { continue; }
+            if let Option::Some(t) = self.adt_named_fields.get(k) { named.push((k.0, *t)); }
+        }
+        let mut foreign: Vec<(DefId, TyId)> = Vec::new();
+        ext_env.adt_named_fields.for_each(|k, t| { if owners.contains_key(&k.0) { foreign.push((k.0, *t)); } });
+        for i in 0usize..foreign.len() {
+            let t = self.import_ext_ty(foreign[i].1, ext_env);
+            named.push((foreign[i].0, t));
+        }
+        let mut variants: Vec<DefId> = Vec::new();
+        owners.for_each(|v, _| { variants.push(*v); });
+        for i in 0usize..variants.len() {
+            let v = variants[i];
+            let mut fields: Vec<TyId> = Vec::new();
+            match self.variant_tuple_fields.get(&v) {
+                Option::Some(fs) => for k in 0usize..fs.len() { fields.push(fs[k]); },
+                Option::None => if let Option::Some(fs) = ext_env.variant_tuple_fields.get(&v) {
+                    for k in 0usize..fs.len() { fields.push(self.import_ext_ty(fs[k], ext_env)); }
+                },
+            }
+            if let Option::Some(fs) = self.field_tys_of(v, ext_env) {
+                for k in 0usize..fs.len() { fields.push(fs[k]); }
+            }
+            for k in 0usize..named.len() {
+                if named[k].0 == v { fields.push(named[k].1); }
+            }
+            let _ = table.variant_all_fields.insert(v, fields);
+        }
+    }
+
+    /// Notes in `table.full_bases` the literal `eid` of `owner` whose `written` fields are all of
+    /// them, or whose fields are not known: its `..base` gives nothing and is only discarded.
+    fn note_full_base(&mut self, eid: ExprId, owner: Option<DefId>, written: &Vec<String>, ext_env: &WorkspaceTypeEnv, table: &mut TypeTable) with Alloc {
+        let order = match owner {
+            Option::Some(od) => match self.struct_field_order.get(&od) {
+                Option::Some(o) => Option::Some(o.clone()),
+                Option::None => match ext_env.struct_field_order.get(&od) {
+                    Option::Some(o) => Option::Some(o.clone()),
+                    Option::None => match ext_env.struct_field_order.get(&ext_env.canonical_def(od)) {
+                        Option::Some(o) => Option::Some(o.clone()),
+                        Option::None => Option::None,
+                    },
+                },
+            },
+            Option::None => Option::None,
+        };
+        if let Option::Some(order) = order {
+            for i in 0usize..order.len() {
+                let mut given = false;
+                for k in 0usize..written.len() {
+                    if written[k].as_str() == order[i].as_str() { given = true; }
+                }
+                if !given { return; }
+            }
+        }
+        let _ = table.full_bases.insert(eid, true);
+    }
+
+    fn import_struct_field_order(&mut self, did: DefId, adt_def: DefId, ext_env: &WorkspaceTypeEnv) with Alloc {
+        if self.struct_field_order.contains_key(&did) {
+            return;
+        }
+        let found: Option<Vec<String>> = match self.struct_field_order.get(&adt_def) {
+            Option::Some(o) => Option::Some(o.clone()),
+            Option::None => match ext_env.struct_field_order.get(&adt_def) {
+                Option::Some(o) => Option::Some(o.clone()),
+                Option::None => match ext_env.struct_field_order.get(&did) {
+                    Option::Some(o) => Option::Some(o.clone()),
+                    Option::None => Option::None,
+                },
+            },
+        };
+        if let Option::Some(order) = found {
+            self.struct_field_order_keys.push(did);
+            let _ = self.struct_field_order.insert(did, order);
+        }
+    }
+
     fn lookup_named_field(
         &mut self,
         def: DefId,
@@ -2704,46 +3716,58 @@ impl TypeChecker {
         mname: &str,
         ext_env: &WorkspaceTypeEnv,
         table: &TypeTable,
-    ) -> Option<(Option<TyId>, TyId, DefId, u8)> with Alloc {
+    ) -> Option<(Option<TyId>, TyId, DefId, u8, Vec<TyId>)> with Alloc {
         let key = (self_key, String::from_str(mname));
         if let Option::Some(sig) = table.inherent_methods.get(&key) {
+            self.method_params = sig.param_tys.len();
+            self.found_row = Option::Some(sig.effect_row.clone_row());
             let pass: u8 = if sig.has_self_mut_ref { 3u8 } else if sig.has_self_ref { 2u8 } else { 1u8 };
-            return Option::Some((sig.self_param_ty, sig.exec_ret_ty, sig.def, pass));
+            return Option::Some((sig.self_param_ty, sig.exec_ret_ty, sig.def, pass, copy_tys(&sig.param_tys)));
         }
         let cd = ext_env.canonical_def(self.canon_def(self_key));
         if let Option::Some(ld) = self.export_to_local.get(&cd) {
             let lkey = (*ld, String::from_str(mname));
             if let Option::Some(sig) = table.inherent_methods.get(&lkey) {
+                self.method_params = sig.param_tys.len();
+                self.found_row = Option::Some(sig.effect_row.clone_row());
                 let pass: u8 = if sig.has_self_mut_ref { 3u8 } else if sig.has_self_ref { 2u8 } else { 1u8 };
-                return Option::Some((sig.self_param_ty, sig.exec_ret_ty, sig.def, pass));
+                return Option::Some((sig.self_param_ty, sig.exec_ret_ty, sig.def, pass, copy_tys(&sig.param_tys)));
             }
         }
         let ckey = (cd, String::from_str(mname));
         if let Option::Some(sig) = table.inherent_methods.get(&ckey) {
+            self.method_params = sig.param_tys.len();
+            self.found_row = Option::Some(sig.effect_row.clone_row());
             let pass: u8 = if sig.has_self_mut_ref { 3u8 } else if sig.has_self_ref { 2u8 } else { 1u8 };
-            return Option::Some((sig.self_param_ty, sig.exec_ret_ty, sig.def, pass));
+            return Option::Some((sig.self_param_ty, sig.exec_ret_ty, sig.def, pass, copy_tys(&sig.param_tys)));
         }
         let ext_info = match ext_env.inherent_methods.get(&ckey) {
             Option::Some(sig) => {
+                self.method_params = sig.param_tys.len();
+                self.found_row = Option::Some(sig.effect_row.clone_row());
                 let pass: u8 = if sig.has_self_mut_ref { 3u8 } else if sig.has_self_ref { 2u8 } else { 1u8 };
-                Option::Some((sig.self_param_ty, sig.exec_ret_ty, sig.def, pass))
+                Option::Some((sig.self_param_ty, sig.exec_ret_ty, sig.def, pass, copy_tys(&sig.param_tys)))
             }
             Option::None => match ext_env.inherent_methods.get(&key) {
                 Option::Some(sig) => {
+                    self.method_params = sig.param_tys.len();
+                    self.found_row = Option::Some(sig.effect_row.clone_row());
                     let pass: u8 = if sig.has_self_mut_ref { 3u8 } else if sig.has_self_ref { 2u8 } else { 1u8 };
-                    Option::Some((sig.self_param_ty, sig.exec_ret_ty, sig.def, pass))
+                    Option::Some((sig.self_param_ty, sig.exec_ret_ty, sig.def, pass, copy_tys(&sig.param_tys)))
                 }
                 Option::None => Option::None,
             },
         };
         match ext_info {
-            Option::Some((sp_opt, rt, def, pass)) => {
+            Option::Some((sp_opt, rt, def, pass, ps)) => {
                 let lsp = match sp_opt {
                     Option::Some(sp) => Option::Some(self.import_ext_ty(sp, ext_env)),
                     Option::None => Option::None,
                 };
                 let lrt = self.import_ext_ty(rt, ext_env);
-                Option::Some((lsp, lrt, def, pass))
+                let mut lps: Vec<TyId> = Vec::with_capacity(ps.len());
+                for i in 0usize..ps.len() { lps.push(self.import_ext_ty(ps[i], ext_env)); }
+                Option::Some((lsp, lrt, def, pass, lps))
             }
             Option::None => Option::None,
         }
@@ -2955,13 +3979,68 @@ impl TypeChecker {
         false
     }
 
+    /// The trait a method `mname` of the type parameter `recv` (or `Self`) comes from: the one of
+    /// its bounds, or their supertraits, that declares it.
+    fn bound_trait_for(&self, recv: TyId, mname: &str, ext_env: &WorkspaceTypeEnv, table: &TypeTable) -> Option<DefId> with Diag + Alloc {
+        let idx = match self.arena.tys.get(recv) {
+            Option::Some(t) => match &t.kind { TyKind::Param { index, .. } => *index, _ => return Option::None },
+            Option::None => return Option::None,
+        };
+        let mut bounds: Vec<String> = Vec::new();
+        if idx == u32::MAX { bounds.push(self.current_trait_name.clone()); }
+        if let Option::Some(ns) = self.current_param_trait_names.get(&idx) {
+            for i in 0usize..ns.len() { bounds.push(ns[i].clone()); }
+        }
+        for i in 0usize..self.caller_wheres.len() {
+            let of = match self.arena.tys.get(self.resolve_ty(self.caller_wheres[i].0)) {
+                Option::Some(t) => match &t.kind { TyKind::Param { index, .. } => *index == idx, _ => false },
+                Option::None => false,
+            };
+            if of { bounds.push(self.caller_wheres[i].1.clone()); }
+        }
+        self.trait_with_method(&bounds, mname, ext_env, table)
+    }
+
+    /// The trait among those `bounds` imply whose method `mname` is.
+    fn trait_with_method(&self, bounds: &Vec<String>, mname: &str, ext_env: &WorkspaceTypeEnv, table: &TypeTable) -> Option<DefId> with Diag + Alloc {
+        let mkey = String::from_str(mname);
+        let mut cands: Vec<DefId> = Vec::new();
+        if let Option::Some(ds) = self.trait_methods_by_name.get(&mkey) {
+            for i in 0usize..ds.len() { cands.push(ds[i]); }
+        }
+        if let Option::Some(ds) = ext_env.trait_methods_by_name.get(&mkey) {
+            for i in 0usize..ds.len() { cands.push(ds[i]); }
+        }
+        let mut first: Option<DefId> = Option::None;
+        for i in 0usize..cands.len() {
+            let name = self.trait_ident(cands[i], String::new(), ext_env);
+            let mut implied = false;
+            for b in 0usize..bounds.len() {
+                if self.trait_implies(bounds[b].as_str(), name.as_str(), ext_env, table) { implied = true; }
+            }
+            if !implied { continue; }
+            match first {
+                Option::None => first = Option::Some(cands[i]),
+                Option::Some(f) => if self.note_def(f, ext_env) != self.note_def(cands[i], ext_env) {
+                    let mut msg = String::from_str("two of the bounds give a method `");
+                    msg.push_str(mname);
+                    msg.push_str("`, so which one is meant is not clear");
+                    emit_type_diag("ambiguous-method", DiagSeverity::Error, msg.as_str(), Option::Some(self.method_span), Option::None);
+                    return Option::Some(f);
+                },
+            }
+        }
+        first
+    }
+
     fn lookup_trait_method_sig(
         &mut self,
         self_key_opt: Option<DefId>,
         mname: &str,
+        pick: Option<DefId>,
         ext_env: &WorkspaceTypeEnv,
         table: &TypeTable,
-    ) -> Option<(TyId, DefId, u8)> with Alloc {
+    ) -> Option<(TyId, DefId, u8, Vec<TyId>)> with Alloc {
         let mkey = String::from_str(mname);
         let mut cands: Vec<DefId> = Vec::new();
         if let Option::Some(ds) = self.trait_methods_by_name.get(&mkey) {
@@ -2986,6 +4065,8 @@ impl TypeChecker {
                 }
             }
         }
+        // A bound of a type parameter names the trait.
+        if pick.is_some() { matched_tr = pick; }
         let chosen = match matched_tr {
             Option::Some(t) => Option::Some(t),
             Option::None => if cands.len() == 1usize {
@@ -3006,34 +4087,200 @@ impl TypeChecker {
             Option::Some(tr) => {
                 let tk = (tr, String::from_str(mname));
                 if let Option::Some(sig) = table.trait_methods.get(&tk) {
+                    self.found_row = Option::Some(sig.effect_row.clone_row());
                     let pass: u8 = if sig.has_self_mut_ref { 3u8 } else if sig.has_self_ref { 2u8 } else { 1u8 };
-                    return Option::Some((sig.exec_ret_ty, sig.def, pass));
+                    return Option::Some((sig.exec_ret_ty, sig.def, pass, copy_tys(&sig.param_tys)));
                 }
                 let ctk = (ext_env.canonical_def(tr), String::from_str(mname));
                 if let Option::Some(sig) = table.trait_methods.get(&ctk) {
+                    self.found_row = Option::Some(sig.effect_row.clone_row());
                     let pass: u8 = if sig.has_self_mut_ref { 3u8 } else if sig.has_self_ref { 2u8 } else { 1u8 };
-                    return Option::Some((sig.exec_ret_ty, sig.def, pass));
+                    return Option::Some((sig.exec_ret_ty, sig.def, pass, copy_tys(&sig.param_tys)));
                 }
                 let ext_info = match ext_env.trait_methods.get(&ctk) {
                     Option::Some(sig) => {
+                        self.found_row = Option::Some(sig.effect_row.clone_row());
                         let pass: u8 = if sig.has_self_mut_ref { 3u8 } else if sig.has_self_ref { 2u8 } else { 1u8 };
-                        Option::Some((sig.exec_ret_ty, sig.def, pass))
+                        Option::Some((sig.exec_ret_ty, sig.def, pass, copy_tys(&sig.param_tys)))
                     }
                     Option::None => match ext_env.trait_methods.get(&tk) {
                         Option::Some(sig) => {
+                            self.found_row = Option::Some(sig.effect_row.clone_row());
                             let pass: u8 = if sig.has_self_mut_ref { 3u8 } else if sig.has_self_ref { 2u8 } else { 1u8 };
-                            Option::Some((sig.exec_ret_ty, sig.def, pass))
+                            Option::Some((sig.exec_ret_ty, sig.def, pass, copy_tys(&sig.param_tys)))
                         }
                         Option::None => Option::None,
                     },
                 };
                 match ext_info {
-                    Option::Some((rt, def, pass)) => Option::Some((self.import_ext_ty(rt, ext_env), def, pass)),
+                    Option::Some((rt, def, pass, ps)) => {
+                        let lrt = self.import_ext_ty(rt, ext_env);
+                        let mut lps: Vec<TyId> = Vec::with_capacity(ps.len());
+                        for i in 0usize..ps.len() { lps.push(self.import_ext_ty(ps[i], ext_env)); }
+                        Option::Some((lrt, def, pass, lps))
+                    }
                     Option::None => Option::None,
                 }
             }
             Option::None => Option::None,
         }
+    }
+
+    /// Where several `impl`s give the type keyed `key` an inherent method named `mname`, as
+    /// `impl W<u32>` and `impl W<u64>` do, the name the one taking `recv` is kept under: the back
+    /// ends run that one. `None` where there is only one, or none takes it.
+    fn inherent_for(
+        &mut self,
+        key: DefId,
+        mname: &str,
+        recv: TyId,
+        ext_env: &WorkspaceTypeEnv,
+        table: &TypeTable,
+    ) -> Option<String> with Diag + Alloc {
+        let mut name = String::from_str(mname);
+        name.push('#');
+        if self.lookup_inherent_sig(key, name.as_str(), ext_env, table).is_none() { return Option::None; }
+        name = String::from_str(mname);
+        let mut fit: Option<String> = Option::None;
+        for _n in 0u32..64u32 {
+            let Option::Some((sp_opt, _, _, _, _)) = self.lookup_inherent_sig(key, name.as_str(), ext_env, table) else { break; };
+            if let Option::Some(sp) = sp_opt {
+                let pat = match self.arena.tys.get(self.resolve_ty(sp)) {
+                    Option::Some(st) => match &st.kind {
+                        TyKind::Ref { inner, .. } => *inner,
+                        _ => sp,
+                    },
+                    Option::None => sp,
+                };
+                let mut binds: HashMap<u32, TyId> = HashMap::new();
+                if self.impl_takes(pat, recv, false, &mut binds, ext_env, 32u32) {
+                    if fit.is_some() {
+                        let mut msg = String::from_str("two `impl`s for this receiver have a method `");
+                        msg.push_str(mname);
+                        msg.push_str("`, so which one is meant is not clear: rename one");
+                        emit_type_diag("ambiguous-method", DiagSeverity::Error, msg.as_str(), Option::Some(self.method_span), Option::None);
+                        break;
+                    }
+                    fit = Option::Some(name.clone());
+                }
+            }
+            name.push('#');
+        }
+        fit
+    }
+
+    /// Refuses a method name two traits of the type keyed `key` have, unless an inherent method
+    /// of the name takes their place: which one a call means would follow from the order of the
+    /// `impl`s, not from what is imported.
+    fn check_two_traits(&self, key: DefId, mname: &str, ext_env: &WorkspaceTypeEnv, table: &TypeTable) with Diag + Alloc {
+        if self.marked(self.note_def(key, ext_env), "#own ", mname, ext_env, table) { return; }
+        let mkey = String::from_str(mname);
+        let mut cands: Vec<DefId> = Vec::new();
+        if let Option::Some(ds) = self.trait_methods_by_name.get(&mkey) {
+            for i in 0usize..ds.len() { cands.push(ds[i]); }
+        }
+        if let Option::Some(ds) = ext_env.trait_methods_by_name.get(&mkey) {
+            for i in 0usize..ds.len() { cands.push(ds[i]); }
+        }
+        let mut first: Option<DefId> = Option::None;
+        for i in 0usize..cands.len() {
+            if !self.has_trait_impl_pair(key, cands[i], ext_env) { continue; }
+            let t = self.note_def(cands[i], ext_env);
+            match first {
+                Option::None => first = Option::Some(t),
+                Option::Some(f) => if f != t {
+                    let mut msg = String::from_str("two traits give this type a method `");
+                    msg.push_str(mname);
+                    msg.push_str("`, so which one is meant is not clear: rename one");
+                    emit_type_diag("ambiguous-method", DiagSeverity::Error, msg.as_str(), Option::Some(self.method_span), Option::None);
+                    return;
+                },
+            }
+        }
+    }
+
+    /// A path not known while its expression was typed may be known once its base is: the base
+    /// has no `Deref` or `Index` to pass, or has the method itself.
+    fn settle_place_paths(&mut self, ast: &AstArena, ext_env: &WorkspaceTypeEnv, table: &mut TypeTable) with Alloc {
+        let mut open: Vec<ExprId> = Vec::new();
+        table.place_paths.for_each(|eid, bits| {
+            if (*bits & PATH_UNKNOWN) != 0u8 { open.push(*eid); }
+        });
+        for i in 0usize..open.len() {
+            let eid = open[i];
+            let Option::Some(e) = ast.exprs.get(eid) else { continue; };
+            let (base, method) = match &e.kind {
+                ExprKind::Field { base, .. } | ExprKind::TupleIndex { base, .. } | ExprKind::Index { base, .. } => (*base, Option::None),
+                ExprKind::MethodCall { receiver, method, .. } => (*receiver, Option::Some(*method)),
+                ExprKind::Unary { op: UnOp::Deref, operand } => (*operand, Option::None),
+                _ => continue,
+            };
+            let Option::Some(bt) = table.expr_tys.get(&base) else { continue; };
+            let (core, bits) = self.path_peel_refs(*bt);
+            let mut def: Option<DefId> = Option::None;
+            let mut settled = match self.arena.tys.get(core) {
+                Option::Some(t) => match &t.kind {
+                    TyKind::Tuple(_) | TyKind::Array { .. } | TyKind::Slice(_) => true,
+                    TyKind::Adt { def: d, .. } => {
+                        def = Option::Some(*d);
+                        false
+                    }
+                    _ => false,
+                },
+                Option::None => false,
+            };
+            if let Option::Some(d) = def {
+                settled = self.lookup_deref_target(d, ext_env).is_none() && self.lookup_index_output(d, ext_env).is_none();
+                if !settled {
+                    if let Option::Some(m) = method {
+                        let name = self.span_ident(m);
+                        settled = self.lookup_inherent_sig(d, name.as_str(), ext_env, table).is_some();
+                    }
+                }
+            }
+            if settled {
+                let _ = table.place_paths.insert(eid, bits);
+            }
+        }
+    }
+
+    /// `ty` with its references peeled, and the `PATH_*` bits of passing them.
+    fn path_peel_refs(&mut self, ty: TyId) -> (TyId, u8) with Alloc {
+        let mut cur = self.normalize_proj_mut(ty, 16u32);
+        let mut bits = 0u8;
+        for _ in 0u32..64u32 {
+            let Option::Some(t) = self.arena.tys.get(self.resolve_ty(cur)) else { break; };
+            let TyKind::Ref { is_mut, inner, .. } = &t.kind else { break; };
+            bits = bits | (if *is_mut { PATH_MUT_REF } else { PATH_SHARED });
+            let inner = *inner;
+            cur = self.normalize_proj_mut(inner, 16u32);
+        }
+        (self.resolve_ty(cur), bits)
+    }
+
+    /// The `PATH_*` bits of writing through the `Deref` or `Index` of `ty`, whose trait that lets
+    /// it be written is `name` (`DerefMut` or `IndexMut`).
+    fn path_step(&mut self, ty: TyId, name: &str, ext_env: &WorkspaceTypeEnv, table: &TypeTable) -> u8 with Alloc {
+        let known = match self.arena.tys.get(self.resolve_ty(ty)) {
+            Option::Some(t) => match &t.kind {
+                TyKind::Infer(_) | TyKind::IntInfer { .. } | TyKind::Error => false,
+                _ => true,
+            },
+            Option::None => false,
+        };
+        if !known {
+            return PATH_UNKNOWN;
+        }
+        let mut caller: Vec<(u32, String)> = Vec::with_capacity(self.caller_bounds.len());
+        for c in 0usize..self.caller_bounds.len() {
+            caller.push((self.caller_bounds[c].0, self.caller_bounds[c].1.clone()));
+        }
+        let mut wheres: Vec<(TyId, String)> = Vec::with_capacity(self.caller_wheres.len());
+        for c in 0usize..self.caller_wheres.len() {
+            wheres.push((self.caller_wheres[c].0, self.caller_wheres[c].1.clone()));
+        }
+        let self_trait = self.current_trait_name.clone();
+        if self.bound_met(ty, name, &caller, &wheres, self_trait.as_str(), ext_env, table, 16u32) { 0u8 } else { PATH_SHARED }
     }
 
     fn resolve_method_call_ret(
@@ -3043,18 +4290,23 @@ impl TypeChecker {
         mname: &str,
         ext_env: &WorkspaceTypeEnv,
         table: &mut TypeTable,
-    ) -> TyId with Alloc {
+        params_out: &mut Vec<TyId>,
+    ) -> TyId with Diag + Alloc {
         if mname.is_empty() {
             return self.fresh_ty_var_safe();
         }
         // Check exact reference-impl methods (`impl IntoIter for &[T]`, `impl IntoIter for &[T; N]`)
         // before auto-derefing `&T` / `&mut T` receivers.
         let mut cur = self.normalize_proj_mut(recv_ty, 16u32);
+        // What the receiver passes on the way to the type the method is found on.
+        let mut path = 0u8;
         for _ in 0u32..4u32 {
             if let Option::Some(rk) = self.ref_self_key(cur) {
-                if let Option::Some((sp_opt, rr, mdef, pass)) = self.lookup_inherent_sig(rk, mname, ext_env, table) {
+                if let Option::Some((sp_opt, rr, mdef, pass, ps)) = self.lookup_inherent_sig(rk, mname, ext_env, table) {
                     let _ = table.method_self_passing.insert(call_eid, pass);
                     let _ = table.resolved_method_defs.insert(call_eid, mdef);
+                    let _ = table.place_paths.insert(call_eid, path);
+                    self.method_exact = true;
                     let mut subst: HashMap<u32, TyId> = HashMap::new();
                     let mut csubst: HashMap<u32, ConstVal> = HashMap::new();
                     let _ = subst.insert(u32::MAX, cur);
@@ -3077,23 +4329,31 @@ impl TypeChecker {
                     }
                     if pat_ok {
                         let inst = self.instantiate_ty(rr, &mut subst, &mut csubst, 32u32);
+                        for i in 0usize..ps.len() { params_out.push(self.instantiate_ty(ps[i], &mut subst, &mut csubst, 32u32)); }
+                        note_call_insts(table, call_eid, &subst);
+                        self.find_recv_heads(mdef, &subst, ext_env, table);
+                        self.method_raw = copy_tys(&ps);
                         return self.strip_assoc_projs(inst, 16u32);
                     }
                 }
             }
             let next_ref = match self.arena.tys.get(cur) {
                 Option::Some(t) => match &t.kind {
-                    TyKind::Ref { inner, .. } => Option::Some(*inner),
+                    TyKind::Ref { is_mut, inner, .. } => Option::Some((*is_mut, *inner)),
                     _ => Option::None,
                 },
                 Option::None => Option::None,
             };
             match next_ref {
-                Option::Some(inn) => { cur = self.normalize_proj_mut(inn, 16u32); }
+                Option::Some((m, inn)) => {
+                    path = path | (if m { PATH_MUT_REF } else { PATH_SHARED });
+                    cur = self.normalize_proj_mut(inn, 16u32);
+                }
                 Option::None => break,
             }
         }
         let orig_recv = cur;
+        let orig_path = path;
         // Walk up to 3 hops through `Deref::Target` (e.g. `Vec<T>` -> `[T]`, `String` -> `str`, `Box<T>` -> `T`).
         for hop in 0u32..3u32 {
             let mut self_key_opt: Option<DefId> = Option::None;
@@ -3131,14 +4391,17 @@ impl TypeChecker {
                 },
                 Option::None => {}
             }
-            let mut found_sig: Option<(Option<TyId>, TyId, DefId, u8)> = Option::None;
+            let mut found_sig: Option<(Option<TyId>, TyId, DefId, u8, Vec<TyId>)> = Option::None;
             if let Option::Some(sk) = self_key_opt {
                 found_sig = self.lookup_inherent_sig(sk, mname, ext_env, table);
             }
+            // The type the signature was found under.
+            let mut via: Option<DefId> = self_key_opt;
             // Auto-unsize `[T; N]` -> `[T]` for slice inherent methods (`.len()`, `.get()`, etc.).
             if found_sig.is_none() && is_array {
                 let slice_key = DefId::new(CrateId::LANG, 0x7000_0000u32 + 100u32);
                 found_sig = self.lookup_inherent_sig(slice_key, mname, ext_env, table);
+                via = Option::Some(slice_key);
                 if found_sig.is_some() {
                     self_args.clear();
                     if let Option::Some(ae) = array_elem {
@@ -3146,9 +4409,19 @@ impl TypeChecker {
                     }
                 }
             }
-            if let Option::Some((sp_opt, rr, mdef, pass)) = found_sig {
+            if let Option::Some(k) = via {
+                if found_sig.is_some() {
+                    if let Option::Some(alt) = self.inherent_for(k, mname, cur, ext_env, table) {
+                        found_sig = self.lookup_inherent_sig(k, alt.as_str(), ext_env, table);
+                    }
+                }
+            }
+            if let Option::Some((sp_opt, rr, mdef, pass, ps)) = found_sig {
+                if let Option::Some(k) = via { self.check_two_traits(k, mname, ext_env, table); }
                 let _ = table.method_self_passing.insert(call_eid, pass);
                 let _ = table.resolved_method_defs.insert(call_eid, mdef);
+                let _ = table.place_paths.insert(call_eid, path);
+                self.method_exact = true;
                 let mut subst: HashMap<u32, TyId> = HashMap::new();
                 let mut csubst: HashMap<u32, ConstVal> = HashMap::new();
                 let _ = subst.insert(u32::MAX, cur);
@@ -3164,11 +4437,14 @@ impl TypeChecker {
                     };
                     if self.match_ty_pattern(pat_inner, cur, &mut subst, &mut csubst, 16u32) {
                         matched_by_pat = true;
+                        // The match above takes any type of the same shape: checked in full later.
+                        self.recv_fits.push(RecvFit { ty: cur, pat: pat_inner, span: self.method_span });
                     } else {
                         pat_rejected = true;
                     }
                 }
                 if pat_rejected {
+                    self.report_recv_unfit(cur, self.method_span, ext_env);
                     return self.fresh_ty_var_safe();
                 }
                 if !matched_by_pat {
@@ -3185,13 +4461,20 @@ impl TypeChecker {
                     }
                 }
                 let inst = self.instantiate_ty(rr, &mut subst, &mut csubst, 32u32);
+                for i in 0usize..ps.len() { params_out.push(self.instantiate_ty(ps[i], &mut subst, &mut csubst, 32u32)); }
+                note_call_insts(table, call_eid, &subst);
+                self.find_recv_heads(mdef, &subst, ext_env, table);
+                self.method_raw = copy_tys(&ps);
                 return self.strip_assoc_projs(inst, 16u32);
             }
             if hop < 2u32 {
                 if let Option::Some(ad) = adt_def_opt {
                     if let Option::Some(dt) = self.lookup_deref_target(ad, ext_env) {
-                        cur = self.subst_ty(dt, self_args.as_slice());
-                        cur = self.normalize_proj(cur, 16u32);
+                        path = path | self.path_step(cur, "DerefMut", ext_env, table);
+                        let target = self.subst_ty(dt, self_args.as_slice());
+                        let (peeled, bits) = self.path_peel_refs(target);
+                        path = path | bits;
+                        cur = peeled;
                         continue;
                     }
                 }
@@ -3212,18 +4495,131 @@ impl TypeChecker {
             Option::None => { orig_is_unresolved = true; }
         }
         if orig_is_unresolved {
+            let _ = table.place_paths.insert(call_eid, orig_path | PATH_UNKNOWN);
+            self.recv_unknown = match self.arena.tys.get(orig_recv) {
+                Option::Some(t) => match &t.kind {
+                    TyKind::Infer(_) => true,
+                    TyKind::IntInfer { .. } => self.any_method_named(mname, ext_env),
+                    _ => false,
+                },
+                Option::None => true,
+            };
+            self.method_missing = match self.arena.tys.get(orig_recv) {
+                Option::Some(t) => match &t.kind {
+                    TyKind::IntInfer { .. } => !self.any_method_named(mname, ext_env),
+                    _ => false,
+                },
+                Option::None => false,
+            };
             return self.fresh_ty_var_safe();
         }
-        if let Option::Some((tr_ret, mdef, pass)) = self.lookup_trait_method_sig(orig_key, mname, ext_env, table) {
+        if let Option::Some(k) = orig_key { self.check_two_traits(k, mname, ext_env, table); }
+        // Unless the receiver's own type has the trait, the method may be its `Deref` target's.
+        let mut path_behind = orig_path;
+        if let Option::Some(k) = orig_key {
+            if !self.has_impl_with_method(k, mname, ext_env) {
+                path_behind = orig_path | self.path_deref_chain(orig_recv, ext_env, table);
+            }
+        }
+        let pick = self.bound_trait_for(orig_recv, mname, ext_env, table);
+        if let Option::Some((tr_ret, mdef, pass, ps)) = self.lookup_trait_method_sig(orig_key, mname, pick, ext_env, table) {
             let _ = table.method_self_passing.insert(call_eid, pass);
             let _ = table.resolved_method_defs.insert(call_eid, mdef);
+            let _ = table.place_paths.insert(call_eid, path_behind);
             let mut subst: HashMap<u32, TyId> = HashMap::new();
             let mut csubst: HashMap<u32, ConstVal> = HashMap::new();
             let _ = subst.insert(u32::MAX, orig_recv);
+            if let Option::Some(tr) = pick {
+                let name = self.trait_ident(tr, String::new(), ext_env);
+                self.seed_bound_args(orig_recv, name.as_str(), Option::Some(tr), &mut subst, ext_env, table);
+            }
             let inst = self.instantiate_ty(tr_ret, &mut subst, &mut csubst, 32u32);
+            for i in 0usize..ps.len() { params_out.push(self.instantiate_ty(ps[i], &mut subst, &mut csubst, 32u32)); }
+            note_call_insts(table, call_eid, &subst);
+            self.find_recv_heads(mdef, &subst, ext_env, table);
+            self.method_raw = copy_tys(&ps);
             return self.strip_assoc_projs(inst, 16u32);
         }
+        // A trait method of that name may still be picked by the bounds (ambiguous by name).
+        let mkey = String::from_str(mname);
+        if !self.trait_methods_by_name.contains_key(&mkey) && !ext_env.trait_methods_by_name.contains_key(&mkey) {
+            self.method_missing = self.has_known_methods(orig_recv);
+        }
+        // Where the method is not found, the `Deref` or bound it comes through is not known.
+        let mut recv_def: Option<DefId> = Option::None;
+        let mut unfollowed = match self.arena.tys.get(orig_recv) {
+            Option::Some(t) => match &t.kind {
+                TyKind::Adt { def, .. } => {
+                    recv_def = Option::Some(*def);
+                    false
+                }
+                TyKind::Param { .. } | TyKind::AssocProj { .. } => true,
+                _ => false,
+            },
+            Option::None => true,
+        };
+        if let Option::Some(d) = recv_def {
+            unfollowed = self.lookup_deref_target(d, ext_env).is_some();
+        }
+        let _ = table.place_paths.insert(call_eid, if unfollowed { orig_path | PATH_UNKNOWN } else { orig_path });
         self.fresh_ty_var_safe()
+    }
+
+    /// Whether a trait that has a method `mname` has an `impl` for the type of `key`.
+    fn has_impl_with_method(&self, key: DefId, mname: &str, ext_env: &WorkspaceTypeEnv) -> bool with Alloc {
+        let mkey = String::from_str(mname);
+        if let Option::Some(ds) = self.trait_methods_by_name.get(&mkey) {
+            for i in 0usize..ds.len() {
+                if self.has_trait_impl_pair(key, ds[i], ext_env) { return true; }
+            }
+        }
+        if let Option::Some(ds) = ext_env.trait_methods_by_name.get(&mkey) {
+            for i in 0usize..ds.len() {
+                if self.has_trait_impl_pair(key, ds[i], ext_env) { return true; }
+            }
+        }
+        false
+    }
+
+    /// The `PATH_*` bits of every `Deref` below `ty`, and of the references behind each.
+    fn path_deref_chain(&mut self, ty: TyId, ext_env: &WorkspaceTypeEnv, table: &TypeTable) -> u8 with Alloc {
+        let mut cur = ty;
+        let mut bits = 0u8;
+        for _ in 0u32..3u32 {
+            let mut def: Option<DefId> = Option::None;
+            let mut args: Vec<GenericArgTy> = Vec::new();
+            if let Option::Some(t) = self.arena.tys.get(cur) {
+                if let TyKind::Adt { def: d, args: xs } = &t.kind {
+                    def = Option::Some(*d);
+                    for i in 0usize..xs.len() { args.push(clone_generic_arg(&xs[i], 16u32)); }
+                }
+            }
+            let Option::Some(d) = def else { break; };
+            let Option::Some(dt) = self.lookup_deref_target(d, ext_env) else { break; };
+            bits = bits | self.path_step(cur, "DerefMut", ext_env, table);
+            let target = self.subst_ty(dt, args.as_slice());
+            let (peeled, more) = self.path_peel_refs(target);
+            bits = bits | more;
+            cur = peeled;
+        }
+        bits
+    }
+
+    /// Whether some method or trait method is called `mname`, for a receiver whose type is still
+    /// an integer variable.
+    fn any_method_named(&self, mname: &str, ext_env: &WorkspaceTypeEnv) -> bool with Alloc {
+        let mkey = String::from_str(mname);
+        if self.trait_methods_by_name.contains_key(&mkey) || ext_env.trait_methods_by_name.contains_key(&mkey) {
+            return true;
+        }
+        let base: u32 = 0x7000_0000u32;
+        for tag in 1u32..11u32 {
+            let key = (DefId::new(CrateId::LANG, base + tag), String::from_str(mname));
+            if ext_env.inherent_methods.contains_key(&key) {
+                return true;
+            }
+        }
+        false
     }
 
     /// Deeply resolves all unified `TyKind::Infer` / `TyKind::IntInfer` and `ConstVal::Infer`
@@ -3430,18 +4826,12 @@ impl TypeChecker {
                 for j in 0usize..vs.len() {
                     mvs.push(vs[j]);
                 }
-                if !self.enum_variants.contains_key(&d) {
-                    self.enum_variant_keys.push(d);
-                }
                 let _ = self.enum_variants.insert(d, mvs);
             }
         }
         for i in 0usize..ext.variant_parent_keys.len() {
             let d = ext.variant_parent_keys[i];
             if let Option::Some(p) = ext.variant_parent.get(&d) {
-                if !self.variant_parent.contains_key(&d) {
-                    self.variant_parent_keys.push(d);
-                }
                 let _ = self.variant_parent.insert(d, *p);
             }
         }
@@ -3451,9 +4841,6 @@ impl TypeChecker {
                 let mut mfs: Vec<TyId> = Vec::with_capacity(fs.len());
                 for j in 0usize..fs.len() {
                     mfs.push(remap_ty_between_arenas(fs[j], &ext.arena, &mut self.arena, &mut cache, 32u32));
-                }
-                if !self.variant_tuple_fields.contains_key(&d) {
-                    self.variant_tuple_field_keys.push(d);
                 }
                 let _ = self.variant_tuple_fields.insert(d, mfs);
             }
@@ -3529,51 +4916,686 @@ impl TypeChecker {
         let _ = self.local_lang_defs.insert(key, list);
     }
 
-    fn bound_matches_lang_trait(&self, b: &BoundAst, lang_key: &str, ext_env: &WorkspaceTypeEnv) -> bool with Alloc {
+    /// Whether calling a value of a type parameter bounded by `b` borrows it, as for `Fn` and
+    /// `FnMut`. Where neither lang trait is loaded (a file checked without its imports) a bound
+    /// named `FnMut` is taken for it; `Fn` stays a move there, as before.
+    fn bound_is_borrow_callable(&self, b: &BoundAst, ext_env: &WorkspaceTypeEnv, res_map: &ResolveMap) -> bool with Alloc {
+        if self.bound_matches_lang_trait(b, "fn", ext_env, res_map) || self.bound_matches_lang_trait(b, "fn_mut", ext_env, res_map) {
+            return true;
+        }
+        let fn_key = String::from_str("fn");
+        let mut_key = String::from_str("fn_mut");
+        if self.local_lang_defs.get(&fn_key).is_some() || self.local_lang_defs.get(&mut_key).is_some()
+            || ext_env.lang_defs.get(&fn_key).is_some() || ext_env.lang_defs.get(&mut_key).is_some()
+        {
+            return false;
+        }
         match b {
             BoundAst::Trait { path, .. } => {
                 if path.segs.len() == 0usize {
                     return false;
                 }
-                let last = &path.segs[path.segs.len() - 1usize];
-                let bname = match last.kind {
-                    PathSegKind::Ident(sp) => self.span_ident(sp),
-                    _ => return false,
-                };
-                if bname.is_empty() {
-                    return false;
+                match path.segs[path.segs.len() - 1usize].kind {
+                    PathSegKind::Ident(sp) => {
+                        let name = self.span_ident(sp);
+                        name.as_str() == "Fn" || name.as_str() == "FnMut"
+                    }
+                    _ => false,
                 }
-                let lkey = String::from_str(lang_key);
-                if let Option::Some(ds) = self.local_lang_defs.get(&lkey) {
-                    for i in 0usize..ds.len() {
-                        if let Option::Some(nm) = self.def_names.get(&ds[i]) {
-                            if nm.as_str() == bname.as_str() {
-                                return true;
-                            }
-                        }
-                        if let Option::Some(nm) = ext_env.def_names.get(&ds[i]) {
-                            if nm.as_str() == bname.as_str() {
-                                return true;
-                            }
-                        }
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether `b` names `FnOnce`, and whether it names `Fn` or `FnMut`. Where `lang`'s `FnOnce`
+    /// is not loaded (a file checked without its imports) the names are taken for the traits.
+    fn bound_callable_kind(&self, b: &BoundAst, ext_env: &WorkspaceTypeEnv, res_map: &ResolveMap) -> (bool, bool) with Alloc {
+        let mut once = self.bound_matches_lang_trait(b, "fn_once", ext_env, res_map);
+        let mut more = self.bound_is_borrow_callable(b, ext_env, res_map)
+            || self.bound_matches_lang_trait(b, "fn", ext_env, res_map);
+        let once_key = String::from_str("fn_once");
+        if self.local_lang_defs.get(&once_key).is_none() && ext_env.lang_defs.get(&once_key).is_none() {
+            if let BoundAst::Trait { path, .. } = b {
+                if path.segs.len() > 0usize {
+                    if let PathSegKind::Ident(sp) = path.segs[path.segs.len() - 1usize].kind {
+                        let name = self.span_ident(sp);
+                        once = once || name.as_str() == "FnOnce";
+                        more = more || name.as_str() == "Fn" || name.as_str() == "FnMut";
                     }
                 }
-                if let Option::Some(ds) = ext_env.lang_defs.get(&lkey) {
-                    for i in 0usize..ds.len() {
-                        if let Option::Some(nm) = ext_env.def_names.get(&ds[i]) {
-                            if nm.as_str() == bname.as_str() {
-                                return true;
-                            }
-                        }
-                        if let Option::Some(nm) = self.def_names.get(&ds[i]) {
-                            if nm.as_str() == bname.as_str() {
-                                return true;
-                            }
-                        }
-                    }
+            }
+        }
+        (once, more)
+    }
+
+    /// Notes, for each type parameter of `def` with an `Fn*` bound (or `where` clause), the types
+    /// it says a closure passed for it takes.
+    fn note_fn_bounds(&mut self, def: DefId, outer: &[GenericParamAst], own: &[GenericParamAst], where_preds: &[WherePredAst], ast: &AstArena, res_map: &ResolveMap, pmap: &HashMap<DefId, u32>, cmap: &HashMap<DefId, u32>, ext_env: &WorkspaceTypeEnv, table: &mut TypeTable) with Alloc {
+        let mut k = 0u32;
+        for i in 0usize..outer.len() + own.len() {
+            let g = if i < outer.len() { &outer[i] } else { &own[i - outer.len()] };
+            let GenericParamAst::Type { bounds, .. } = g else { continue; };
+            for b in 0usize..bounds.len() {
+                self.note_fn_bound(def, k, &bounds[b], ast, res_map, pmap, cmap, ext_env, table);
+            }
+            k = k.wrapping_add(1u32);
+        }
+        for wi in 0usize..where_preds.len() {
+            let WherePredAst::Bound { subject, bounds, .. } = &where_preds[wi] else { continue; };
+            let t = self.lower_type(*subject, ast, res_map, pmap, cmap, ext_env, 16u32);
+            let at = match self.arena.tys.get(t) {
+                Option::Some(x) => match &x.kind { TyKind::Param { index, .. } => Option::Some(*index), _ => Option::None },
+                Option::None => Option::None,
+            };
+            let Option::Some(at) = at else { continue; };
+            for b in 0usize..bounds.len() {
+                self.note_fn_bound(def, at, &bounds[b], ast, res_map, pmap, cmap, ext_env, table);
+            }
+        }
+    }
+
+    fn fn_bound_key(k: u32) -> String with Alloc {
+        let mut key = String::from_str("#fnbound ");
+        TypeChecker::push_count(&mut key, k as usize);
+        key
+    }
+
+    fn note_fn_bound(&mut self, def: DefId, k: u32, b: &BoundAst, ast: &AstArena, res_map: &ResolveMap, pmap: &HashMap<DefId, u32>, cmap: &HashMap<DefId, u32>, ext_env: &WorkspaceTypeEnv, table: &mut TypeTable) with Alloc {
+        let BoundAst::Trait { fn_sugar: Option::Some(sugar), .. } = b else { return; };
+        let mut note = self.empty_note(def);
+        let ps = self.sugar_param_tys(sugar, ast, res_map, pmap, cmap, ext_env);
+        for i in 0usize..ps.len() { note.param_tys.push(ps[i]); }
+        note.exec_ret_ty = self.sugar_ret_ty(sugar, ast, res_map, pmap, cmap, ext_env);
+        TypeChecker::put_trait_note(def, TypeChecker::fn_bound_key(k), note, table);
+    }
+
+    /// The parameter types an `Fn*` sugar writes.
+    fn sugar_param_tys(&mut self, sugar: &FnSugarAst, ast: &AstArena, res_map: &ResolveMap, pmap: &HashMap<DefId, u32>, cmap: &HashMap<DefId, u32>, ext_env: &WorkspaceTypeEnv) -> Vec<TyId> with Alloc {
+        let mut out: Vec<TyId> = Vec::with_capacity(sugar.params.len());
+        for i in 0usize..sugar.params.len() {
+            out.push(self.sugar_ty(sugar.params[i], ast, res_map, pmap, cmap, ext_env));
+        }
+        out
+    }
+
+    /// The type an `Fn*` sugar says is returned.
+    fn sugar_ret_ty(&mut self, sugar: &FnSugarAst, ast: &AstArena, res_map: &ResolveMap, pmap: &HashMap<DefId, u32>, cmap: &HashMap<DefId, u32>, ext_env: &WorkspaceTypeEnv) -> TyId with Alloc {
+        match sugar.ret {
+            Option::Some(t) => self.sugar_ty(t, ast, res_map, pmap, cmap, ext_env),
+            Option::None => self.alloc_unit(),
+        }
+    }
+
+    fn sugar_ty(&mut self, t: TypeId, ast: &AstArena, res_map: &ResolveMap, pmap: &HashMap<DefId, u32>, cmap: &HashMap<DefId, u32>, ext_env: &WorkspaceTypeEnv) -> TyId with Alloc {
+        let mut names: HashMap<String, u32> = HashMap::new();
+        for i in 0usize..self.generic_names.len() {
+            let _ = names.insert(self.generic_names[i].clone(), u32::truncate(i));
+        }
+        match self.lower_bound_assoc_ty(t, ast, res_map, pmap, &names, cmap, ext_env, 16u32) {
+            Option::Some(x) => x,
+            Option::None => self.lower_type(t, ast, res_map, pmap, cmap, ext_env, 16u32),
+        }
+    }
+
+    /// What the `Fn*` bounds of the type parameters in scope say a call of each takes and returns.
+    fn record_param_fn_sigs(&mut self, parent: Option<&[GenericParamAst]>, own: &[GenericParamAst], where_preds: &[WherePredAst], ast: &AstArena, res_map: &ResolveMap, pmap: &HashMap<DefId, u32>, cmap: &HashMap<DefId, u32>, ext_env: &WorkspaceTypeEnv) with Alloc {
+        self.param_fn_sigs.clear();
+        self.param_fn_rets.clear();
+        let mut k = 0u32;
+        if let Option::Some(pgs) = parent {
+            for i in 0usize..pgs.len() {
+                if let GenericParamAst::Type { bounds, .. } = &pgs[i] {
+                    self.record_param_fn_sig(k, bounds.as_slice(), ast, res_map, pmap, cmap, ext_env);
+                    k = k.wrapping_add(1u32);
+                }
+            }
+        }
+        for i in 0usize..own.len() {
+            if let GenericParamAst::Type { bounds, .. } = &own[i] {
+                self.record_param_fn_sig(k, bounds.as_slice(), ast, res_map, pmap, cmap, ext_env);
+                k = k.wrapping_add(1u32);
+            }
+        }
+        for wi in 0usize..where_preds.len() {
+            let WherePredAst::Bound { subject, bounds, .. } = &where_preds[wi] else { continue; };
+            let t = self.lower_type(*subject, ast, res_map, pmap, cmap, ext_env, 16u32);
+            let at = match self.arena.tys.get(t) {
+                Option::Some(x) => match &x.kind { TyKind::Param { index, .. } => Option::Some(*index), _ => Option::None },
+                Option::None => Option::None,
+            };
+            if let Option::Some(at) = at {
+                self.record_param_fn_sig(at, bounds.as_slice(), ast, res_map, pmap, cmap, ext_env);
+            }
+        }
+    }
+
+    fn record_param_fn_sig(&mut self, k: u32, bounds: &[BoundAst], ast: &AstArena, res_map: &ResolveMap, pmap: &HashMap<DefId, u32>, cmap: &HashMap<DefId, u32>, ext_env: &WorkspaceTypeEnv) with Alloc {
+        for b in 0usize..bounds.len() {
+            let BoundAst::Trait { fn_sugar: Option::Some(sugar), .. } = &bounds[b] else { continue; };
+            if self.param_fn_sigs.contains_key(&k) { return; }
+            let ps = self.sugar_param_tys(sugar, ast, res_map, pmap, cmap, ext_env);
+            let _ = self.param_fn_sigs.insert(k, ps);
+            let r = self.sugar_ret_ty(sugar, ast, res_map, pmap, cmap, ext_env);
+            let _ = self.param_fn_rets.insert(k, r);
+        }
+    }
+
+    /// What a value that is called takes and returns: a closure's own, or what the `Fn*` bound of
+    /// a type parameter gives.
+    fn value_call_sig(&self, ty: TyId) -> Option<(Vec<TyId>, TyId)> with Alloc {
+        let mut t = self.resolve_ty(ty);
+        for _ in 0usize..4usize {
+            let Option::Some(x) = self.arena.tys.get(t) else { return Option::None; };
+            let TyKind::Ref { inner, .. } = &x.kind else { break; };
+            t = self.resolve_ty(*inner);
+        }
+        let Option::Some(x) = self.arena.tys.get(t) else { return Option::None; };
+        let (ps, r) = match &x.kind {
+            TyKind::Closure { def, .. } => {
+                if def.krate != CrateId::LOCAL { return Option::None; }
+                (self.closure_sigs.get(&def.index), self.closure_rets.get(&def.index))
+            }
+            TyKind::Param { index, .. } => (self.param_fn_sigs.get(index), self.param_fn_rets.get(index)),
+            TyKind::GhostFn { params, ret } => return Option::Some((copy_tys(params), *ret)),
+            _ => return Option::None,
+        };
+        match (ps, r) {
+            (Option::Some(ps), Option::Some(r)) => Option::Some((copy_tys(ps), *r)),
+            _ => Option::None,
+        }
+    }
+
+    /// Whether `t` says anything of what a value of it is.
+    fn says_something(&self, t: TyId) -> bool {
+        match self.arena.tys.get(self.resolve_ty(t)) {
+            Option::Some(x) => match &x.kind {
+                TyKind::Infer(_) | TyKind::Error => false,
+                TyKind::Prim(p) => *p != PrimTy::Never,
+                _ => true,
+            },
+            Option::None => false,
+        }
+    }
+
+    /// Of what a closure's paths give, one with a `&` where another has a `&mut`.
+    fn weakest_ret(&self, value: TyId, returned: &Vec<TyId>) -> TyId {
+        let mut out = value;
+        for i in 0usize..returned.len() {
+            if !self.says_something(out) || self.takes_more_mut(out, returned[i], 8u32) { out = returned[i]; }
+        }
+        out
+    }
+
+    /// The parameter types of the function `did`, its receiver first, and its return type.
+    fn fn_def_sig(&mut self, did: DefId, ext_env: &WorkspaceTypeEnv, table: &TypeTable) -> Option<(Vec<TyId>, TyId)> with Alloc {
+        let cd = ext_env.canonical_def(did);
+        let mut selfty: Option<TyId> = Option::None;
+        let mut rest: Vec<TyId> = Vec::new();
+        let mut ret: Option<TyId> = Option::None;
+        if let Option::Some(sig) = table.fn_sigs.get(&cd) {
+            selfty = sig.self_param_ty;
+            rest = copy_tys(&sig.param_tys);
+            ret = Option::Some(sig.exec_ret_ty);
+        } else if let Option::Some(sig) = table.fn_sigs.get(&did) {
+            selfty = sig.self_param_ty;
+            rest = copy_tys(&sig.param_tys);
+            ret = Option::Some(sig.exec_ret_ty);
+        } else if self.ensure_ext_fn_sig(cd, ext_env) {
+            if let Option::Some(sig) = self.ext_fn_sig_cache.get(&cd) {
+                selfty = sig.self_param_ty;
+                rest = copy_tys(&sig.param_tys);
+                ret = Option::Some(sig.exec_ret_ty);
+            } else if let Option::Some(sig) = self.imported_fn_sigs.get(&cd) {
+                selfty = sig.self_param_ty;
+                rest = copy_tys(&sig.param_tys);
+                ret = Option::Some(sig.exec_ret_ty);
+            }
+        }
+        let Option::Some(ret) = ret else { return Option::None; };
+        let mut out: Vec<TyId> = Vec::with_capacity(rest.len() + 1usize);
+        if let Option::Some(s) = selfty { out.push(s); }
+        for i in 0usize..rest.len() { out.push(rest[i]); }
+        Option::Some((out, ret))
+    }
+
+    /// A signature's types with its own type parameters left to the arguments.
+    fn instantiate_sig(&mut self, ps: &Vec<TyId>, ret: TyId) -> (Vec<TyId>, TyId) with Alloc {
+        let mut subst: HashMap<u32, TyId> = HashMap::new();
+        let mut csubst: HashMap<u32, ConstVal> = HashMap::new();
+        let mut out: Vec<TyId> = Vec::with_capacity(ps.len());
+        for i in 0usize..ps.len() {
+            let inst = self.instantiate_ty(ps[i], &mut subst, &mut csubst, 32u32);
+            out.push(self.strip_assoc_projs(inst, 16u32));
+        }
+        let inst = self.instantiate_ty(ret, &mut subst, &mut csubst, 32u32);
+        (out, self.strip_assoc_projs(inst, 16u32))
+    }
+
+    /// `T::m(..)`, `T` a type parameter: `m` in the trait a bound of `T` gives, with `Self` being
+    /// `T`, and the receiver first where `argc` counts one.
+    fn generic_path_call(&mut self, callee: ExprId, argc: usize, ast: &AstArena, res_map: &ResolveMap, ext_env: &WorkspaceTypeEnv, table: &TypeTable) -> Option<GenericCall> with Diag + Alloc {
+        if !res_map.generic_heads.contains_key(&callee) { return Option::None; }
+        let Option::Some(ce) = ast.exprs.get(callee) else { return Option::None; };
+        let ExprKind::Path(tp) = &ce.kind else { return Option::None; };
+        if tp.segs.len() != 2usize { return Option::None; }
+        let PathSegKind::Ident(hsp) = tp.segs[0usize].kind else { return Option::None; };
+        let PathSegKind::Ident(msp) = tp.segs[1usize].kind else { return Option::None; };
+        let head = self.span_ident(hsp);
+        let k = self.innermost_generic(head.as_str())?;
+        let selfty = self.alloc_ty(TyKind::Param { index: k, span: ce.span });
+        let m = self.span_ident(msp);
+        let pick = self.bound_trait_for(selfty, m.as_str(), ext_env, table);
+        let (ret, def, pass, ps) = self.lookup_trait_method_sig(Option::None, m.as_str(), pick, ext_env, table)?;
+        let selfed = argc == ps.len() + 1usize;
+        if !selfed && argc != ps.len() { return Option::None; }
+        let mut subst: HashMap<u32, TyId> = HashMap::new();
+        let mut csubst: HashMap<u32, ConstVal> = HashMap::new();
+        let _ = subst.insert(u32::MAX, selfty);
+        let mut raw: Vec<TyId> = Vec::with_capacity(argc);
+        let mut out: Vec<TyId> = Vec::with_capacity(argc);
+        if selfed {
+            let recv = if pass == 3u8 {
+                self.alloc_ty(TyKind::Ref { is_mut: true, is_static: false, fallback_lifetime: Option::None, inner: selfty })
+            } else if pass == 2u8 {
+                self.alloc_ty(TyKind::Ref { is_mut: false, is_static: false, fallback_lifetime: Option::None, inner: selfty })
+            } else {
+                selfty
+            };
+            raw.push(recv);
+            out.push(recv);
+        }
+        for i in 0usize..ps.len() {
+            raw.push(ps[i]);
+            let inst = self.instantiate_ty(ps[i], &mut subst, &mut csubst, 32u32);
+            out.push(self.strip_assoc_projs(inst, 16u32));
+        }
+        let inst = self.instantiate_ty(ret, &mut subst, &mut csubst, 32u32);
+        let ret = self.strip_assoc_projs(inst, 16u32);
+        Option::Some(GenericCall { def, raw, params: out, ret, subst })
+    }
+
+    /// The types `def`'s `Fn*` bound on its type parameter `k` gives, with the generics as
+    /// `subst`: of the parameters, and of the value returned.
+    fn fn_bound_sig(&mut self, def: DefId, k: u32, subst: &HashMap<u32, TyId>, ext_env: &WorkspaceTypeEnv, table: &TypeTable) -> Option<(Vec<TyId>, TyId)> with Alloc {
+        let (params, ret) = self.fn_bound_note(def, k, ext_env, table)?;
+        let mut s: HashMap<u32, TyId> = HashMap::new();
+        subst.for_each(|i, v| { let _ = s.insert(*i, *v); });
+        let mut consts: HashMap<u32, ConstVal> = HashMap::new();
+        let mut out: Vec<TyId> = Vec::with_capacity(params.len());
+        for i in 0usize..params.len() {
+            let inst = self.instantiate_ty(params[i], &mut s, &mut consts, 32u32);
+            out.push(self.strip_assoc_projs(inst, 16u32));
+        }
+        let inst = self.instantiate_ty(ret, &mut s, &mut consts, 32u32);
+        Option::Some((out, self.strip_assoc_projs(inst, 16u32)))
+    }
+
+    fn fn_bound_note(&mut self, def: DefId, k: u32, ext_env: &WorkspaceTypeEnv, table: &TypeTable) -> Option<(Vec<TyId>, TyId)> with Alloc {
+        let key = (def, TypeChecker::fn_bound_key(k));
+        let ckey = (ext_env.canonical_def(def), TypeChecker::fn_bound_key(k));
+        let (note, foreign) = match table.trait_methods.get(&key) {
+            Option::Some(n) => (n, false),
+            Option::None => match ext_env.trait_methods.get(&ckey) {
+                Option::Some(n) => (n, true),
+                Option::None => match ext_env.trait_methods.get(&key) {
+                    Option::Some(n) => (n, true),
+                    Option::None => return Option::None,
+                },
+            },
+        };
+        let mut params = copy_tys(&note.param_tys);
+        let mut ret = note.exec_ret_ty;
+        if foreign {
+            for i in 0usize..params.len() { params[i] = self.import_ext_ty(params[i], ext_env); }
+            ret = self.import_ext_ty(ret, ext_env);
+        }
+        Option::Some((params, ret))
+    }
+
+    /// The type parameter `t` is, behind references.
+    fn param_under_refs(&self, t: TyId) -> Option<u32> {
+        let mut t = self.resolve_ty(t);
+        for _ in 0usize..4usize {
+            let Option::Some(x) = self.arena.tys.get(t) else { return Option::None; };
+            let TyKind::Ref { inner, .. } = &x.kind else { break; };
+            t = self.resolve_ty(*inner);
+        }
+        let Option::Some(x) = self.arena.tys.get(t) else { return Option::None; };
+        match &x.kind { TyKind::Param { index, .. } => Option::Some(*index), _ => Option::None }
+    }
+
+    fn is_shared_ref(&self, t: TyId) -> bool {
+        match self.arena.tys.get(self.resolve_ty(t)) {
+            Option::Some(x) => match &x.kind { TyKind::Ref { is_mut, .. } => !*is_mut, _ => false },
+            Option::None => false,
+        }
+    }
+
+    /// Whether a `&mut` can be got at through `t`.
+    fn holds_mut(&self, t: TyId, limit: u32) -> bool
+        decreases limit
+    {
+        if limit == 0u32 { return true; }
+        let next = limit - 1u32;
+        let Option::Some(x) = self.arena.tys.get(self.resolve_ty(t)) else { return false; };
+        match &x.kind {
+            TyKind::Ref { is_mut, inner, .. } => *is_mut || self.holds_mut(*inner, next),
+            TyKind::Tuple(ts) => {
+                for i in 0usize..ts.len() {
+                    if self.holds_mut(ts[i], next) { return true; }
                 }
                 false
             }
+            _ => false,
+        }
+    }
+
+    /// Whether a callee that takes `want` would write through what passes it a `have`.
+    fn takes_more_mut(&self, want: TyId, have: TyId, limit: u32) -> bool
+        decreases limit
+    {
+        if limit == 0u32 { return true; }
+        let next = limit - 1u32;
+        let (Option::Some(w), Option::Some(h)) = (self.arena.tys.get(self.resolve_ty(want)), self.arena.tys.get(self.resolve_ty(have))) else { return false; };
+        match (&w.kind, &h.kind) {
+            (TyKind::Ref { is_mut: wm, inner: wi, .. }, TyKind::Ref { is_mut: hm, inner: hi, .. }) => {
+                (*wm && !*hm) || self.takes_more_mut(*wi, *hi, next)
+            }
+            (TyKind::Tuple(ws), TyKind::Tuple(hs)) => {
+                for i in 0usize..ws.len() {
+                    if i < hs.len() && self.takes_more_mut(ws[i], hs[i], next) { return true; }
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
+    /// A `&` given to a parameter nothing says the type of could be taken as `&mut`.
+    fn refuse_unknown_param(&self, arg: ExprId, ty: TyId, is_ghost: bool, span: Span, ast: &AstArena, ext_env: &WorkspaceTypeEnv) with Diag + Alloc {
+        if is_ghost || !self.is_shared_ref(ty) || !self.libs_loaded(ext_env) { return; }
+        let at = match ast.exprs.get(arg) { Option::Some(e) => e.span, Option::None => span };
+        emit_type_diag("unknown-parameter", DiagSeverity::Error, "what this is passed to is not known to take it by `&`; a `&` may not become `&mut`", Option::Some(at), Option::None);
+    }
+
+    /// Whether what takes `want` and returns `got` may not be called as `have` says, returning
+    /// `ret`: it would write through a `&` it is given, or give a `&` where a `&mut` is taken.
+    /// A `ret` nothing has settled yet is settled by `got`.
+    fn fn_value_misfits(&mut self, want: &Vec<TyId>, got: TyId, have: &Vec<TyId>, ret: TyId, span: Span) -> bool with Diag + Alloc {
+        for i in 0usize..want.len() {
+            if i < have.len() && self.takes_more_mut(want[i], have[i], 8u32) { return true; }
+        }
+        let open = match self.arena.tys.get(self.resolve_ty(ret)) {
+            Option::Some(x) => match &x.kind { TyKind::Infer(_) => true, _ => false },
+            Option::None => false,
+        };
+        if !open { return self.takes_more_mut(ret, got, 8u32); }
+        if self.says_something(got) {
+            let _ = self.unify(ret, got, span);
+        }
+        false
+    }
+
+    /// A callable given to a type parameter of `def` with an `Fn*` bound must not take `&mut` where
+    /// the bound passes `&`, through which it would write, nor return `&` where the bound has
+    /// `&mut`.
+    fn check_fn_bounds(&mut self, def: DefId, subst: &HashMap<u32, TyId>, raw: &Vec<TyId>, args: &Vec<ArgAst>, span: Span, ast: &AstArena, res_map: &ResolveMap, ext_env: &WorkspaceTypeEnv, table: &TypeTable) with Diag + Alloc {
+        let mut keys: Vec<u32> = Vec::new();
+        subst.for_each(|k, _| { if *k < 256u32 { keys.push(*k); } });
+        for ki in 0usize..keys.len() {
+            let k = keys[ki];
+            let Option::Some((have, ret)) = self.fn_bound_sig(def, k, subst, ext_env, table) else { continue; };
+            // A function named as an argument of `k`, else what `k` is.
+            let mut want: Option<(Vec<TyId>, TyId)> = Option::None;
+            let mut at = span;
+            for i in 0usize..args.len() {
+                if i >= raw.len() || self.param_under_refs(raw[i]) != Option::Some(k) { continue; }
+                if let Option::Some(a) = ast.exprs.get(args[i].expr) { at = a.span; }
+                let named = match res_map.expr_res.get(&args[i].expr) {
+                    Option::Some(Resolution::Def(DefKind::Fn | DefKind::AsmFn, d)) => Option::Some(*d),
+                    _ => match res_map.late_fn_res.get(&args[i].expr) {
+                        Option::Some(Resolution::Def(_, d)) => Option::Some(*d),
+                        _ => Option::None,
+                    },
+                };
+                if let Option::Some(d) = named {
+                    if let Option::Some((ps, r)) = self.fn_def_sig(d, ext_env, table) {
+                        want = Option::Some(self.instantiate_sig(&ps, r));
+                    }
+                }
+            }
+            if want.is_none() {
+                if let Option::Some(t) = subst.get(&k) { want = self.value_call_sig(*t); }
+            }
+            let mut bad = false;
+            match want {
+                Option::Some((ps, got)) => bad = self.fn_value_misfits(&ps, got, &have, ret, at),
+                Option::None => {
+                    if self.libs_loaded(ext_env) {
+                        for i in 0usize..have.len() { if self.is_shared_ref(have[i]) { bad = true; } }
+                        self.unknown_results.push((ret, at));
+                    }
+                }
+            }
+            if bad {
+                emit_type_diag("type-mismatch", DiagSeverity::Error, "what is given here may take or return `&mut` where the `Fn` bound it meets has `&`", Option::Some(at), Option::None);
+            }
+        }
+    }
+
+    /// No result of a call nothing gives the type of may be a `&mut`.
+    fn check_unknown_results(&mut self) with Diag + Alloc {
+        for i in 0usize..self.unknown_results.len() {
+            let (t, span) = (self.unknown_results[i].0, self.unknown_results[i].1);
+            if self.holds_mut(t, 8u32) {
+                emit_type_diag("unknown-result", DiagSeverity::Error, "nothing says what this returns, so it may not be taken as `&mut`", Option::Some(span), Option::None);
+            }
+        }
+        self.unknown_results.clear();
+    }
+
+    /// The types a closure passed as argument `at` of `def` takes, by `def`'s `Fn*` bound on the
+    /// type parameter that argument is, with the generics as `subst` and the arguments before it
+    /// give them. A parameter they leave unknown is left open.
+    fn closure_hint(&mut self, def: DefId, raw: &Vec<TyId>, at: usize, tys: &Vec<TyId>, subst: &HashMap<u32, TyId>, ext_env: &WorkspaceTypeEnv, table: &TypeTable) -> Option<Vec<TyId>> with Alloc {
+        if at >= raw.len() { return Option::None; }
+        let mut t = self.resolve_ty(raw[at]);
+        for _ in 0usize..4usize {
+            let Option::Some(x) = self.arena.tys.get(t) else { return Option::None; };
+            let TyKind::Ref { inner, .. } = &x.kind else { break; };
+            t = self.resolve_ty(*inner);
+        }
+        let k = match self.arena.tys.get(t) {
+            Option::Some(x) => match &x.kind { TyKind::Param { index, .. } => *index, _ => return Option::None },
+            Option::None => return Option::None,
+        };
+        let (params, _) = self.fn_bound_note(def, k, ext_env, table)?;
+        let mut s: HashMap<u32, TyId> = HashMap::new();
+        subst.for_each(|i, v| { let _ = s.insert(*i, *v); });
+        let mut consts: HashMap<u32, ConstVal> = HashMap::new();
+        for j in 0usize..at {
+            if j < tys.len() && j < raw.len() {
+                let _ = self.match_ty_pattern(raw[j], tys[j], &mut s, &mut consts, 16u32);
+            }
+        }
+        let mut out: Vec<TyId> = Vec::with_capacity(params.len());
+        for i in 0usize..params.len() {
+            let inst = self.instantiate_ty(params[i], &mut s, &mut consts, 32u32);
+            out.push(self.strip_assoc_projs(inst, 16u32));
+        }
+        Option::Some(out)
+    }
+
+    /// Notes the type parameters of `def` bounded by `FnOnce` and neither `Fn` nor `FnMut`. A
+    /// `where` clause asking for either of those leaves none: whom it names is not followed.
+    fn record_once_params(
+        &mut self,
+        def: DefId,
+        parent_generics: &[GenericParamAst],
+        generics: &[GenericParamAst],
+        where_preds: &[WherePredAst],
+        ast: &AstArena,
+        ext_env: &WorkspaceTypeEnv,
+        res_map: &ResolveMap,
+        table: &mut TypeTable,
+    ) with Alloc {
+        self.record_mut_params(def, parent_generics, generics, where_preds, ast, ext_env, res_map, table);
+        for wi in 0usize..where_preds.len() {
+            if let WherePredAst::Bound { bounds, .. } = &where_preds[wi] {
+                for bi in 0usize..bounds.len() {
+                    let (_, more) = self.bound_callable_kind(&bounds[bi], ext_env, res_map);
+                    if more {
+                        return;
+                    }
+                }
+            }
+        }
+        let mut only_once: Vec<u32> = Vec::new();
+        let mut tidx: u32 = 0u32;
+        for i in 0usize..parent_generics.len() {
+            if let GenericParamAst::Type { bounds, .. } = &parent_generics[i] {
+                if self.bounds_only_once(bounds.as_slice(), ext_env, res_map) {
+                    only_once.push(tidx);
+                }
+                tidx = tidx.wrapping_add(1u32);
+            }
+        }
+        for i in 0usize..generics.len() {
+            if let GenericParamAst::Type { bounds, .. } = &generics[i] {
+                if self.bounds_only_once(bounds.as_slice(), ext_env, res_map) {
+                    only_once.push(tidx);
+                }
+                tidx = tidx.wrapping_add(1u32);
+            }
+        }
+        if only_once.len() > 0usize {
+            let _ = table.fn_once_params.insert(def, only_once);
+        }
+    }
+
+    /// An `impl`'s own `where` clause, as in `record_once_params`.
+    fn record_once_params_where(
+        &mut self,
+        def: DefId,
+        where_preds: &[WherePredAst],
+        ext_env: &WorkspaceTypeEnv,
+        res_map: &ResolveMap,
+        table: &mut TypeTable,
+    ) with Alloc {
+        for wi in 0usize..where_preds.len() {
+            if let WherePredAst::Bound { bounds, .. } = &where_preds[wi] {
+                for bi in 0usize..bounds.len() {
+                    let (_, more) = self.bound_callable_kind(&bounds[bi], ext_env, res_map);
+                    if more {
+                        let _ = table.fn_once_params.insert(def, Vec::new());
+                    }
+                    if self.bound_names_callable(&bounds[bi], "fn", "Fn", ext_env, res_map) {
+                        let _ = table.fn_mut_params.insert(def, Vec::new());
+                    }
+                }
+            }
+        }
+    }
+
+    /// Notes the type parameters of `def` bounded by `FnMut` and not by `Fn`: a closure that
+    /// writes what it captured may only be given to one of these, or to an `FnOnce` one. A `where`
+    /// clause naming a parameter bounds it too; one asking for `Fn` leaves none: whom it names is
+    /// not followed.
+    fn record_mut_params(
+        &mut self,
+        def: DefId,
+        parent_generics: &[GenericParamAst],
+        generics: &[GenericParamAst],
+        where_preds: &[WherePredAst],
+        ast: &AstArena,
+        ext_env: &WorkspaceTypeEnv,
+        res_map: &ResolveMap,
+        table: &mut TypeTable,
+    ) with Alloc {
+        for wi in 0usize..where_preds.len() {
+            if let WherePredAst::Bound { bounds, .. } = &where_preds[wi] {
+                for bi in 0usize..bounds.len() {
+                    if self.bound_names_callable(&bounds[bi], "fn", "Fn", ext_env, res_map) {
+                        return;
+                    }
+                }
+            }
+        }
+        let mut muts: Vec<u32> = Vec::new();
+        let mut tidx: u32 = 0u32;
+        for i in 0usize..parent_generics.len() + generics.len() {
+            let g = if i < parent_generics.len() { &parent_generics[i] } else { &generics[i - parent_generics.len()] };
+            let GenericParamAst::Type { name, bounds, .. } = g else { continue; };
+            let mut mutable = false;
+            let mut shared = false;
+            for b in 0usize..bounds.len() {
+                mutable = mutable || self.bound_names_callable(&bounds[b], "fn_mut", "FnMut", ext_env, res_map);
+                shared = shared || self.bound_names_callable(&bounds[b], "fn", "Fn", ext_env, res_map);
+            }
+            let param = self.span_ident(*name);
+            for wi in 0usize..where_preds.len() {
+                let WherePredAst::Bound { subject, bounds: more, .. } = &where_preds[wi] else { continue; };
+                if !self.type_names(*subject, param.as_str(), ast) {
+                    continue;
+                }
+                for b in 0usize..more.len() {
+                    mutable = mutable || self.bound_names_callable(&more[b], "fn_mut", "FnMut", ext_env, res_map);
+                }
+            }
+            if mutable && !shared {
+                muts.push(tidx);
+            }
+            tidx = tidx.wrapping_add(1u32);
+        }
+        if muts.len() > 0usize {
+            let _ = table.fn_mut_params.insert(def, muts);
+        }
+    }
+
+    /// Whether `ty` is written as the bare name `name`.
+    fn type_names(&self, ty: TypeId, name: &str, ast: &AstArena) -> bool with Alloc {
+        let Option::Some(t) = ast.types.get(ty) else { return false; };
+        let TypeKind::Path { path, .. } = &t.kind else { return false; };
+        if path.segs.len() != 1usize || name.is_empty() {
+            return false;
+        }
+        let PathSegKind::Ident(sp) = path.segs[0usize].kind else { return false; };
+        self.span_ident(sp).as_str() == name
+    }
+
+    /// Whether `b` names the `#[lang(lang_key)]` trait, or is the built-in bound called `name`.
+    fn bound_names_callable(&self, b: &BoundAst, lang_key: &str, name: &str, ext_env: &WorkspaceTypeEnv, res_map: &ResolveMap) -> bool with Alloc {
+        if self.bound_matches_lang_trait(b, lang_key, ext_env, res_map) {
+            return true;
+        }
+        // A built-in name resolves to nothing; one that resolves is some other trait.
+        let BoundAst::Trait { path, .. } = b else { return false; };
+        if path.segs.len() == 0usize
+            || res_map.bound_res.contains_key(&(path.span.file.index(), path.span.lo, path.span.hi))
+        {
+            return false;
+        }
+        let PathSegKind::Ident(sp) = path.segs[path.segs.len() - 1usize].kind else { return false; };
+        self.span_ident(sp).as_str() == name
+    }
+
+    fn bounds_only_once(&self, bounds: &[BoundAst], ext_env: &WorkspaceTypeEnv, res_map: &ResolveMap) -> bool with Alloc {
+        let mut once = false;
+        let mut more = false;
+        for i in 0usize..bounds.len() {
+            let (o, m) = self.bound_callable_kind(&bounds[i], ext_env, res_map);
+            once = once || o;
+            more = more || m;
+        }
+        once && !more
+    }
+
+    /// Whether the trait that the bound `b` names is the `#[lang(lang_key)]` item: a trait of the
+    /// same name is not.
+    fn bound_matches_lang_trait(&self, b: &BoundAst, lang_key: &str, ext_env: &WorkspaceTypeEnv, res_map: &ResolveMap) -> bool with Alloc {
+        let BoundAst::Trait { path, .. } = b else { return false; };
+        match res_map.bound_res.get(&(path.span.file.index(), path.span.lo, path.span.hi)) {
+            Option::Some(Option::Some(d)) => self.is_lang_def(lang_key, *d, ext_env),
             _ => false,
         }
     }
@@ -3598,12 +5620,10 @@ impl TypeChecker {
             for i in 0usize..pgs.len() {
                 if let GenericParamAst::Type { bounds, .. } = &pgs[i] {
                     for bi in 0usize..bounds.len() {
-                        if self.bound_matches_lang_trait(&bounds[bi], "copy", ext_env) {
+                        if self.bound_matches_lang_trait(&bounds[bi], "copy", ext_env, res_map) {
                             copy_ps.push(tidx);
                         }
-                        if self.bound_matches_lang_trait(&bounds[bi], "fn", ext_env)
-                            || self.bound_matches_lang_trait(&bounds[bi], "fn_mut", ext_env)
-                        {
+                        if self.bound_is_borrow_callable(&bounds[bi], ext_env, res_map) {
                             fn_ps.push(tidx);
                         }
                     }
@@ -3614,12 +5634,10 @@ impl TypeChecker {
         for i in 0usize..fn_generics.len() {
             if let GenericParamAst::Type { bounds, .. } = &fn_generics[i] {
                 for bi in 0usize..bounds.len() {
-                    if self.bound_matches_lang_trait(&bounds[bi], "copy", ext_env) {
+                    if self.bound_matches_lang_trait(&bounds[bi], "copy", ext_env, res_map) {
                         copy_ps.push(tidx);
                     }
-                    if self.bound_matches_lang_trait(&bounds[bi], "fn", ext_env)
-                        || self.bound_matches_lang_trait(&bounds[bi], "fn_mut", ext_env)
-                    {
+                    if self.bound_is_borrow_callable(&bounds[bi], ext_env, res_map) {
                         fn_ps.push(tidx);
                     }
                 }
@@ -3633,12 +5651,10 @@ impl TypeChecker {
                     if let TyKind::Param { index, .. } = &t.kind {
                         let pi = *index;
                         for bi in 0usize..bounds.len() {
-                            if self.bound_matches_lang_trait(&bounds[bi], "copy", ext_env) {
+                            if self.bound_matches_lang_trait(&bounds[bi], "copy", ext_env, res_map) {
                                 copy_ps.push(pi);
                             }
-                            if self.bound_matches_lang_trait(&bounds[bi], "fn", ext_env)
-                                || self.bound_matches_lang_trait(&bounds[bi], "fn_mut", ext_env)
-                            {
+                            if self.bound_is_borrow_callable(&bounds[bi], ext_env, res_map) {
                                 fn_ps.push(pi);
                             }
                         }
@@ -3652,6 +5668,43 @@ impl TypeChecker {
         if fn_ps.len() > 0usize {
             let _ = table.fn_borrow_callable_params.insert(body_id, fn_ps);
         }
+    }
+
+    /// The element type of `ty` when it is `std`'s `Vec` (possibly behind a shared reference).
+    fn std_vec_elem(&mut self, ty: TyId, ext_env: &WorkspaceTypeEnv) -> Option<TyId> with Alloc {
+        let mut cur = self.resolve_ty(ty);
+        for _ in 0u32..4u32 {
+            let Option::Some(node) = self.arena.tys.get(cur) else { break; };
+            match &node.kind {
+                TyKind::Ref { is_mut, inner, .. } => {
+                    if *is_mut {
+                        return Option::None;
+                    }
+                    let inn = *inner;
+                    cur = self.resolve_ty(inn);
+                }
+                TyKind::Adt { def, args } => {
+                    let cd = ext_env.canonical_def(*def);
+                    let mut elem: Option<TyId> = Option::None;
+                    if args.len() == 1usize {
+                        if let GenericArgTy::Type(t) = &args[0usize] {
+                            elem = Option::Some(*t);
+                        }
+                    }
+                    let in_std = match ext_env.std_crate {
+                        Option::Some(k) => k == cd.krate,
+                        Option::None => false,
+                    };
+                    let is_vec = in_std && (match ext_env.def_names.get(&cd) {
+                        Option::Some(nm) => nm.as_str() == "Vec",
+                        Option::None => false,
+                    });
+                    return if is_vec { elem } else { Option::None };
+                }
+                _ => { break; }
+            }
+        }
+        Option::None
     }
 
     fn is_lang_def(&self, key: &str, def: DefId, ext_env: &WorkspaceTypeEnv) -> bool with Alloc {
@@ -3677,6 +5730,471 @@ impl TypeChecker {
         match self.ghost_defs.get(&def) {
             Option::Some(true) => true,
             _ => ext_env.is_ghost(def),
+        }
+    }
+
+    /// Whether a value of type `ty` holds a linear value.
+    fn holds_linear(&self, ty: TyId, ext_env: &WorkspaceTypeEnv, fuel: u32) -> bool
+        decreases fuel
+    {
+        if fuel == 0u32 { return false; }
+        let f = fuel - 1u32;
+        let Option::Some(x) = self.arena.tys.get(ty) else { return false; };
+        match &x.kind {
+            TyKind::Adt { def, args } => {
+                if self.is_linear_def(*def, ext_env) { return true; }
+                for i in 0usize..args.len() {
+                    if let GenericArgTy::Type(a) = &args[i] {
+                        if self.holds_linear(*a, ext_env, f) { return true; }
+                    }
+                }
+                false
+            }
+            TyKind::Tuple(ts) => {
+                for i in 0usize..ts.len() {
+                    if self.holds_linear(ts[i], ext_env, f) { return true; }
+                }
+                false
+            }
+            TyKind::Array { elem, .. } => self.holds_linear(*elem, ext_env, f),
+            _ => false,
+        }
+    }
+
+    /// Refuses a struct literal or pattern that names a field twice: one of the two values would
+    /// be dropped, and one field bound to two names.
+    fn note_field_once(named: &mut HashMap<String, bool>, name: &String, span: Span) with Diag + Alloc {
+        if name.is_empty() {
+            return;
+        }
+        if named.insert(name.clone(), true).is_some() {
+            emit_type_diag(
+                "duplicate-field",
+                DiagSeverity::Error,
+                "a field is named twice",
+                Option::Some(span),
+                Option::None,
+            );
+        }
+    }
+
+    /// Only a `linear` struct or enum may hold a linear value: dropping another would drop it.
+    fn require_linear_owner(&self, owner: DefId, fields: &Vec<TyId>, span: Span, ext_env: &WorkspaceTypeEnv) with Diag + Alloc {
+        if self.is_linear_def(owner, ext_env) { return; }
+        for i in 0usize..fields.len() {
+            if self.holds_linear(fields[i], ext_env, 16u32) {
+                emit_type_diag(
+                    "linear-field",
+                    DiagSeverity::Error,
+                    "a field holds a linear value, so the type must be declared `linear`",
+                    Option::Some(span),
+                    Option::None,
+                );
+                return;
+            }
+        }
+    }
+
+    /// Notes that the struct or variant `owner` of the type `def` has a `ghost` field holding a
+    /// linear value; `names` are those of its record fields. A type that is not itself linear must
+    /// then have a `Drop` that consumes them (`check_token_owners`).
+    fn note_token_fields(&mut self, def: DefId, owner: DefId, names: &Vec<String>, generics: &[GenericParamAst], span: Span, res_map: &ResolveMap, ext_env: &WorkspaceTypeEnv, table: &mut TypeTable) with Alloc {
+        let mut note = self.empty_note(owner);
+        for i in 0usize..names.len() {
+            note.effect_row.push_unique(EffectAtom::Written(names[i].clone()));
+        }
+        TypeChecker::put_trait_note(owner, String::from_str("#token-fields"), note, table);
+        if self.is_linear_def(def, ext_env) || self.is_ghost_def(def, ext_env) || table.token_owners.contains_key(&def) {
+            return;
+        }
+        let _ = table.token_owners.insert(def, true);
+        let note = self.empty_note(def);
+        TypeChecker::put_trait_note(def, String::from_str("#token-owner"), note, table);
+        let mut bounds: Vec<(u32, String)> = Vec::new();
+        let mut k = 0u32;
+        for g in 0usize..generics.len() {
+            let GenericParamAst::Type { bounds: bs, .. } = &generics[g] else { continue; };
+            for b in 0usize..bs.len() {
+                let n = self.bound_trait_name(&bs[b], res_map, ext_env);
+                if !n.is_empty() { bounds.push((k, n)); }
+            }
+            k = k.wrapping_add(1u32);
+        }
+        self.token_owners.push(TokenOwner { def, span, bounds });
+    }
+
+    /// Whether the struct or variant `def` has a `ghost` field holding a linear value.
+    fn has_token_fields(&self, def: DefId, ext_env: &WorkspaceTypeEnv, table: &TypeTable) -> bool with Alloc {
+        TypeChecker::has_trait_note(def, String::from_str("#token-fields"), ext_env, table)
+            || TypeChecker::has_trait_note(self.note_def(def, ext_env), String::from_str("#token-fields"), ext_env, table)
+    }
+
+    /// The record fields of the struct or variant `def` that are `ghost` and hold a linear value.
+    fn token_field_names(&self, def: DefId, ext_env: &WorkspaceTypeEnv, table: &TypeTable) -> Vec<String> with Alloc {
+        let k = String::from_str("#token-fields");
+        let cd = self.note_def(def, ext_env);
+        let note = match table.trait_methods.get(&(def, k.clone())) {
+            Option::Some(n) => Option::Some(n),
+            Option::None => match ext_env.trait_methods.get(&(cd, k.clone())) {
+                Option::Some(n) => Option::Some(n),
+                Option::None => ext_env.trait_methods.get(&(def, k)),
+            },
+        };
+        let mut out: Vec<String> = Vec::new();
+        if let Option::Some(note) = note {
+            for i in 0usize..note.effect_row.atoms.len() {
+                if let EffectAtom::Written(a) = &note.effect_row.atoms[i] { out.push(a.clone()); }
+            }
+        }
+        out
+    }
+
+    /// Whether a value of `ty` holds a type that is not linear yet has a token in a `ghost` field,
+    /// so that a copy of it would copy the token.
+    fn holds_token_owner(&mut self, ty: TyId, seen: &mut Vec<TyId>, ext_env: &WorkspaceTypeEnv, table: &TypeTable, fuel: u32) -> bool with Alloc
+        decreases fuel
+    {
+        if fuel == 0u32 { return true; }
+        let f = fuel - 1u32;
+        let t = self.normalize_proj(ty, 16u32);
+        let mut parts: Vec<TyId> = Vec::new();
+        let mut adt: Option<DefId> = Option::None;
+        {
+            let Option::Some(x) = self.arena.tys.get(t) else { return false; };
+            match &x.kind {
+                TyKind::Adt { def, args } => {
+                    adt = Option::Some(*def);
+                    for i in 0usize..args.len() {
+                        if let GenericArgTy::Type(a) = &args[i] { parts.push(*a); }
+                    }
+                }
+                TyKind::Tuple(ts) => {
+                    for i in 0usize..ts.len() { parts.push(ts[i]); }
+                }
+                TyKind::Array { elem, .. } => parts.push(*elem),
+                TyKind::Slice(elem) => parts.push(*elem),
+                _ => return false,
+            }
+        }
+        if let Option::Some(d) = adt {
+            let cd = self.note_def(d, ext_env);
+            if TypeChecker::has_trait_note(d, String::from_str("#token-owner"), ext_env, table)
+                || TypeChecker::has_trait_note(cd, String::from_str("#token-owner"), ext_env, table)
+            {
+                return true;
+            }
+            if self.walked(t, seen) { return false; }
+            if let Option::Some(fs) = self.member_field_tys(d, ext_env) {
+                for k in 0usize..fs.len() { parts.push(fs[k]); }
+            }
+        }
+        for i in 0usize..parts.len() {
+            if self.holds_token_owner(parts[i], seen, ext_env, table, f) { return true; }
+        }
+        false
+    }
+
+    /// A `ghost` binding of a value holding a token owner is not `mut`: it holds a copy, and what
+    /// is swapped out of it is a second token.
+    fn refuse_ghost_mut(&mut self, ty: TyId, span: Span, ext_env: &WorkspaceTypeEnv, table: &TypeTable) with Diag + Alloc {
+        let mut seen: Vec<TyId> = Vec::new();
+        if self.holds_token_owner(ty, &mut seen, ext_env, table, 16u32) {
+            emit_type_diag(
+                "ghost-linear-copy",
+                DiagSeverity::Error,
+                "ghost code copies this value, so it may not change it: it holds a linear `ghost` field",
+                Option::Some(span),
+                Option::None,
+            );
+        }
+    }
+
+    /// Whether ghost code passing a value of `ty` by value may consume a token it only copies: the
+    /// value is neither linear (which moves in ghost code too) nor `Copy`, and owns a token, or is
+    /// of a type parameter or associated type that may.
+    fn copies_token(&mut self, ty: TyId, seen: &mut Vec<TyId>, caller: &Vec<(u32, String)>, wheres: &Vec<(TyId, String)>,
+        self_trait: &str, ext_env: &WorkspaceTypeEnv, table: &TypeTable, fuel: u32) -> bool with Alloc
+        decreases fuel
+    {
+        if fuel == 0u32 { return true; }
+        let f = fuel - 1u32;
+        let t = self.normalize_proj(ty, 16u32);
+        if self.holds_linear(t, ext_env, 16u32) { return false; }
+        let mut parts: Vec<TyId> = Vec::new();
+        let mut adt: Option<DefId> = Option::None;
+        let mut args: Vec<GenericArgTy> = Vec::new();
+        let mut assoc: Option<(TyId, DefId)> = Option::None;
+        let mut param = false;
+        {
+            let Option::Some(x) = self.arena.tys.get(t) else { return false; };
+            match &x.kind {
+                TyKind::Param { .. } => param = true,
+                TyKind::AssocProj { self_ty, assoc_def, .. } => assoc = Option::Some((*self_ty, *assoc_def)),
+                TyKind::Adt { def, args: xs } => {
+                    adt = Option::Some(*def);
+                    for i in 0usize..xs.len() { args.push(clone_generic_arg(&xs[i], 16u32)); }
+                }
+                TyKind::Tuple(ts) => {
+                    for i in 0usize..ts.len() { parts.push(ts[i]); }
+                }
+                TyKind::Array { elem, .. } => parts.push(*elem),
+                TyKind::Slice(elem) => parts.push(*elem),
+                TyKind::ImplTrait { .. } => param = true,
+                _ => return false,
+            }
+        }
+        if let Option::Some((ps, ad)) = assoc {
+            if let Option::Some(bound) = self.plain_proj(ps, ad, ext_env, table) {
+                return self.copies_token(bound, seen, caller, wheres, self_trait, ext_env, table, f);
+            }
+            param = true;
+        }
+        if param {
+            self.want_args = Option::None;
+            // A parameter that may be linear may still be a copied type holding a token.
+            return !self.bound_met(t, "Copy", caller, wheres, self_trait, ext_env, table, 16u32);
+        }
+        if let Option::Some(d) = adt {
+            let cd = self.note_def(d, ext_env);
+            if TypeChecker::has_trait_note(d, String::from_str("#token-owner"), ext_env, table)
+                || TypeChecker::has_trait_note(cd, String::from_str("#token-owner"), ext_env, table)
+            {
+                return true;
+            }
+            if self.is_lang_def("seq", d, ext_env) || self.walked(t, seen) { return false; }
+            // Passing a `Copy` value copies it: nothing drops what it holds.
+            self.want_args = Option::None;
+            if self.bound_met(t, "Copy", caller, wheres, self_trait, ext_env, table, 16u32) { return false; }
+            match self.member_field_tys(d, ext_env) {
+                Option::Some(fs) => {
+                    for k in 0usize..fs.len() { parts.push(self.subst_ty(fs[k], args.as_slice())); }
+                }
+                // An unknown layout may hold anything its arguments are.
+                Option::None => {
+                    for k in 0usize..args.len() {
+                        if let GenericArgTy::Type(a) = &args[k] { parts.push(*a); }
+                    }
+                }
+            }
+        }
+        for i in 0usize..parts.len() {
+            if self.copies_token(parts[i], seen, caller, wheres, self_trait, ext_env, table, f) { return true; }
+        }
+        false
+    }
+
+    fn is_option_or_result(&self, def: DefId, ext_env: &WorkspaceTypeEnv) -> bool with Alloc {
+        if self.is_lang_def("option", def, ext_env) || self.is_lang_def("result", def, ext_env) { return true; }
+        let cd = ext_env.canonical_def(def);
+        let opt = match self.option_def { Option::Some(d) => ext_env.canonical_def(d) == cd, Option::None => false };
+        opt || match self.result_def { Option::Some(d) => ext_env.canonical_def(d) == cd, Option::None => false }
+    }
+
+    fn ghost_fn_params(&mut self, ty: TyId) -> Option<Vec<TyId>> with Alloc {
+        let n = self.normalize_proj(ty, 16u32);
+        let r = self.resolve_ty(n);
+        let Option::Some(x) = self.arena.tys.get(r) else { return Option::None; };
+        let TyKind::GhostFn { params, .. } = &x.kind else { return Option::None; };
+        Option::Some(copy_tys(params))
+    }
+
+    fn is_ghost_fn_ty(&mut self, ty: TyId) -> bool with Alloc {
+        let n = self.normalize_proj(ty, 16u32);
+        let r = self.resolve_ty(n);
+        match self.arena.tys.get(r) {
+            Option::Some(x) => match &x.kind { TyKind::GhostFn { .. } => true, _ => false },
+            Option::None => false,
+        }
+    }
+
+    /// Notes that ghost code passes a value of `ty` by value to what may consume it. A call of
+    /// the function value of type `of` takes nothing if that turns out to be a `ghost fn`.
+    fn note_ghost_consume(&mut self, ty: TyId, of: Option<TyId>, span: Span) with Alloc {
+        let plain = match self.arena.tys.get(self.resolve_ty(ty)) {
+            Option::Some(x) => match &x.kind {
+                TyKind::Prim(_) | TyKind::Ref { .. } | TyKind::RawPtr { .. } | TyKind::GhostFn { .. } | TyKind::Error => true,
+                _ => false,
+            },
+            Option::None => true,
+        };
+        if !plain {
+            let mut args: Option<Vec<TyId>> = Option::None;
+            if let Option::Some(f) = of {
+                let mut xs: Vec<TyId> = Vec::new();
+                xs.push(f);
+                args = Option::Some(xs);
+            }
+            self.push_bound_use(ty, String::from_str("#ghost-consume"), args, span);
+        }
+    }
+
+    /// Of the function `def`: whether it is ghost (or a law), and so consumes nothing; the type of
+    /// a `self` it takes by value; and which of its other parameters are `ghost`.
+    fn consumption_of(&mut self, def: DefId, ext_env: &WorkspaceTypeEnv, table: &TypeTable) -> Option<(bool, Option<TyId>, Vec<bool>)> with Alloc {
+        let cd = ext_env.canonical_def(def);
+        let mut found: Option<(bool, Option<TyId>, Vec<bool>)> = Option::None;
+        if let Option::Some(s) = table.fn_sigs.get(&cd) {
+            found = Option::Some((s.is_ghost_fn || s.is_law, s.self_param_ty, copy_flags(&s.param_is_ghost)));
+        } else if let Option::Some(s) = table.fn_sigs.get(&def) {
+            found = Option::Some((s.is_ghost_fn || s.is_law, s.self_param_ty, copy_flags(&s.param_is_ghost)));
+        } else if self.ensure_ext_fn_sig(cd, ext_env) {
+            if let Option::Some(s) = self.ext_fn_sig_cache.get(&cd) {
+                found = Option::Some((s.is_ghost_fn || s.is_law, s.self_param_ty, copy_flags(&s.param_is_ghost)));
+            } else if let Option::Some(s) = self.imported_fn_sigs.get(&cd) {
+                found = Option::Some((s.is_ghost_fn || s.is_law, s.self_param_ty, copy_flags(&s.param_is_ghost)));
+            }
+        }
+        let Option::Some((is_gh, sp, params)) = found else { return Option::None; };
+        let mut self_taken: Option<TyId> = Option::None;
+        if let Option::Some(t) = sp {
+            let by_ref = match self.arena.tys.get(t) {
+                Option::Some(x) => match &x.kind { TyKind::Ref { .. } => true, _ => false },
+                Option::None => false,
+            };
+            if !by_ref { self_taken = Option::Some(t); }
+        }
+        Option::Some((is_gh || self.is_ghost_def(def, ext_env), self_taken, params))
+    }
+
+    /// Notes what a method call in ghost code passes by value: a method not known takes all.
+    fn note_ghost_method(&mut self, def: Option<DefId>, passing: Option<u8>, name: &str, recv: TyId, arg_tys: &Vec<TyId>, span: Span, ext_env: &WorkspaceTypeEnv, table: &TypeTable) with Alloc {
+        let mut by_value = true;
+        let mut skip: Vec<bool> = Vec::new();
+        if let Option::Some(d) = def {
+            if let Option::Some((is_gh, self_taken, params)) = self.consumption_of(d, ext_env, table) {
+                if is_gh { return; }
+                by_value = self_taken.is_some();
+                skip = params;
+            }
+        }
+        // `2` and `3` are `&self` and `&mut self`.
+        if let Option::Some(p) = passing {
+            if p == 2u8 || p == 3u8 { by_value = false; }
+        }
+        if by_value {
+            // A method taking `self` by value takes it out of the references to it.
+            let mut r = self.resolve_ty(recv);
+            for _ in 0usize..8usize {
+                let inner = match self.arena.tys.get(r) {
+                    Option::Some(x) => match &x.kind { TyKind::Ref { inner, .. } => Option::Some(*inner), _ => Option::None },
+                    Option::None => Option::None,
+                };
+                let Option::Some(inner) = inner else { break; };
+                r = self.resolve_ty(inner);
+            }
+            // `unwrap` of an `Option` or `Result` only moves the payload into its result. A call
+            // ghost code leaves unresolved, of a `lang` trait not loaded, borrows where `lang`
+            // declares the name only by reference.
+            let mut moves = false;
+            let borrows = def.is_none() && (name == "remaining" || name == "seen" || name == "len"
+                || name == "contains" || name == "eq" || name == "cmp" || name == "is_some"
+                || name == "is_none" || name == "is_ok" || name == "is_err" || name == "as_ref");
+            if let Option::Some(x) = self.arena.tys.get(r) {
+                match &x.kind {
+                    TyKind::Adt { def: adt, .. } => moves = (name == "unwrap" || borrows) && self.is_option_or_result(*adt, ext_env),
+                    TyKind::Param { .. } => moves = borrows,
+                    _ => {}
+                }
+            }
+            if !moves { self.note_ghost_consume(r, Option::None, span); }
+        }
+        for i in 0usize..arg_tys.len() {
+            if i < skip.len() && skip[i] { continue; }
+            self.note_ghost_consume(arg_tys[i], Option::None, span);
+        }
+    }
+
+    /// Notes what a call by path or of a function value of type `callee_ty` passes by value in
+    /// ghost code: a constructor only wraps, a `ghost fn` value takes only what was noted when it
+    /// was made, and a callee not known takes all.
+    fn note_ghost_call(&mut self, callee: ExprId, callee_ty: TyId, res: &Option<Resolution>, arg_tys: &Vec<TyId>, span: Span, ast: &AstArena, res_map: &ResolveMap, ext_env: &WorkspaceTypeEnv, table: &TypeTable) with Alloc {
+        if self.is_bare_lang_variant(callee, ast, res_map) { return; }
+        let mut skip: Vec<bool> = Vec::new();
+        let mut of: Option<TyId> = Option::None;
+        match res {
+            Option::Some(Resolution::Def(DefKind::Variant | DefKind::Struct, _)) => return,
+            Option::Some(Resolution::Def(_, d)) => {
+                if self.lookup_variant_parent(ext_env.canonical_def(*d), ext_env).is_some() { return; }
+                if let Option::Some((is_gh, _, params)) = self.consumption_of(*d, ext_env, table) {
+                    if is_gh { return; }
+                    // `Type::method(x, ..)` passes `self` first.
+                    if arg_tys.len() == params.len() + 1usize { skip.push(false); }
+                    for i in 0usize..params.len() { skip.push(params[i]); }
+                }
+            }
+            _ => of = Option::Some(callee_ty),
+        }
+        for i in 0usize..arg_tys.len() {
+            if i < skip.len() && skip[i] { continue; }
+            self.note_ghost_consume(arg_tys[i], of, span);
+        }
+    }
+
+    /// Notes what a `ghost fn` value made of the function `def`, with parameters `params_tys`,
+    /// takes: only ghost code calls it, so what it takes by value it takes there.
+    fn note_ghost_fn_value(&mut self, def: DefId, params_tys: &Vec<TyId>, span: Span, ext_env: &WorkspaceTypeEnv, table: &TypeTable) with Alloc {
+        let Option::Some((is_gh, self_taken, ghost_params)) = self.consumption_of(def, ext_env, table) else { return; };
+        if is_gh { return; }
+        if let Option::Some(t) = self_taken {
+            let mut sub: HashMap<u32, TyId> = HashMap::new();
+            let mut csub: HashMap<u32, ConstVal> = HashMap::new();
+            let t = self.instantiate_ty(t, &mut sub, &mut csub, 16u32);
+            self.note_ghost_consume(t, Option::None, span);
+        }
+        for i in 0usize..params_tys.len() {
+            if i < ghost_params.len() && ghost_params[i] { continue; }
+            self.note_ghost_consume(params_tys[i], Option::None, span);
+        }
+    }
+
+    /// Refuses ghost code making a value with a linear `ghost` field that is not itself linear:
+    /// it is never dropped, so the field's value is lost, and `..base` copies the base's.
+    fn check_ghost_construction(&self, owner: DefId, ty: TyId, span: Span, ext_env: &WorkspaceTypeEnv, table: &TypeTable) with Diag + Alloc {
+        if self.has_token_fields(owner, ext_env, table) && !self.holds_linear(ty, ext_env, 16u32) {
+            emit_type_diag(
+                "ghost-linear-copy",
+                DiagSeverity::Error,
+                "ghost code may not make a value with a linear `ghost` field: nothing would consume it",
+                Option::Some(span),
+                Option::None,
+            );
+        }
+    }
+
+    /// Refuses a by-value struct pattern that loses or copies a linear `ghost` field: one it does
+    /// not name is dropped, and ghost code copies a value that is not linear, so it takes no linear
+    /// part out of one.
+    fn check_taken_parts(&self, owner: Option<DefId>, scrutinee: TyId, named: &Vec<String>, takes_linear: bool, is_ghost: bool, span: Span, ext_env: &WorkspaceTypeEnv, table: &TypeTable) with Diag + Alloc {
+        let linear = self.holds_linear(scrutinee, ext_env, 16u32);
+        if is_ghost && takes_linear && !linear {
+            emit_type_diag(
+                "ghost-linear-copy",
+                DiagSeverity::Error,
+                "ghost code copies what it takes apart: a linear part is taken out only in executable code",
+                Option::Some(span),
+                Option::None,
+            );
+        }
+        if is_ghost && !linear {
+            return;
+        }
+        let Option::Some(od) = owner else { return; };
+        let names = self.token_field_names(od, ext_env, table);
+        for i in 0usize..names.len() {
+            let mut given = false;
+            for k in 0usize..named.len() {
+                if named[k].as_str() == names[i].as_str() { given = true; }
+            }
+            if !given {
+                emit_type_diag(
+                    "linear-discard",
+                    DiagSeverity::Error,
+                    "the pattern drops a linear `ghost` field it does not name",
+                    Option::Some(span),
+                    Option::Some("bind it and consume it"),
+                );
+                return;
+            }
         }
     }
 
@@ -3853,6 +6371,50 @@ impl TypeChecker {
         }
     }
 
+    /// The `n` types a handler arm for the operation its path at `path` names binds: those the
+    /// operation declares, type parameters fresh, so that a linear one is checked as linear.
+    fn arm_param_tys(&mut self, path: Span, n: usize, res_map: &ResolveMap, ext_env: &WorkspaceTypeEnv, table: &TypeTable, ret: &mut Option<TyId>) -> Vec<TyId> with Diag + Alloc {
+        let mut declared: Vec<TyId> = Vec::new();
+        let mut result: Option<TyId> = Option::None;
+        if let Option::Some(d) = res_map.arm_ops.get(&(path.file.index(), path.lo, path.hi)) {
+            let d = *d;
+            let cd = ext_env.canonical_def(d);
+            if let Option::Some(sig) = table.fn_sigs.get(&cd) {
+                for i in 0usize..sig.param_tys.len() { declared.push(sig.param_tys[i]); }
+                if sig.ghost_ret_tys.len() == 0usize { result = Option::Some(sig.exec_ret_ty); }
+            } else if let Option::Some(sig) = table.fn_sigs.get(&d) {
+                for i in 0usize..sig.param_tys.len() { declared.push(sig.param_tys[i]); }
+                if sig.ghost_ret_tys.len() == 0usize { result = Option::Some(sig.exec_ret_ty); }
+            } else if self.ensure_ext_fn_sig(cd, ext_env) {
+                if let Option::Some(sig) = self.ext_fn_sig_cache.get(&cd) {
+                    for i in 0usize..sig.param_tys.len() { declared.push(sig.param_tys[i]); }
+                    if sig.ghost_ret_tys.len() == 0usize { result = Option::Some(sig.exec_ret_ty); }
+                } else if let Option::Some(sig) = self.imported_fn_sigs.get(&cd) {
+                    for i in 0usize..sig.param_tys.len() { declared.push(sig.param_tys[i]); }
+                    if sig.ghost_ret_tys.len() == 0usize { result = Option::Some(sig.exec_ret_ty); }
+                }
+            }
+        }
+        if result.is_some() && declared.len() != n {
+            self.report_arity(declared.len(), n, path);
+        }
+        let mut sub: HashMap<u32, TyId> = HashMap::new();
+        let mut csub: HashMap<u32, ConstVal> = HashMap::new();
+        let mut out: Vec<TyId> = Vec::with_capacity(n);
+        for i in 0usize..n {
+            let ty = if i < declared.len() {
+                self.instantiate_ty(declared[i], &mut sub, &mut csub, 16u32)
+            } else {
+                self.fresh_ty_var_safe()
+            };
+            out.push(ty);
+        }
+        if let Option::Some(r) = result {
+            *ret = Option::Some(self.instantiate_ty(r, &mut sub, &mut csub, 16u32));
+        }
+        out
+    }
+
     fn ensure_ext_fn_sig(&mut self, def: DefId, ext_env: &WorkspaceTypeEnv) -> bool with Alloc {
         if self.ext_fn_sig_cache.contains_key(&def) || self.imported_fn_sigs.contains_key(&def) {
             return true;
@@ -3945,6 +6507,15 @@ impl TypeChecker {
             self.alloc_ty(TyKind::Infer(v))
         } else {
             self.alloc_ty(TyKind::Error)
+        }
+    }
+
+    /// `found`, or a fresh type variable. A lookup into the arena yields `found` first: the arena
+    /// cannot grow while it is borrowed.
+    fn found_or_fresh(&mut self, found: Option<TyId>) -> TyId with Alloc {
+        match found {
+            Option::Some(t) => t,
+            Option::None => self.fresh_ty_var_safe(),
         }
     }
 
@@ -4042,12 +6613,24 @@ impl TypeChecker {
                     };
                     match self.arena.tys.get(rs) {
                         Option::Some(st) => match &st.kind {
-                            TyKind::Adt { def: self_def, .. } => {
+                            TyKind::Adt { def: self_def, args } => {
                                 match self.assoc_ty_bindings.get(&(*self_def, trait_ref.def, *assoc_def)) {
-                                    Option::Some(target) => self.normalize_proj(*target, limit - 1u32),
+                                    // Over the parameters of a generic type, `normalize_proj_mut` substitutes.
+                                    Option::Some(target) => if args.len() == 0usize || !self.has_generics(*target, 16u32) {
+                                        self.normalize_proj(*target, limit - 1u32)
+                                    } else {
+                                        rty
+                                    },
                                     Option::None => rty,
                                 }
                             }
+                            TyKind::Prim(_) => match TypeChecker::builtin_self_key(&st.kind) {
+                                Option::Some(k) => match self.assoc_ty_bindings.get(&(k, trait_ref.def, *assoc_def)) {
+                                    Option::Some(target) => self.normalize_proj(*target, limit - 1u32),
+                                    Option::None => rty,
+                                },
+                                Option::None => rty,
+                            },
                             TyKind::Param { index, .. } => {
                                 if let Option::Some(aname) = aname_opt {
                                     if *index == u32::MAX {
@@ -4223,6 +6806,22 @@ impl TypeChecker {
             return rty;
         };
         let ns = self.normalize_proj_mut(self_ty, next);
+        let mut template: Option<(TyId, Vec<GenericArgTy>)> = Option::None;
+        if let Option::Some(x) = self.arena.tys.get(ns) {
+            if let TyKind::Adt { def, args } = &x.kind {
+                if let Option::Some(t) = self.assoc_ty_bindings.get(&(*def, tr.def, assoc_def)) {
+                    let mut owned: Vec<GenericArgTy> = Vec::with_capacity(args.len());
+                    for i in 0usize..args.len() {
+                        owned.push(clone_generic_arg(&args[i], 16u32));
+                    }
+                    template = Option::Some((*t, owned));
+                }
+            }
+        }
+        if let Option::Some((t, args)) = template {
+            let inst = self.subst_ty(t, args.as_slice());
+            return self.normalize_proj_mut(inst, next);
+        }
         let aname_opt: Option<String> = match self.assoc_def_names.get(&assoc_def) {
             Option::Some(nm) => Option::Some(nm.clone()),
             Option::None => match self.assoc_def_names.get(&self.canon_def(assoc_def)) {
@@ -4296,6 +6895,94 @@ impl TypeChecker {
             self.alloc_ty(TyKind::AssocProj { self_ty: ns, trait_ref: tr, assoc_def })
         } else {
             rty
+        }
+    }
+
+    /// Whether `ty` is an associated type of a type not yet inferred.
+    fn open_proj(&self, ty: TyId, limit: u32) -> bool
+        decreases limit
+    {
+        if limit == 0u32 {
+            return false;
+        }
+        match self.arena.tys.get(self.resolve_ty(ty)) {
+            Option::Some(t) => match &t.kind {
+                TyKind::AssocProj { self_ty, .. } => match self.arena.tys.get(self.resolve_ty(*self_ty)) {
+                    Option::Some(s) => match &s.kind {
+                        TyKind::Infer(_) => true,
+                        _ => self.open_proj(*self_ty, limit - 1u32),
+                    },
+                    Option::None => false,
+                },
+                _ => false,
+            },
+            Option::None => false,
+        }
+    }
+
+    /// Matches the associated types `unify` deferred, under the equality bounds of the item that
+    /// deferred them, noting those that differ.
+    fn settle_projs(&mut self) with Alloc {
+        for round in 0u32..32u32 {
+            let pending = replace(&mut self.pending_projs, Vec::new());
+            let mut settled = false;
+            for i in 0usize..pending.len() {
+                let (a, b, span) = pending[i];
+                let na = self.normalize_proj_mut(a, 16u32);
+                let nb = self.normalize_proj_mut(b, 16u32);
+                if self.open_proj(na, 16u32) || self.open_proj(nb, 16u32) {
+                    self.pending_projs.push((a, b, span));
+                    continue;
+                }
+                settled = true;
+                if let Result::Err(_) = self.unify(na, nb, span) {
+                    self.proj_mismatches.push(span);
+                }
+            }
+            // Nothing else tells what the type is: take it to be the one the same associated type is
+            // of on the other side.
+            if !settled && !self.settle_alike() {
+                break;
+            }
+        }
+    }
+
+    /// Unifies the types of the first deferred pair that are of the same associated type.
+    fn settle_alike(&mut self) -> bool with Alloc {
+        for i in 0usize..self.pending_projs.len() {
+            let (a, b, span) = self.pending_projs[i];
+            let ra = self.normalize_proj_mut(a, 16u32);
+            let rb = self.normalize_proj_mut(b, 16u32);
+            let x = match self.arena.tys.get(ra) {
+                Option::Some(t) => match &t.kind { TyKind::AssocProj { self_ty, assoc_def, .. } => Option::Some((*self_ty, *assoc_def)), _ => Option::None },
+                Option::None => Option::None,
+            };
+            let y = match self.arena.tys.get(rb) {
+                Option::Some(t) => match &t.kind { TyKind::AssocProj { self_ty, assoc_def, .. } => Option::Some((*self_ty, *assoc_def)), _ => Option::None },
+                Option::None => Option::None,
+            };
+            let Option::Some((xs, xd)) = x else { continue; };
+            let Option::Some((ys, yd)) = y else { continue; };
+            if xd != yd && self.canon_def(xd) != self.canon_def(yd) {
+                continue;
+            }
+            if let Result::Err(_) = self.unify(xs, ys, span) {
+                self.proj_mismatches.push(span);
+                let _ = self.pending_projs.swap_remove(i);
+            }
+            return true;
+        }
+        false
+    }
+
+    /// Reports what deferred associated types left unmatched once everything is inferred.
+    fn report_projs(&mut self) with Diag + Alloc {
+        self.settle_projs();
+        for i in 0usize..self.proj_mismatches.len() {
+            emit_type_diag("type-mismatch", DiagSeverity::Error, "expression type does not match expected type", Option::Some(self.proj_mismatches[i]), Option::None);
+        }
+        for i in 0usize..self.pending_projs.len() {
+            emit_type_diag("type-mismatch", DiagSeverity::Error, "the type of this associated type is not determined: annotate the type it is of", Option::Some(self.pending_projs[i].2), Option::None);
         }
     }
 
@@ -4594,6 +7281,7 @@ impl TypeChecker {
                 EffectAtom::Div => out.push_unique(EffectAtom::Div),
                 EffectAtom::Trap => out.push_unique(EffectAtom::Trap),
                 EffectAtom::Infer(v) => out.push_unique(EffectAtom::Infer(*v)),
+                EffectAtom::Written(n) => out.push_unique(EffectAtom::Written(n.clone())),
             }
         }
         out
@@ -4624,19 +7312,23 @@ impl TypeChecker {
     ) -> (res: Result<(), UnifyErr>) with Alloc
         ensures match res { Result::Ok(()) => true, Result::Err(_) => true }
     {
-        self.unify_bounded(a, b, span, 64u32)
+        self.unify_bounded(a, b, false, span, 64u32)
     }
 
+    /// `seq`: an array and a slice of one element type unify, at any depth. Only for ghost code,
+    /// where both are sequences and no back end runs.
     fn unify_bounded(
         &mut self,
         a: TyId,
         b: TyId,
+        seq: bool,
         span: Span,
         limit: u32,
     ) -> Result<(), UnifyErr> with Alloc
         decreases limit
     {
         if limit == 0u32 {
+            self.depth_exceeded = Option::Some(span);
             return Result::Ok(());
         }
         let ra = self.normalize_proj_mut(a, 16u32);
@@ -4708,6 +7400,12 @@ impl TypeChecker {
         }
 
         if a_err || b_err {
+            return Result::Ok(());
+        }
+        // An associated type of a type not yet inferred matches once inference has named it: it
+        // names no type, so no other type, of the same associated type or not, tells which.
+        if (b_infer.is_none() && self.open_proj(ra, 16u32)) || (a_infer.is_none() && self.open_proj(rb, 16u32)) {
+            self.pending_projs.push((ra, rb, span));
             return Result::Ok(());
         }
         // HM type inference variable binding with occurs check & `Sized`/`Discard` enforcement.
@@ -4851,8 +7549,11 @@ impl TypeChecker {
                 }
                 (TyKind::Array { elem: e1, .. }, TyKind::Slice(e2))
                 | (TyKind::Slice(e2), TyKind::Array { elem: e1, .. }) => {
-                    // Unsized array-to-slice coercion (`&[T; N] -> &[T]`, `&mut [T; N] -> &mut [T]`).
-                    sub_pairs.push((*e1, *e2));
+                    if seq {
+                        sub_pairs.push((*e1, *e2));
+                    } else {
+                        early_err = Option::Some(UnifyErr::ArraySlice { expected: ra, found: rb });
+                    }
                 }
                 (TyKind::Tuple(ts1), TyKind::Tuple(ts2)) => {
                     if ts1.len() != ts2.len() {
@@ -4968,12 +7669,55 @@ impl TypeChecker {
             }
         }
         for i in 0usize..sub_pairs.len() {
-            match self.unify_bounded(sub_pairs[i].0, sub_pairs[i].1, span, limit - 1u32) {
+            match self.unify_bounded(sub_pairs[i].0, sub_pairs[i].1, seq, span, limit - 1u32) {
                 Result::Ok(()) => {}
                 Result::Err(e) => return Result::Err(e),
             }
         }
         Result::Ok(())
+    }
+
+    /// Marks the calls of other crates' functions that no trait bounds.
+    fn note_unbounded_calls(&self, ext_env: &WorkspaceTypeEnv, table: &mut TypeTable) with Alloc {
+        let mut calls: Vec<(ExprId, DefId)> = Vec::new();
+        table.resolved_method_defs.for_each(|eid, def| {
+            calls.push((*eid, *def));
+        });
+        table.callee_defs.for_each(|eid, def| {
+            calls.push((*eid, *def));
+        });
+        for i in 0usize..calls.len() {
+            if ext_env.unbounded_fns.contains_key(&calls[i].1) {
+                let _ = table.unbounded_calls.insert(calls[i].0, true);
+            }
+        }
+    }
+
+    /// Takes in what the destructors of other crates' types named here declare, through their
+    /// fields: `T::Drop` counts them wherever a value is dropped.
+    fn import_foreign_drop_rows(&mut self, ext_env: &WorkspaceTypeEnv) with Alloc {
+        let mut named: Vec<DefId> = Vec::new();
+        for idx in 0usize..self.arena.tys.len() {
+            let tid: TyId = Id::from_raw(u32::truncate(idx));
+            if let Option::Some(t) = self.arena.tys.get(tid) {
+                if let TyKind::Adt { def, .. } = &t.kind {
+                    named.push(*def);
+                }
+            }
+        }
+        for i in 0usize..named.len() {
+            let def = named[i];
+            if self.drop_impl_rows.contains_key(&def) {
+                continue;
+            }
+            let mut visited: Vec<DefId> = Vec::new();
+            let mut row = EffectRow::empty();
+            extern_drop_row(def, ext_env, &mut visited, &mut row, 32u32);
+            if row.atoms.len() > 0usize {
+                self.drop_impl_row_keys.push(def);
+                let _ = self.drop_impl_rows.insert(def, row);
+            }
+        }
     }
 
     /// Computes the structural drop effect row `T::Drop` for `ty`:
@@ -5395,45 +8139,523 @@ impl TypeChecker {
         }
     }
 
+    /// Reports each non-ghost literal that does not fit its machine type: codegen would keep its low
+    /// bits while the verifier keeps the written value. Runs after `finalize_int_vars`.
+    fn check_int_lit_ranges(&self) with Diag + Alloc {
+        for i in 0usize..self.int_lit_sites.len() {
+            let site = &self.int_lit_sites[i];
+            let Option::Some(PrimTy::Int(it)) = self.prim_of(site.ty) else {
+                continue;
+            };
+            let unsigned_max = 0xffff_ffff_ffff_ffffu64 >> (64u32 - it.bits());
+            let max = if !it.is_signed() {
+                unsigned_max
+            } else if site.negated {
+                (unsigned_max >> 1u32) + 1u64
+            } else {
+                unsigned_max >> 1u32
+            };
+            if site.value > max {
+                emit_type_diag(
+                    "int-lit-overflow",
+                    DiagSeverity::Error,
+                    "integer literal does not fit its type",
+                    Option::Some(site.span),
+                    Option::None,
+                );
+            }
+        }
+    }
+
+    /// Checks an `as` cast to `to` against the source type as currently known.
+    fn check_cast(&mut self, from_ty: TyId, to: PrimTy, is_ghost: bool, inner: ExprId, span: Span) with Diag + Alloc {
+        // Compiled code casts a reference's address, which contracts cannot describe.
+        if self.is_ref(from_ty) {
+            emit_type_diag(
+                "invalid-cast",
+                DiagSeverity::Error,
+                "cannot cast a reference; dereference it with `*`",
+                Option::Some(span),
+                Option::None,
+            );
+        }
+        let Option::Some(from) = self.prim_of(from_ty) else {
+            return;
+        };
+        match check_as_cast(from, to, is_ghost) {
+            CastCheck::Lossless => {}
+            CastCheck::GhostIntToNat => {
+                self.ghost_wf_notes.push(GhostWfNote { expr: inner, is_nat_nonneg: true, span });
+            }
+            CastCheck::Refused(CastFixit::NarrowOrTruncate) => {
+                emit_type_diag(
+                    "narrowing-cast",
+                    DiagSeverity::Error,
+                    "`as` only performs lossless casts",
+                    Option::Some(span),
+                    Option::Some("use `T::narrow(x)` or `T::truncate(x)`"),
+                );
+            }
+            CastCheck::Refused(CastFixit::CastSigned) => {
+                emit_type_diag(
+                    "sign-cast",
+                    DiagSeverity::Error,
+                    "`as` refuses same-width unsigned-to-signed casts",
+                    Option::Some(span),
+                    Option::Some("use `x.cast_signed()`"),
+                );
+            }
+            CastCheck::Refused(CastFixit::CastUnsigned) => {
+                emit_type_diag(
+                    "sign-cast",
+                    DiagSeverity::Error,
+                    "`as` refuses same-width signed-to-unsigned casts",
+                    Option::Some(span),
+                    Option::Some("use `x.cast_unsigned()`"),
+                );
+            }
+            CastCheck::Refused(CastFixit::Incompatible) => {
+                emit_type_diag(
+                    "invalid-cast",
+                    DiagSeverity::Error,
+                    "incompatible types in `as` cast",
+                    Option::Some(span),
+                    Option::None,
+                );
+            }
+        }
+    }
+
     // ---- Surface Type Lowering & Try Decomposition --------------------------------------------------
 
-    fn eval_const_expr(
+    fn record_array_len(&mut self, len_expr: ExprId, len: ConstVal) with Alloc {
+        if let ConstVal::U64(n) = len {
+            if !self.array_len_vals.contains_key(&len_expr) {
+                self.array_len_keys.push(len_expr);
+                let _ = self.array_len_vals.insert(len_expr, n);
+            }
+        }
+    }
+
+    /// Two variants may not share a discriminant: the C back end tags a variant with it, so they
+    /// would be one variant there. A value that cannot be read here cannot be compared.
+    fn check_discriminants(
         &self,
-        eid: ExprId,
+        variants: &Vec<VariantAst>,
         ast: &AstArena,
         res_map: &ResolveMap,
         const_param_map: &HashMap<DefId, u32>,
         ext_env: &WorkspaceTypeEnv,
-    ) -> ConstVal {
-        match ast.exprs.get(eid) {
-            Option::None => ConstVal::Error,
-            Option::Some(le) => match &le.kind {
-                ExprKind::Lit(LitAst::Int { neg: false, data }) => match data.value_u64 {
-                    Option::Some(v) => ConstVal::U64(v),
-                    Option::None => ConstVal::Unevaluated(eid),
-                },
-                ExprKind::Lit(LitAst::Int { neg: true, data }) => match data.value_u64 {
-                    Option::Some(v) => ConstVal::I64(0i64.wrapping_sub(v.cast_signed())),
-                    Option::None => ConstVal::Unevaluated(eid),
-                },
-                ExprKind::Lit(LitAst::Bool(b)) => ConstVal::Bool(*b),
-                ExprKind::Path(_) | ExprKind::QualPath(_) => match res_map.expr_res.get(&eid) {
-                    Option::Some(Resolution::Def(DefKind::GenericConstParam, did)) => {
-                        match const_param_map.get(did) {
-                            Option::Some(idx) => ConstVal::Param(*idx),
-                            Option::None => ConstVal::Param(did.index),
-                        }
+    ) with Diag + Alloc {
+        let mut seen: Vec<u64> = Vec::with_capacity(variants.len());
+        let mut next: u64 = 0u64;
+        for vi in 0usize..variants.len() {
+            let span = match variants[vi].name {
+                DeclIdent::Ident(sp) => Option::Some(sp),
+                DeclIdent::Splice(_) => Option::None,
+            };
+            let mut value = next;
+            if let Option::Some(e) = variants[vi].discr {
+                let mut operand = e;
+                let mut negated = false;
+                if let Option::Some(x) = ast.exprs.get(e) {
+                    if let ExprKind::Unary { op: UnOp::Neg, operand: inner } = &x.kind {
+                        operand = *inner;
+                        negated = true;
                     }
-                    Option::Some(Resolution::Def(DefKind::Const, did)) => {
-                        match self.lookup_const_val(*did, ext_env) {
-                            Option::Some(cv) => cv,
-                            Option::None => ConstVal::Unevaluated(eid),
-                        }
+                }
+                match self.eval_const_expr(operand, Option::Some(IntTy::I64), ast, res_map, const_param_map, ext_env) {
+                    ConstVal::U64(v) => { value = if negated { 0u64.wrapping_sub(v) } else { v }; }
+                    ConstVal::I64(v) => { value = v.cast_unsigned(); }
+                    _ => {
+                        emit_type_diag("enum-discriminant", DiagSeverity::Error, "the value of this enum discriminant cannot be read here; write it as a literal", span, Option::None);
+                        return;
                     }
-                    _ => ConstVal::Unevaluated(eid),
+                }
+            }
+            next = value.wrapping_add(1u64);
+            for j in 0usize..seen.len() {
+                if seen[j] == value {
+                    emit_type_diag("enum-discriminant", DiagSeverity::Error, "two variants of this enum have the same discriminant", span, Option::None);
+                    return;
+                }
+            }
+            seen.push(value);
+        }
+    }
+
+    /// The value of the constant expression `eid`, each operation done at its operands' width, as
+    /// the machine does it. `want` is the integer type the context gives it.
+    fn eval_const_expr(
+        &self,
+        eid: ExprId,
+        want: Option<IntTy>,
+        ast: &AstArena,
+        res_map: &ResolveMap,
+        const_param_map: &HashMap<DefId, u32>,
+        ext_env: &WorkspaceTypeEnv,
+    ) -> ConstVal with Alloc {
+        let Option::Some(x) = ast.exprs.get(eid) else {
+            return ConstVal::Error;
+        };
+        // A literal keeps its written value, which the range checks read.
+        if let ExprKind::Lit(LitAst::Int { neg, data }) = &x.kind {
+            return match data.value_u64 {
+                Option::Some(v) => if *neg {
+                    ConstVal::I64(0i64.wrapping_sub(v.cast_signed()))
+                } else {
+                    ConstVal::U64(v)
                 },
-                _ => ConstVal::Unevaluated(eid),
+                Option::None => ConstVal::Unevaluated(eid),
+            };
+        }
+        match self.const_eval(eid, want, ast, res_map, const_param_map, ext_env, 64u32) {
+            ConstEv::Int { bits, w: _, signed } => if signed && (bits >> 63u32) != 0u64 {
+                ConstVal::I64(bits.cast_signed())
+            } else {
+                ConstVal::U64(bits)
             },
+            ConstEv::Bool(b) => ConstVal::Bool(b),
+            ConstEv::Param(i) => ConstVal::Param(i),
+            ConstEv::Unknown | ConstEv::Trap(_) => ConstVal::Unevaluated(eid),
+        }
+    }
+
+    fn const_eval(
+        &self,
+        e: ExprId,
+        want: Option<IntTy>,
+        ast: &AstArena,
+        res_map: &ResolveMap,
+        const_param_map: &HashMap<DefId, u32>,
+        ext_env: &WorkspaceTypeEnv,
+        fuel: u32,
+    ) -> ConstEv with Alloc
+        decreases fuel
+    {
+        if fuel == 0u32 {
+            return ConstEv::Unknown;
+        }
+        let next = fuel - 1u32;
+        let Option::Some(x) = ast.exprs.get(e) else {
+            return ConstEv::Unknown;
+        };
+        match &x.kind {
+            ExprKind::Lit(LitAst::Int { neg, data }) => {
+                let it = match int_suffix_to_ty(data.suffix) {
+                    Option::Some(t) => Option::Some(t),
+                    Option::None => want,
+                };
+                TypeChecker::const_lit(it, *neg, data.value_u64)
+            }
+            ExprKind::Lit(LitAst::Bool(b)) => ConstEv::Bool(*b),
+            ExprKind::Lit(LitAst::Char(c)) => ConstEv::Int { bits: (*c) as u64, w: 32u32, signed: false },
+            ExprKind::Lit(LitAst::Byte(b)) => ConstEv::Int { bits: (*b) as u64, w: 8u32, signed: false },
+            ExprKind::Path(_) | ExprKind::QualPath(_) => match res_map.expr_res.get(&e) {
+                Option::Some(Resolution::Def(DefKind::GenericConstParam, did)) => {
+                    match const_param_map.get(did) {
+                        Option::Some(idx) => ConstEv::Param(*idx),
+                        Option::None => ConstEv::Param(did.index),
+                    }
+                }
+                Option::Some(Resolution::Def(DefKind::Const | DefKind::AssocConst, did)) => {
+                    match self.lookup_const_val(*did, ext_env) {
+                        Option::Some(ConstVal::U64(v)) => self.const_word(v, false, *did, ext_env),
+                        Option::Some(ConstVal::I64(v)) => self.const_word(v.cast_unsigned(), true, *did, ext_env),
+                        Option::Some(ConstVal::Bool(b)) => ConstEv::Bool(b),
+                        Option::Some(ConstVal::Param(i)) => ConstEv::Param(i),
+                        _ => self.const_prim_item(e, ast),
+                    }
+                }
+                _ => self.const_prim_item(e, ast),
+            },
+            ExprKind::Unary { op, operand } => {
+                // `-128i8` is one value: `128i8` alone does not fit.
+                if let UnOp::Neg = op {
+                    if let Option::Some(inner) = ast.exprs.get(*operand) {
+                        if let ExprKind::Lit(LitAst::Int { neg: false, data }) = &inner.kind {
+                            let it = match int_suffix_to_ty(data.suffix) {
+                                Option::Some(t) => Option::Some(t),
+                                Option::None => want,
+                            };
+                            if let Option::Some(t) = it {
+                                if !t.is_signed() && !int_value_fits(t, true, data.value_u64) {
+                                    return ConstEv::Trap(e);
+                                }
+                            }
+                            return TypeChecker::const_lit(it, true, data.value_u64);
+                        }
+                    }
+                }
+                let v = self.const_eval(*operand, want, ast, res_map, const_param_map, ext_env, next);
+                match (op, v) {
+                    (UnOp::Neg, ConstEv::Int { bits, w, signed }) => match int_neg(bits, w, signed) {
+                        Option::Some(r) => ConstEv::Int { bits: r, w, signed },
+                        Option::None => if w == 0u32 { ConstEv::Unknown } else { ConstEv::Trap(e) },
+                    },
+                    (UnOp::Not, ConstEv::Int { bits, w, signed }) => if w == 0u32 {
+                        ConstEv::Unknown
+                    } else {
+                        ConstEv::Int { bits: int_not(bits, w, signed), w, signed }
+                    },
+                    (UnOp::Not, ConstEv::Bool(b)) => ConstEv::Bool(!b),
+                    (_, ConstEv::Trap(at)) => ConstEv::Trap(at),
+                    _ => ConstEv::Unknown,
+                }
+            }
+            ExprKind::Binary { op, lhs, rhs } => {
+                if let BinOp::And | BinOp::Or = op {
+                    let decides = match op { BinOp::Or => true, _ => false };
+                    return match self.const_eval(*lhs, Option::None, ast, res_map, const_param_map, ext_env, next) {
+                        ConstEv::Bool(v) => if v == decides {
+                            ConstEv::Bool(v)
+                        } else {
+                            self.const_eval(*rhs, Option::None, ast, res_map, const_param_map, ext_env, next)
+                        },
+                        ConstEv::Trap(at) => ConstEv::Trap(at),
+                        _ => ConstEv::Unknown,
+                    };
+                }
+                let (lt, rt) = self.const_operand_tys(e, *op, *lhs, *rhs, want, ast, res_map, ext_env);
+                let a = self.const_eval(*lhs, lt, ast, res_map, const_param_map, ext_env, next);
+                if let ConstEv::Trap(at) = a {
+                    return ConstEv::Trap(at);
+                }
+                let b = self.const_eval(*rhs, rt, ast, res_map, const_param_map, ext_env, next);
+                if let ConstEv::Trap(at) = b {
+                    return ConstEv::Trap(at);
+                }
+                TypeChecker::const_apply(e, *op, a, b)
+            }
+            ExprKind::Cast { expr, .. } => {
+                let Option::Some(Resolution::PrimTy(p)) = res_map.expr_res.get(&e) else {
+                    return ConstEv::Unknown;
+                };
+                let Option::Some(PrimTy::Int(to)) = prim_ty_name_to_prim(*p) else {
+                    return ConstEv::Unknown;
+                };
+                let from = self.const_int_ty(*expr, Option::None, ast, res_map, ext_env, 32u32);
+                // `as` is lossless, so the value is the source's.
+                match self.const_eval(*expr, from, ast, res_map, const_param_map, ext_env, next) {
+                    ConstEv::Int { bits, .. } => ConstEv::Int {
+                        bits: int_canon(bits, to.bits(), to.is_signed()),
+                        w: to.bits(),
+                        signed: to.is_signed(),
+                    },
+                    ConstEv::Bool(b) => ConstEv::Int { bits: if b { 1u64 } else { 0u64 }, w: to.bits(), signed: to.is_signed() },
+                    ConstEv::Trap(at) => ConstEv::Trap(at),
+                    _ => ConstEv::Unknown,
+                }
+            }
+            ExprKind::Block(bid) => match ast.blocks.get(*bid) {
+                Option::Some(blk) => match blk.tail {
+                    Option::Some(t) => if blk.stmts.len() == 0u32 {
+                        self.const_eval(t, want, ast, res_map, const_param_map, ext_env, next)
+                    } else {
+                        ConstEv::Unknown
+                    },
+                    Option::None => ConstEv::Unknown,
+                },
+                Option::None => ConstEv::Unknown,
+            },
+            ExprKind::Labeled { body, .. } => self.const_eval(*body, want, ast, res_map, const_param_map, ext_env, next),
+            ExprKind::Call { callee, args } => {
+                if args.len() != 1usize {
+                    return ConstEv::Unknown;
+                }
+                let Option::Some((to, name)) = self.const_prim_path(*callee, ast) else {
+                    return ConstEv::Unknown;
+                };
+                let truncates = name.as_str() == "truncate";
+                if !(truncates || name.as_str() == "narrow" || name.as_str() == "widen")
+                    || self.name_index.any_owner.contains_key(&name)
+                {
+                    return ConstEv::Unknown;
+                }
+                let arg = args[0usize].expr;
+                let from = self.const_int_ty(arg, Option::None, ast, res_map, ext_env, 32u32);
+                let (bits, signed) = match self.const_eval(arg, from, ast, res_map, const_param_map, ext_env, next) {
+                    ConstEv::Int { bits, w, signed } => if w == 0u32 { return ConstEv::Unknown; } else { (bits, signed) },
+                    ConstEv::Bool(b) => (if b { 1u64 } else { 0u64 }, false),
+                    ConstEv::Trap(at) => return ConstEv::Trap(at),
+                    _ => return ConstEv::Unknown,
+                };
+                if truncates || int_fits(bits, signed, to.bits(), to.is_signed()) {
+                    ConstEv::Int { bits: int_canon(bits, to.bits(), to.is_signed()), w: to.bits(), signed: to.is_signed() }
+                } else {
+                    ConstEv::Trap(e)
+                }
+            }
+            ExprKind::MethodCall { receiver, method, args, .. } => {
+                let name = self.span_ident(*method);
+                let Option::Some(takes) = int_method_takes_arg(name.as_str()) else {
+                    return ConstEv::Unknown;
+                };
+                if args.len() != (if takes { 1usize } else { 0usize }) || self.name_index.any_owner.contains_key(&name) {
+                    return ConstEv::Unknown;
+                }
+                let sign_cast = name.as_str() == "cast_signed" || name.as_str() == "cast_unsigned";
+                let outer = if sign_cast { Option::None } else { want };
+                let rty = self.const_int_ty(*receiver, outer, ast, res_map, ext_env, 32u32);
+                let (a, w, signed) = match self.const_eval(*receiver, rty, ast, res_map, const_param_map, ext_env, next) {
+                    ConstEv::Int { bits, w, signed } => (bits, w, signed),
+                    ConstEv::Trap(at) => return ConstEv::Trap(at),
+                    _ => return ConstEv::Unknown,
+                };
+                let mut b = 0u64;
+                if takes {
+                    let at = if name.as_str() == "wrapping_shl" || name.as_str() == "wrapping_shr" {
+                        Option::Some(IntTy::U32)
+                    } else {
+                        rty
+                    };
+                    b = match self.const_eval(args[0usize].expr, at, ast, res_map, const_param_map, ext_env, next) {
+                        ConstEv::Int { bits, .. } => bits,
+                        ConstEv::Trap(t) => return ConstEv::Trap(t),
+                        _ => return ConstEv::Unknown,
+                    };
+                }
+                if w == 0u32 {
+                    return ConstEv::Unknown;
+                }
+                match int_method(name.as_str(), a, b, w, signed) {
+                    Option::Some((bits, s)) => ConstEv::Int { bits, w, signed: s },
+                    Option::None => ConstEv::Trap(e),
+                }
+            }
+            _ => ConstEv::Unknown,
+        }
+    }
+
+    /// The literal `value`, negated when `neg`, of type `it`; the range checks report one that
+    /// does not fit.
+    fn const_lit(it: Option<IntTy>, neg: bool, value: Option<u64>) -> ConstEv {
+        let Option::Some(t) = it else {
+            return ConstEv::Unknown;
+        };
+        let Option::Some(v) = value else {
+            return ConstEv::Unknown;
+        };
+        if !int_value_fits(t, neg, value) {
+            return ConstEv::Unknown;
+        }
+        let bits = if neg { 0u64.wrapping_sub(v) } else { v };
+        ConstEv::Int { bits: int_canon(bits, t.bits(), t.is_signed()), w: t.bits(), signed: t.is_signed() }
+    }
+
+    /// `a op b`, a `Trap` at `e` where the machine traps.
+    fn const_apply(e: ExprId, op: BinOp, a: ConstEv, b: ConstEv) -> ConstEv {
+        let (compares, shifts) = match op {
+            BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem | BinOp::BitAnd | BinOp::BitOr
+            | BinOp::BitXor => (false, false),
+            BinOp::Shl | BinOp::Shr => (false, true),
+            BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => (true, false),
+            _ => return ConstEv::Unknown,
+        };
+        match (a, b) {
+            (ConstEv::Int { bits: x, w: wx, signed: sx }, ConstEv::Int { bits: y, w: wy, signed: sy }) => {
+                // A value of unknown width (an untyped constant) takes its partner's.
+                let (w, signed) = if wx != 0u32 || shifts { (wx, sx) } else { (wy, sy) };
+                if w == 0u32 {
+                    return ConstEv::Unknown;
+                }
+                match int_binop(op, x, y, w, signed) {
+                    Option::Some(r) => if compares {
+                        ConstEv::Bool(r != 0u64)
+                    } else {
+                        ConstEv::Int { bits: r, w, signed }
+                    },
+                    Option::None => ConstEv::Trap(e),
+                }
+            }
+            (ConstEv::Bool(x), ConstEv::Bool(y)) => match op {
+                BinOp::Eq => ConstEv::Bool(x == y),
+                BinOp::Ne => ConstEv::Bool(x != y),
+                BinOp::BitAnd => ConstEv::Bool(x && y),
+                BinOp::BitOr => ConstEv::Bool(x || y),
+                BinOp::BitXor => ConstEv::Bool(x != y),
+                _ => ConstEv::Unknown,
+            },
+            _ => ConstEv::Unknown,
+        }
+    }
+
+    /// The value `v` of the constant `did`, at its declared width.
+    fn const_word(&self, v: u64, negative: bool, did: DefId, ext_env: &WorkspaceTypeEnv) -> ConstEv {
+        match self.const_path_int_ty(did, ext_env) {
+            Option::Some(it) => ConstEv::Int { bits: int_canon(v, it.bits(), it.is_signed()), w: it.bits(), signed: it.is_signed() },
+            Option::None => ConstEv::Int { bits: v, w: 0u32, signed: negative },
+        }
+    }
+
+    /// The integer type the constant `did` is declared with.
+    fn const_path_int_ty(&self, did: DefId, ext_env: &WorkspaceTypeEnv) -> Option<IntTy> {
+        if let Option::Some(t) = self.const_tys.get(&did) {
+            return self.exec_int_ty(*t);
+        }
+        if let Option::Some(it) = self.const_prim_tys.get(&did) {
+            return Option::Some(*it);
+        }
+        let cd = ext_env.canonical_def(did);
+        let ext_ty = match ext_env.const_tys.get(&cd) {
+            Option::Some(t) => Option::Some(*t),
+            Option::None => match ext_env.const_tys.get(&did) {
+                Option::Some(t) => Option::Some(*t),
+                Option::None => Option::None,
+            },
+        };
+        let Option::Some(t) = ext_ty else {
+            return Option::None;
+        };
+        match ext_env.arena.tys.get(t) {
+            Option::Some(ty) => match &ty.kind {
+                TyKind::Prim(PrimTy::Int(it)) => Option::Some(*it),
+                _ => Option::None,
+            },
+            Option::None => Option::None,
+        }
+    }
+
+    /// `T::name` for a primitive integer `T`.
+    fn const_prim_path(&self, e: ExprId, ast: &AstArena) -> Option<(IntTy, String)> with Alloc {
+        let Option::Some(x) = ast.exprs.get(e) else {
+            return Option::None;
+        };
+        let ExprKind::Path(tp) = &x.kind else {
+            return Option::None;
+        };
+        if tp.segs.len() != 2usize {
+            return Option::None;
+        }
+        let PathSegKind::Ident(owner) = tp.segs[0usize].kind else {
+            return Option::None;
+        };
+        let PathSegKind::Ident(member) = tp.segs[1usize].kind else {
+            return Option::None;
+        };
+        match TypeChecker::prim_by_name(self.span_ident(owner).as_str()) {
+            Option::Some(PrimTy::Int(it)) => Option::Some((it, self.span_ident(member))),
+            _ => Option::None,
+        }
+    }
+
+    /// `T::MIN`, `T::MAX` and `T::BITS` of a primitive, which a single file reads without `lang`.
+    fn const_prim_item(&self, e: ExprId, ast: &AstArena) -> ConstEv with Alloc {
+        let Option::Some((it, name)) = self.const_prim_path(e, ast) else {
+            return ConstEv::Unknown;
+        };
+        let w = it.bits();
+        let signed = it.is_signed();
+        if name.as_str() == "BITS" {
+            ConstEv::Int { bits: w as u64, w: 32u32, signed: false }
+        } else if name.as_str() == "MAX" {
+            let bits = if signed { u64::MAX >> (65u32 - w) } else { u64::MAX >> (64u32 - w) };
+            ConstEv::Int { bits, w, signed }
+        } else if name.as_str() == "MIN" {
+            let bits = if signed { int_canon(1u64 << (w - 1u32), w, true) } else { 0u64 };
+            ConstEv::Int { bits, w, signed }
+        } else {
+            ConstEv::Unknown
         }
     }
 
@@ -5450,6 +8672,9 @@ impl TypeChecker {
         decreases limit
     {
         if limit == 0u32 {
+            if let Option::Some(t) = ast.types.get(tid) {
+                self.depth_exceeded = Option::Some(t.span);
+            }
             return self.alloc_ty(TyKind::Error);
         }
         match ast.types.get(tid) {
@@ -5462,7 +8687,7 @@ impl TypeChecker {
                     let inn = self.lower_type(*inner, ast, res_map, param_index_map, const_param_map, ext_env, limit - 1u32);
                     self.alloc_ty(TyKind::Ref {
                         is_mut: *is_mut,
-                        is_static: label.is_some(),
+                        is_static: res_map.static_refs.contains_key(&tid),
                         fallback_lifetime: Option::None,
                         inner: inn,
                     })
@@ -5477,7 +8702,8 @@ impl TypeChecker {
                 }
                 TypeKind::Array(elem, len_expr) => {
                     let el = self.lower_type(*elem, ast, res_map, param_index_map, const_param_map, ext_env, limit - 1u32);
-                    let len = self.eval_const_expr(*len_expr, ast, res_map, const_param_map, ext_env);
+                    let len = self.eval_const_expr(*len_expr, Option::Some(IntTy::Usize), ast, res_map, const_param_map, ext_env);
+                    self.record_array_len(*len_expr, len);
                     self.alloc_ty(TyKind::Array { elem: el, len })
                 }
                 TypeKind::Tuple(ts) => {
@@ -5501,9 +8727,17 @@ impl TypeChecker {
                 }),
                 TypeKind::QualPath(qp) => {
                     let st = self.lower_type(qp.self_ty, ast, res_map, param_index_map, const_param_map, ext_env, limit - 1u32);
-                    match res_map.type_res.get(&tid) {
-                        Option::Some(Resolution::Def(DefKind::AssocType, assoc_def)) => {
-                            let cad = ext_env.canonical_def(*assoc_def);
+                    let named = match res_map.type_res.get(&tid) {
+                        Option::Some(Resolution::Def(DefKind::AssocType, assoc_def)) => Option::Some(ext_env.canonical_def(*assoc_def)),
+                        _ => Option::None,
+                    };
+                    // The resolver does not know the members of another crate's trait.
+                    let (named, unknown) = match named {
+                        Option::Some(d) => (Option::Some(d), false),
+                        Option::None => self.qual_assoc(qp, st, ext_env),
+                    };
+                    match named {
+                        Option::Some(cad) => {
                             let proj = self.alloc_ty(TyKind::AssocProj {
                                 self_ty: st,
                                 trait_ref: TraitRef { def: cad, args: Vec::new() },
@@ -5511,7 +8745,12 @@ impl TypeChecker {
                             });
                             self.normalize_proj_mut(proj, 16u32)
                         }
-                        _ => self.alloc_ty(TyKind::Error),
+                        Option::None => {
+                            if !unknown {
+                                self.unnamed_tys.push((t.span, false));
+                            }
+                            self.alloc_ty(TyKind::Error)
+                        }
                     }
                 }
                 TypeKind::Path { path, index_expr } => {
@@ -5543,15 +8782,11 @@ impl TypeChecker {
                                                         }
                                                     }
                                                     _ => {
-                                                        let lt = self.lower_type(
-                                                            ts[0usize],
-                                                            ast,
-                                                            res_map,
-                                                            param_index_map,
-                                                            const_param_map,
-                                                            ext_env,
-                                                            limit - 1u32,
-                                                        );
+                                                        let lt = if self.is_non_type_path(ts[0usize], ast, res_map, ext_env) {
+                                                            self.alloc_ty(TyKind::Error)
+                                                        } else {
+                                                            self.lower_type(ts[0usize], ast, res_map, param_index_map, const_param_map, ext_env, limit - 1u32)
+                                                        };
                                                         args.push(GenericArgTy::Type(lt));
                                                     }
                                                 }
@@ -5668,11 +8903,155 @@ impl TypeChecker {
                             }
                             self.alloc_ty(TyKind::Adt { def: cd, args })
                         }
-                        _ => self.alloc_ty(TyKind::Error),
+                        _ => self.lower_unnamed_path(path, t.span, ext_env),
                     }
                 }
             },
         }
+    }
+
+    /// `S::X` for a type parameter `S` whose bound declares the associated type `X`, which the
+    /// resolver leaves unnamed.
+    fn param_proj(&mut self, tid: TypeId, ast: &AstArena, span: Span, wheres: &Vec<(TyId, String)>, ext_env: &WorkspaceTypeEnv) -> Option<TyId> with Alloc {
+        let node = ast.types.get(tid)?;
+        let TypeKind::Path { path, .. } = &node.kind else { return Option::None; };
+        if path.segs.len() != 2usize { return Option::None; }
+        let PathSegKind::Ident(sp0) = path.segs[0usize].kind else { return Option::None; };
+        let PathSegKind::Ident(sp1) = path.segs[1usize].kind else { return Option::None; };
+        let head = self.span_ident(sp0);
+        let aname = self.span_ident(sp1);
+        let k = self.innermost_generic(head.as_str())?;
+        let mut traits: Vec<String> = Vec::new();
+        if let Option::Some(ns) = self.current_param_trait_names.get(&k) {
+            for i in 0usize..ns.len() { traits.push(ns[i].clone()); }
+        }
+        for i in 0usize..wheres.len() {
+            let on_k = match self.arena.tys.get(wheres[i].0) {
+                Option::Some(x) => match &x.kind { TyKind::Param { index, .. } => *index == k, _ => false },
+                Option::None => false,
+            };
+            if on_k { traits.push(wheres[i].1.clone()); }
+        }
+        for i in 0usize..traits.len() {
+            let skey = (traits[i].clone(), aname.clone());
+            let ad = match self.trait_name_assoc.get(&skey) {
+                Option::Some(d) => Option::Some(*d),
+                Option::None => match ext_env.trait_name_assoc.get(&skey) {
+                    Option::Some(d) => Option::Some(*d),
+                    Option::None => Option::None,
+                },
+            };
+            if let Option::Some(ad) = ad {
+                let pty = self.alloc_ty(TyKind::Param { index: k, span });
+                return Option::Some(self.alloc_ty(TyKind::AssocProj { self_ty: pty, trait_ref: TraitRef { def: ad, args: Vec::new() }, assoc_def: ad }));
+            }
+        }
+        Option::None
+    }
+
+    /// `S::X`, behind references or not, as a projection of the parameter `S`.
+    fn ref_proj(&mut self, tid: TypeId, ast: &AstArena, res_map: &ResolveMap, wheres: &Vec<(TyId, String)>, ext_env: &WorkspaceTypeEnv, limit: u32) -> Option<TyId> with Alloc
+        decreases limit
+    {
+        if limit == 0u32 { return Option::None; }
+        let node = ast.types.get(tid)?;
+        match &node.kind {
+            TypeKind::Ref { is_mut, inner, .. } => {
+                let t = self.ref_proj(*inner, ast, res_map, wheres, ext_env, limit - 1u32)?;
+                Option::Some(self.alloc_ty(TyKind::Ref { is_mut: *is_mut, is_static: false, fallback_lifetime: Option::None, inner: t }))
+            }
+            TypeKind::Path { .. } => match res_map.type_res.get(&tid) {
+                Option::None | Option::Some(Resolution::Err) => self.param_proj(tid, ast, node.span, wheres, ext_env),
+                _ => Option::None,
+            },
+            _ => Option::None,
+        }
+    }
+
+    /// Notes the parameters and return of `def` written `S::X` for a type parameter `S`. The
+    /// signature types them as an error, which accepts anything, so a call that fixes `S` to a type
+    /// whose `impl` gives `X` checks them against that.
+    fn note_proj_sig(&mut self, def: DefId, f: &FnItem, wheres: &Vec<(TyId, String)>, ast: &AstArena, res_map: &ResolveMap, ext_env: &WorkspaceTypeEnv, table: &mut TypeTable) with Alloc {
+        let mut note = self.empty_note(def);
+        let mut any = false;
+        for i in 0usize..f.params.params.len() {
+            let t = match self.ref_proj(f.params.params[i].ty, ast, res_map, wheres, ext_env, 16u32) {
+                Option::Some(t) => { any = true; t }
+                Option::None => self.alloc_ty(TyKind::Error),
+            };
+            note.param_tys.push(t);
+        }
+        let ret = match &f.tail.ret {
+            Option::Some(RetTypeAst::Unnamed(tid)) => self.ref_proj(*tid, ast, res_map, wheres, ext_env, 16u32),
+            _ => Option::None,
+        };
+        note.exec_ret_ty = match ret {
+            Option::Some(t) => { any = true; t }
+            Option::None => self.alloc_ty(TyKind::Error),
+        };
+        if any { TypeChecker::put_trait_note(def, String::from_str("#projsig"), note, table); }
+    }
+
+    /// The type a noted `S::X` stands for where `subst` gives `S` a type whose `impl` says.
+    fn noted_proj(&mut self, t: TyId, subst: &HashMap<u32, TyId>, limit: u32) -> Option<TyId> with Alloc
+        decreases limit
+    {
+        if limit == 0u32 { return Option::None; }
+        let mut reference: Option<(bool, TyId)> = Option::None;
+        match self.arena.tys.get(t) {
+            Option::Some(x) => match &x.kind {
+                TyKind::Ref { is_mut, inner, .. } => reference = Option::Some((*is_mut, *inner)),
+                TyKind::AssocProj { .. } => {}
+                _ => return Option::None,
+            },
+            Option::None => return Option::None,
+        }
+        if let Option::Some((is_mut, inner)) = reference {
+            let n = self.noted_proj(inner, subst, limit - 1u32)?;
+            return Option::Some(self.alloc_ty(TyKind::Ref { is_mut, is_static: false, fallback_lifetime: Option::None, inner: n }));
+        }
+        let mut s: HashMap<u32, TyId> = HashMap::new();
+        subst.for_each(|k, v| { let _ = s.insert(*k, *v); });
+        let mut consts: HashMap<u32, ConstVal> = HashMap::new();
+        let inst = self.instantiate_ty(t, &mut s, &mut consts, 32u32);
+        let n = self.normalize_proj_mut(inst, 16u32);
+        match self.arena.tys.get(n) {
+            Option::Some(x) => match &x.kind { TyKind::AssocProj { .. } => Option::None, _ => Option::Some(n) },
+            Option::None => Option::None,
+        }
+    }
+
+    /// Checks a call's arguments against the parameters of `def` written `S::X`, and gives its
+    /// return type written so.
+    fn check_proj_sig(&mut self, def: DefId, args: &Vec<TyId>, spans: &Vec<Span>, subst: &HashMap<u32, TyId>, ext_env: &WorkspaceTypeEnv, table: &TypeTable) -> Option<TyId> with Diag + Alloc {
+        let k = (def, String::from_str("#projsig"));
+        let ck = (ext_env.canonical_def(def), String::from_str("#projsig"));
+        let (note, foreign) = match table.trait_methods.get(&k) {
+            Option::Some(n) => (n, false),
+            Option::None => match ext_env.trait_methods.get(&ck) {
+                Option::Some(n) => (n, true),
+                Option::None => return Option::None,
+            },
+        };
+        let mut params = copy_tys(&note.param_tys);
+        let mut ret = note.exec_ret_ty;
+        if foreign {
+            for i in 0usize..params.len() { params[i] = self.import_ext_ty(params[i], ext_env); }
+            ret = self.import_ext_ty(ret, ext_env);
+        }
+        for i in 0usize..params.len() {
+            if i >= args.len() || i >= spans.len() { break; }
+            let Option::Some(want) = self.noted_proj(params[i], subst, 16u32) else { continue; };
+            let res = match self.array_ref_as_slice_ref(args[i], want) {
+                Option::Some((array_elem, slice_elem)) => self.unify(slice_elem, array_elem, spans[i]),
+                Option::None => self.unify(want, args[i], spans[i]),
+            };
+            match res {
+                Result::Ok(()) => {}
+                Result::Err(_) => emit_type_diag("type-mismatch", DiagSeverity::Error, "expression type does not match the associated type of the parameter's `impl`", Option::Some(spans[i]), Option::None),
+            }
+        }
+        self.noted_proj(ret, subst, 16u32)
     }
 
     /// Lowers a type inside a trait-bound associated-type equality (`Item = &T`, `Item = Self::Item`)
@@ -5725,7 +9104,7 @@ impl TypeChecker {
                     )?;
                     Option::Some(self.alloc_ty(TyKind::Ref {
                         is_mut: *is_mut,
-                        is_static: label.is_some(),
+                        is_static: res_map.static_refs.contains_key(&tid),
                         fallback_lifetime: Option::None,
                         inner: inn,
                     }))
@@ -5927,6 +9306,58 @@ impl TypeChecker {
         }
     }
 
+    /// Whether `seg`, before the last segment of a path, is a module and not a type: by name, as
+    /// modules are in lower case.
+    fn seg_names_module(&self, seg: &GenericPathSeg) -> bool with Alloc {
+        if let PathSegKind::SelfUpper(_) = seg.kind {
+            return false;
+        }
+        let PathSegKind::Ident(isp) = seg.kind else { return true; };
+        let n = self.span_ident(isp);
+        let b = n.as_bytes();
+        if b.len() == 0usize || b[0usize] < b'a' || b[0usize] > b'z' {
+            return false;
+        }
+        let w = n.as_str();
+        !(w == "u8" || w == "u16" || w == "u32" || w == "u64" || w == "usize" || w == "i8" || w == "i16"
+            || w == "i32" || w == "i64" || w == "isize" || w == "bool" || w == "char" || w == "str")
+    }
+
+    /// The type a turbofish argument writes, where it writes a type: not a constant or an effect.
+    /// `pk` is the kind of the parameter it names, where known.
+    fn turbofish_type(
+        &mut self,
+        arg: &GenericArgAst,
+        pk: Option<u8>,
+        ast: &AstArena,
+        res_map: &ResolveMap,
+        param_index_map: &HashMap<DefId, u32>,
+        const_param_map: &HashMap<DefId, u32>,
+        ext_env: &WorkspaceTypeEnv,
+    ) -> Option<TyId> with Alloc {
+        if pk.is_some() && pk != Option::Some(0u8) { return Option::None; }
+        let GenericArgAst::TypeOrRow(its, _) = arg else { return Option::None; };
+        if its.len() != 1usize { return Option::None; }
+        if pk.is_none() {
+            match res_map.type_res.get(&its[0usize]) {
+                Option::Some(Resolution::Def(
+                    DefKind::GenericConstParam
+                    | DefKind::Const
+                    | DefKind::GenericEffectParam
+                    | DefKind::Effect
+                    | DefKind::EffectAlias,
+                    _,
+                ))
+                | Option::Some(Resolution::BuiltinEffect(_)) => return Option::None,
+                _ => {}
+            }
+            if self.is_non_type_path(its[0usize], ast, res_map, ext_env) {
+                return Option::Some(self.alloc_ty(TyKind::Error));
+            }
+        }
+        Option::Some(self.lower_type(its[0usize], ast, res_map, param_index_map, const_param_map, ext_env, 32u32))
+    }
+
     fn lookup_fn_param_kinds(&self, def: DefId, ext_env: &WorkspaceTypeEnv) -> Option<Vec<u8>> with Alloc {
         let src_opt: Option<&Vec<u8>> = if let Option::Some(ks) = self.fn_param_kinds.get(&def) {
             Option::Some(ks)
@@ -5959,6 +9390,4140 @@ impl TypeChecker {
         }
     }
 
+    /// The start of the mark for parameter `j`: `%`, `j` `+`s and `:`.
+    fn absorb_mark(j: usize) -> String with Alloc {
+        let mut mark = String::from_str("%");
+        for _ in 0usize..j {
+            mark.push('+');
+        }
+        mark.push(':');
+        mark
+    }
+
+    /// Records, for a callee row with marks, that the closure passed as argument `j` has its
+    /// effect handled.
+    fn note_absorbed_args(&self, table: &mut TypeTable, row: &EffectRow, args: &Vec<ArgAst>, ast: &AstArena) with Alloc {
+        for i in 0usize..row.atoms.len() {
+            let EffectAtom::Written(n) = &row.atoms[i] else { continue; };
+            let w = n.as_str();
+            if !w.starts_with("%") {
+                continue;
+            }
+            for j in 0usize..args.len() {
+                let mark = TypeChecker::absorb_mark(j);
+                if !w.starts_with(mark.as_str()) {
+                    continue;
+                }
+                let Option::Some(e) = ast.exprs.get(args[j].expr) else { continue; };
+                let ExprKind::Closure { .. } = &e.kind else { continue; };
+                let Option::Some(x) = w.get(mark.len(), w.len()) else { continue; };
+                let mut names: Vec<String> = Vec::new();
+                if let Option::Some(old) = table.absorbed.get(&args[j].expr) {
+                    for k in 0usize..old.len() {
+                        names.push(old[k].clone());
+                    }
+                }
+                names.push(String::from_str(x));
+                let _ = table.absorbed.insert(args[j].expr, names);
+            }
+        }
+    }
+
+    /// Marks in `row` the effects `f` handles for its callers: `absorb_mark(j)` then `X`, where
+    /// value parameter `j` is
+    /// a closure parameter whose bound row has the user effect `X`, `f` does not declare `X`, and
+    /// every use of the parameter is a call of it inside a `handle` of `X`.
+    fn note_absorbed_effects(&self, f: &FnItem, ast: &AstArena, res_map: &ResolveMap, row: &mut EffectRow) with Alloc {
+        let _ = res_map;
+        for j in 0usize..f.params.params.len() {
+            let Option::Some(pat) = ast.pats.get(f.params.params[j].pat) else { continue; };
+            let PatKind::Ident { name, .. } = &pat.kind else { continue; };
+            let pname = self.span_ident(*name);
+            let Option::Some(pty) = ast.types.get(f.params.params[j].ty) else { continue; };
+            let TypeKind::Path { path, .. } = &pty.kind else { continue; };
+            if path.segs.len() != 1usize {
+                continue;
+            }
+            let PathSegKind::Ident(tsp) = path.segs[0usize].kind else { continue; };
+            let tname = self.span_ident(tsp);
+            for g in 0usize..f.generics.len() {
+                let GenericParamAst::Type { name: gname, bounds, .. } = &f.generics[g] else { continue; };
+                if self.span_ident(*gname).as_str() != tname.as_str() {
+                    continue;
+                }
+                for b in 0usize..bounds.len() {
+                    let BoundAst::Trait { fn_sugar: Option::Some(sugar), .. } = &bounds[b] else { continue; };
+                    let Option::Some(bound_row) = &sugar.row else { continue; };
+                    for k in 0usize..bound_row.effects.len() {
+                        let EffectRefAst::Path(tp) = &bound_row.effects[k] else { continue; };
+                        if tp.segs.len() == 0usize {
+                            continue;
+                        }
+                        let PathSegKind::Ident(xsp) = tp.segs[tp.segs.len() - 1usize].kind else { continue; };
+                        let x = self.span_ident(xsp);
+                        let xs = x.as_str();
+                        // Only an effect with a handler can be handled.
+                        if xs == "div" || xs == "trap" || xs == "World" || xs == "Fail" {
+                            continue;
+                        }
+                        let mut own = false;
+                        for a in 0usize..row.atoms.len() {
+                            if let EffectAtom::Written(w) = &row.atoms[a] {
+                                if w.as_str() == xs { own = true; }
+                            }
+                        }
+                        for h in 0usize..f.generics.len() {
+                            if let GenericParamAst::Effect { name: ename, .. } = &f.generics[h] {
+                                if self.span_ident(*ename).as_str() == xs { own = true; }
+                            }
+                        }
+                        if own || !self.only_called_handling(f, ast, pname.as_str(), xs) {
+                            continue;
+                        }
+                        let mut mark = TypeChecker::absorb_mark(j);
+                        mark.push_str(xs);
+                        row.push_unique(EffectAtom::Written(mark));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Whether every mention of `pname` in the body of `f` is a call of it inside a `handle`
+    /// scrutinee whose arms handle effect `x`.
+    fn only_called_handling(&self, f: &FnItem, ast: &AstArena, pname: &str, x: &str) -> bool with Alloc {
+        let Option::Some(bid) = f.body else { return false; };
+        let Option::Some(block) = ast.blocks.get(bid) else { return false; };
+        let body = block.span;
+        let mut handled: Vec<Span> = Vec::new();
+        let mut called: Vec<u32> = Vec::new();
+        let n = ast.exprs.len();
+        for i in 0usize..n {
+            let e = &ast.exprs.as_slice()[i];
+            if e.span.file.index() != body.file.index() || e.span.lo < body.lo || e.span.hi > body.hi {
+                continue;
+            }
+            match &e.kind {
+                ExprKind::Call { callee, .. } => called.push(callee.index()),
+                ExprKind::Handle { scrutinee, arms, .. } => {
+                    for a in 0u32..arms.len() {
+                        let Option::Some(arm) = ast.handler_arms.get(arms.at(a)) else { continue; };
+                        let segs = arm.op_path.segs.len();
+                        if segs < 2usize {
+                            continue;
+                        }
+                        if let PathSegKind::Ident(sp) = arm.op_path.segs[segs - 2usize].kind {
+                            if self.span_ident(sp).as_str() == x {
+                                if let Option::Some(s) = ast.exprs.get(*scrutinee) {
+                                    handled.push(s.span);
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        for i in 0usize..n {
+            let e = &ast.exprs.as_slice()[i];
+            if e.span.file.index() != body.file.index() || e.span.lo < body.lo || e.span.hi > body.hi {
+                continue;
+            }
+            let ExprKind::Path(tp) = &e.kind else { continue; };
+            if tp.segs.len() != 1usize {
+                continue;
+            }
+            let PathSegKind::Ident(sp) = tp.segs[0usize].kind else { continue; };
+            if self.span_ident(sp).as_str() != pname {
+                continue;
+            }
+            let mut call = false;
+            for c in 0usize..called.len() {
+                if called[c] == u32::truncate(i) { call = true; }
+            }
+            let mut inside = false;
+            for h in 0usize..handled.len() {
+                if e.span.lo >= handled[h].lo && e.span.hi <= handled[h].hi { inside = true; }
+            }
+            if !call || !inside {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn is_closure_expr(e: ExprId, ast: &AstArena) -> bool {
+        match ast.exprs.get(e) {
+            Option::Some(x) => match &x.kind { ExprKind::Closure { .. } => true, _ => false },
+            Option::None => false,
+        }
+    }
+
+    /// Whether `ty`, behind any references, is a type parameter here.
+    fn is_param_ty(&self, ty: TyId) -> bool {
+        let mut t = ty;
+        for _ in 0usize..4usize {
+            match self.arena.tys.get(self.resolve_ty(t)) {
+                Option::Some(x) => match &x.kind {
+                    TyKind::Ref { inner, .. } => { t = *inner; }
+                    TyKind::Param { .. } => return true,
+                    _ => return false,
+                },
+                Option::None => return false,
+            }
+        }
+        false
+    }
+
+    /// Whether `e` is a bare `Some`, `Ok` or `Err`, which lowering refuses and which does nothing.
+    fn is_bare_lang_variant(&self, e: ExprId, ast: &AstArena, res_map: &ResolveMap) -> bool with Alloc {
+        let Option::Some(ce) = ast.exprs.get(e) else { return false; };
+        let ExprKind::Path(tp) = &ce.kind else { return false; };
+        if tp.segs.len() != 1usize {
+            return false;
+        }
+        match res_map.expr_res.get(&e) {
+            Option::Some(Resolution::Def(_, _)) | Option::Some(Resolution::Local(_)) => return false,
+            _ => {}
+        }
+        let PathSegKind::Ident(sp) = tp.segs[0usize].kind else { return false; };
+        let n = self.span_ident(sp);
+        n.as_str() == "Some" || n.as_str() == "Ok" || n.as_str() == "Err"
+    }
+
+    /// What the methods named `m` of every trait declare: a call of one on a type parameter or
+    /// through `<T as Tr>` may do any of it.
+    /// With `of` not empty, only the traits of that name.
+    fn trait_method_row(&self, m: &str, of: &str, ext_env: &WorkspaceTypeEnv, table: &TypeTable) -> Option<EffectRow> with Alloc {
+        let mkey = String::from_str(m);
+        let mut cands: Vec<DefId> = Vec::new();
+        if let Option::Some(ds) = self.trait_methods_by_name.get(&mkey) {
+            for i in 0usize..ds.len() {
+                cands.push(ds[i]);
+            }
+        }
+        if let Option::Some(ds) = ext_env.trait_methods_by_name.get(&mkey) {
+            for i in 0usize..ds.len() {
+                cands.push(ds[i]);
+            }
+        }
+        let mut out = EffectRow::empty();
+        let mut found = false;
+        for i in 0usize..cands.len() {
+            if !of.is_empty() {
+                let named = match table.def_names.get(&cands[i]) {
+                    Option::Some(n) => n.as_str() == of,
+                    Option::None => match ext_env.def_names.get(&cands[i]) {
+                        Option::Some(n) => n.as_str() == of,
+                        Option::None => false,
+                    },
+                };
+                if !named {
+                    continue;
+                }
+            }
+            let key = (cands[i], String::from_str(m));
+            let row = match table.trait_methods.get(&key) {
+                Option::Some(sig) => Option::Some(sig.effect_row.clone_row()),
+                Option::None => match ext_env.trait_methods.get(&key) {
+                    Option::Some(sig) => Option::Some(sig.effect_row.clone_row()),
+                    Option::None => Option::None,
+                },
+            };
+            if let Option::Some(r) = row {
+                found = true;
+                for j in 0usize..r.atoms.len() {
+                    match &r.atoms[j] {
+                        EffectAtom::Div => out.push_unique(EffectAtom::Div),
+                        EffectAtom::Trap => out.push_unique(EffectAtom::Trap),
+                        EffectAtom::Written(n) => if !n.as_str().starts_with("%") {
+                            out.push_unique(EffectAtom::Written(n.clone()));
+                        },
+                        _ => out.push_unique(EffectAtom::Written(String::from_str("?"))),
+                    }
+                }
+            }
+        }
+        if found { Option::Some(out) } else { Option::None }
+    }
+
+    /// Whether the argument `e` names a function, whose effects no caller's body holds.
+    fn passes_fn_item(&self, e: ExprId, res_map: &ResolveMap) -> bool {
+        match res_map.expr_res.get(&e) {
+            Option::Some(Resolution::Def(DefKind::Fn | DefKind::AsmFn, _)) => true,
+            _ => false,
+        }
+    }
+
+    /// Records, for a path `eid` that names a function, the row of that function: a value of it
+    /// may be called anywhere, so where it is named does what it declares. A path that is the
+    /// callee of a call is not lowered by itself, so its row is not used.
+    fn note_fn_ref_row(&mut self, eid: ExprId, ast: &AstArena, res_map: &ResolveMap, ext_env: &WorkspaceTypeEnv,
+        table: &mut TypeTable) with Alloc
+    {
+        let Option::Some(e) = ast.exprs.get(eid) else { return; };
+        let ExprKind::Path(_) = &e.kind else { return; };
+        let did = match res_map.expr_res.get(&eid) {
+            Option::Some(Resolution::Def(DefKind::Fn | DefKind::AsmFn, d)) => *d,
+            _ => match res_map.late_fn_res.get(&eid) {
+                Option::Some(Resolution::Def(_, d)) => *d,
+                _ => return,
+            },
+        };
+        let cd = ext_env.canonical_def(did);
+        let mut row: Option<EffectRow> = Option::None;
+        if let Option::Some(sig) = table.fn_sigs.get(&cd) {
+            row = Option::Some(sig.effect_row.clone_row());
+        } else if let Option::Some(sig) = table.fn_sigs.get(&did) {
+            row = Option::Some(sig.effect_row.clone_row());
+        } else if self.ensure_ext_fn_sig(cd, ext_env) {
+            if let Option::Some(sig) = self.ext_fn_sig_cache.get(&cd) {
+                row = Option::Some(sig.effect_row.clone_row());
+            } else if let Option::Some(sig) = self.imported_fn_sigs.get(&cd) {
+                row = Option::Some(sig.effect_row.clone_row());
+            }
+        }
+        match row {
+            Option::Some(r) => {
+                let none: Vec<String> = Vec::new();
+                self.note_call_row(table, eid, &r, false, &none, false, false, &Option::None, ext_env);
+            }
+            Option::None => {
+                let mut unknown = EffectRow::empty();
+                unknown.push_unique(EffectAtom::Written(String::from_str("?")));
+                let _ = table.call_rows.insert(eid, unknown);
+            }
+        }
+    }
+
+    /// Records the callee's row for call `eid`. An effect parameter is the effects of the closures
+    /// passed, which the caller's body holds, unless a named function is passed (`callback`);
+    /// `T::E` is the caller's own `E` where `T` is one of its type parameters (`on_params`), and what
+    /// the `impl`s of each concrete type in `concrete` define `E` as. An unnamed type ("") is `?`.
+    /// A `method` call names only its receiver, which gives no other parameter's `E`.
+    /// With `heads`, `::~E` is the `E` of each of those types instead (see `head_effects`).
+    fn note_call_row(&mut self, table: &mut TypeTable, eid: ExprId, row: &EffectRow, on_params: bool, concrete: &Vec<String>, method: bool, callback: bool, heads: &Option<Vec<TyId>>, ext_env: &WorkspaceTypeEnv) with Alloc {
+        let mut out = EffectRow::empty();
+        let mut inst = EffectRow::empty();
+        for i in 0usize..row.atoms.len() {
+            match &row.atoms[i] {
+                EffectAtom::Div => out.push_unique(EffectAtom::Div),
+                EffectAtom::Trap => out.push_unique(EffectAtom::Trap),
+                EffectAtom::Written(n) => {
+                    let w = n.as_str();
+                    if w.starts_with("%") {
+                        continue;
+                    }
+                    if w == "!" {
+                        if callback { out.push_unique(EffectAtom::Written(String::from_str("?"))); }
+                    } else if w.starts_with("::") {
+                        // `::~E` is the `E` of a type parameter other than `Self`.
+                        let other = w.starts_with("::~");
+                        let lo = if other { 3usize } else { 2usize };
+                        let a = match w.get(lo, w.len()) {
+                            Option::Some(a) => a,
+                            Option::None => "?",
+                        };
+                        if other {
+                            if let Option::Some(hs) = heads { if hs.len() > 0usize {
+                                for h in 0usize..hs.len() {
+                                    let mut seen: Vec<DefId> = Vec::new();
+                                    let mut params: Vec<u32> = Vec::new();
+                                    match self.head_effects(hs[h], a, &mut seen, &mut params, ext_env, table, 16u32) {
+                                        Option::Some((atoms, own)) => {
+                                            // The caller's own `a`, for its type parameter.
+                                            if own { out.push_unique(EffectAtom::Written(String::from_str(a))); }
+                                            for m in 0usize..atoms.len() {
+                                                out.push_unique(clone_effect_atom(&atoms[m], 32u32));
+                                                inst.push_unique(clone_effect_atom(&atoms[m], 32u32));
+                                            }
+                                        }
+                                        Option::None => {
+                                            out.push_unique(EffectAtom::Written(String::from_str("?")));
+                                            inst.push_unique(EffectAtom::Written(String::from_str("?")));
+                                        }
+                                    }
+                                }
+                                continue;
+                            } }
+                        }
+                        if on_params {
+                            out.push_unique(EffectAtom::Written(String::from_str(a)));
+                        }
+                        let mut unknown = concrete.len() == 0usize && !on_params;
+                        for t in 0usize..concrete.len() {
+                            let mut found = false;
+                            for k in 0usize..self.assoc_rows.len() {
+                                // `*` is an `impl` whose type is not known by name; it may be this one.
+                                let by_name = self.assoc_rows[k].0.as_str() == concrete[t].as_str();
+                                if (!by_name && self.assoc_rows[k].0.as_str() != "*") || self.assoc_rows[k].1.as_str() != a {
+                                    continue;
+                                }
+                                if by_name { found = true; }
+                                match &self.assoc_rows[k].2 {
+                                    Option::Some(ms) => {
+                                        for m in 0usize..ms.len() {
+                                            out.push_unique(EffectAtom::Written(ms[m].clone()));
+                                            inst.push_unique(EffectAtom::Written(ms[m].clone()));
+                                        }
+                                    }
+                                    Option::None => unknown = true,
+                                }
+                            }
+                            if !found { unknown = true; }
+                        }
+                        if unknown || (method && other && !on_params) {
+                            out.push_unique(EffectAtom::Written(String::from_str("?")));
+                            inst.push_unique(EffectAtom::Written(String::from_str("?")));
+                        }
+                    } else {
+                        out.push_unique(EffectAtom::Written(n.clone()));
+                    }
+                }
+                _ => out.push_unique(EffectAtom::Written(String::from_str("?"))),
+            }
+        }
+        let _ = table.call_rows.insert(eid, out);
+        if inst.atoms.len() > 0usize {
+            let _ = table.assoc_call_rows.insert(eid, inst);
+        }
+    }
+
+    /// The (`P`, `X`) of a row's two-segment `P::X`, `P` being `Self` or a type's name; empty
+    /// for any other reference.
+    fn assoc_ref(&self, eref: &EffectRefAst) -> (String, String) with Alloc {
+        if let EffectRefAst::Path(tp) = eref {
+            if tp.segs.len() == 2usize {
+                if let PathSegKind::Ident(last) = tp.segs[1usize].kind {
+                    if let PathSegKind::SelfUpper(_) = tp.segs[0usize].kind {
+                        return (String::from_str("Self"), self.span_ident(last));
+                    }
+                    if let PathSegKind::Ident(first) = tp.segs[0usize].kind {
+                        let head = self.span_ident(first);
+                        if TypeChecker::starts_upper(head.as_str()) {
+                            return (head, self.span_ident(last));
+                        }
+                    }
+                }
+            }
+        }
+        (String::new(), String::new())
+    }
+
+    /// The index of the innermost type parameter named `name`, which shadows the others.
+    fn innermost_generic(&self, name: &str) -> Option<u32> {
+        let mut at: Option<u32> = Option::None;
+        for k in 0usize..self.generic_names.len() {
+            if self.generic_names[k].as_str() == name {
+                at = Option::Some(u32::truncate(k));
+            }
+        }
+        at
+    }
+
+    /// Adds to `out` the parameters whose `X` the reference `head::x` names: `head` itself, `Self`
+    /// in a trait, and in an `impl` what its `effect X = ..` names.
+    fn allow_eff(&self, out: &mut Vec<(u32, String)>, head: &str, x: &str, fuel: u32) with Alloc
+        decreases fuel
+    {
+        if head != "Self" {
+            if let Option::Some(k) = self.innermost_generic(head) {
+                out.push((k, String::from_str(x)));
+            }
+            return;
+        }
+        if let Option::Some(st) = self.current_self_ty {
+            if let Option::Some(t) = self.arena.tys.get(st) {
+                if let TyKind::Param { index, .. } = &t.kind {
+                    if *index == u32::MAX {
+                        out.push((u32::MAX, String::from_str(x)));
+                        return;
+                    }
+                }
+            }
+        }
+        if fuel == 0u32 {
+            return;
+        }
+        for d in 0usize..self.impl_self_effects.len() {
+            if self.impl_self_effects[d].0.as_str() != x {
+                continue;
+            }
+            for k in 0usize..self.impl_self_effects[d].1.len() {
+                let h = self.impl_self_effects[d].1[k].0.clone();
+                let y = self.impl_self_effects[d].1[k].1.clone();
+                self.allow_eff(out, h.as_str(), y.as_str(), fuel - 1u32);
+            }
+        }
+    }
+
+    /// Sets `eff_allowed` to the `P::X` the row `row` names, and returns what it was.
+    fn take_eff_allowed(&mut self, row: &Option<RowAst>) -> Vec<(u32, String)> with Alloc {
+        let mut out: Vec<(u32, String)> = Vec::new();
+        if let Option::Some(r) = row {
+            for i in 0usize..r.effects.len() {
+                let (head, x) = self.assoc_ref(&r.effects[i]);
+                if !x.is_empty() {
+                    self.allow_eff(&mut out, head.as_str(), x.as_str(), 8u32);
+                }
+            }
+        }
+        swap(&mut self.eff_allowed, &mut out);
+        out
+    }
+
+    /// Sets `impl_self_effects` to the `effect X = ..` of `im`, and of the other `impl`s written
+    /// for the same type in its file for an `X` that `im` does not define; returns what it was.
+    fn take_impl_self_effects(&mut self, im: &ImplItem, ast: &AstArena) -> Vec<(String, Vec<(String, String)>)> with Alloc {
+        let mut out: Vec<(String, Vec<(String, String)>)> = Vec::new();
+        let mine = match ast.types.get(im.self_ty) {
+            Option::Some(t) => t.span,
+            Option::None => Span::DUMMY,
+        };
+        let text = self.span_ident(mine);
+        let own = self.impl_effect_defs(im);
+        for ii in 0usize..ast.items.len() {
+            let ItemKind::Impl(other) = &ast.items.as_slice()[ii].kind else { continue; };
+            let Option::Some(t) = ast.types.get(other.self_ty) else { continue; };
+            if t.span.file.index() != mine.file.index() || self.span_ident(t.span).as_str() != text.as_str() {
+                continue;
+            }
+            let defs = self.impl_effect_defs(other);
+            for d in 0usize..defs.len() {
+                let mut defined = false;
+                for k in 0usize..own.len() {
+                    if own[k].0.as_str() == defs[d].0.as_str() { defined = true; }
+                }
+                if !defined {
+                    let mut members: Vec<(String, String)> = Vec::new();
+                    for k in 0usize..defs[d].1.len() {
+                        members.push((defs[d].1[k].0.clone(), defs[d].1[k].1.clone()));
+                    }
+                    out.push((defs[d].0.clone(), members));
+                }
+            }
+        }
+        for d in 0usize..own.len() {
+            let mut members: Vec<(String, String)> = Vec::new();
+            for k in 0usize..own[d].1.len() {
+                members.push((own[d].1[k].0.clone(), own[d].1[k].1.clone()));
+            }
+            out.push((own[d].0.clone(), members));
+        }
+        swap(&mut self.impl_self_effects, &mut out);
+        out
+    }
+
+    /// Each `effect X = ..` of `im` as (`X`, the (`P`, `Y`) its members name).
+    fn impl_effect_defs(&mut self, im: &ImplItem) -> Vec<(String, Vec<(String, String)>)> with Alloc {
+        let mut out: Vec<(String, Vec<(String, String)>)> = Vec::new();
+        for mi in 0usize..im.members.len() {
+            let ImplMemberKind::AssocEffDef { name, effects, .. } = &im.members[mi].kind else { continue; };
+            let mut members: Vec<(String, String)> = Vec::new();
+            for i in 0usize..effects.len() {
+                let (h, y) = self.assoc_ref(&effects[i]);
+                if !y.is_empty() {
+                    members.push((h, y));
+                }
+            }
+            out.push((self.decl_ident_name(*name), members));
+        }
+        out
+    }
+
+    /// Whether an `impl` of `trait_def` for `self_ty` is one its crate `home` may write: the trait
+    /// is the crate's, or the type or one of the trait's type arguments is. Another crate would not
+    /// see such an `impl` of two others' items, and two could write it.
+    fn impl_is_homed(&self, home: CrateId, trait_def: DefId, self_ty: TyId, trait_ty: TypeId, ast: &AstArena, res_map: &ResolveMap, ext_env: &WorkspaceTypeEnv) -> bool with Alloc {
+        if self.is_home_def(home, trait_def, res_map, ext_env) { return true; }
+        let mut t = self.resolve_ty(self_ty);
+        for _ in 0usize..4usize {
+            let Option::Some(n) = self.arena.tys.get(t) else { break; };
+            match &n.kind {
+                TyKind::Ref { inner, .. } => t = self.resolve_ty(*inner),
+                TyKind::Adt { def, .. } => {
+                    if self.is_home_def(home, *def, res_map, ext_env) { return true; }
+                    break;
+                }
+                _ => break,
+            }
+        }
+        let Option::Some(tt) = ast.types.get(trait_ty) else { return false; };
+        let TypeKind::Path { path, .. } = &tt.kind else { return false; };
+        if path.segs.len() == 0usize { return false; }
+        let Option::Some(gargs) = &path.segs[path.segs.len() - 1usize].args else { return false; };
+        for i in 0usize..gargs.len() {
+            let GenericArgAst::TypeOrRow(its, _) = &gargs[i] else { continue; };
+            if its.len() != 1usize { continue; }
+            if let Option::Some(Resolution::Def(DefKind::Struct | DefKind::Enum, d)) = res_map.type_res.get(&its[0usize]) {
+                if self.is_home_def(home, *d, res_map, ext_env) { return true; }
+            }
+        }
+        false
+    }
+
+    /// Whether `def` is declared in the crate `home`.
+    fn is_home_def(&self, home: CrateId, def: DefId, res_map: &ResolveMap, ext_env: &WorkspaceTypeEnv) -> bool with Alloc {
+        if def.krate == home || ext_env.canonical_def(self.canon_def(def)).krate == home { return true; }
+        for i in 0usize..res_map.defs.len() {
+            if res_map.defs[i].id == def { return true; }
+        }
+        false
+    }
+
+    /// Records what a use of `def` must know of its generic parameters: `P` then as many `#` as
+    /// its `impl` or trait has type parameters before its own, `S <Trait>` (`D` for a method the
+    /// trait declares) the trait of `Self`,
+    /// and for each bound of type parameter `k`, `B`, `k` `#`s, a space and the trait's name.
+    fn note_generics(&mut self, def: DefId, outer: &[GenericParamAst], own: &[GenericParamAst], self_trait: &str, declared: bool, wheres: &Vec<(TyId, String)>, res_map: &ResolveMap, ext_env: &WorkspaceTypeEnv, table: &mut TypeTable) with Diag + Alloc {
+        let mut row = EffectRow::empty();
+        let mut parent = String::from_str("P");
+        let mut k = 0usize;
+        for i in 0usize..outer.len() + own.len() {
+            let g = if i < outer.len() { &outer[i] } else { &own[i - outer.len()] };
+            let GenericParamAst::Type { bounds, .. } = g else { continue; };
+            if i < outer.len() { parent.push('#'); }
+            let implicit = !TypeChecker::relaxes_discard(bounds.as_slice());
+            for b in 0usize..bounds.len() + 1usize {
+                let name = if b < bounds.len() {
+                    self.bound_trait_name(&bounds[b], res_map, ext_env)
+                } else if implicit {
+                    String::from_str("Discard")
+                } else {
+                    String::new()
+                };
+                if name.is_empty() { continue; }
+                let mut atom = String::from_str("B");
+                for _ in 0usize..k { atom.push('#'); }
+                atom.push(' ');
+                atom.push_str(name.as_str());
+                row.push_unique(EffectAtom::Written(atom));
+            }
+            k += 1usize;
+        }
+        if k == 0usize && self_trait.is_empty() && wheres.is_empty() { return; }
+        row.push_unique(EffectAtom::Written(parent));
+        if !self_trait.is_empty() {
+            let mut atom = String::from_str(if declared { "D " } else { "S " });
+            atom.push_str(self_trait);
+            row.push_unique(EffectAtom::Written(atom));
+        }
+        let mut note = self.empty_note(def);
+        for i in 0usize..wheres.len() {
+            let mut atom = String::from_str("W");
+            for _ in 0usize..i { atom.push('#'); }
+            atom.push(' ');
+            atom.push_str(wheres[i].1.as_str());
+            row.push_unique(EffectAtom::Written(atom));
+            note.param_tys.push(wheres[i].0);
+        }
+        note.effect_row = row;
+        TypeChecker::put_trait_note(def, String::from_str("#generics"), note, table);
+    }
+
+    /// The `where` bounds `note_generics` recorded for `def`, as (subject, trait).
+    fn where_notes(&mut self, def: DefId, ext_env: &WorkspaceTypeEnv, table: &TypeTable) -> Vec<(TyId, String)> with Alloc {
+        let key = (def, String::from_str("#generics"));
+        let ckey = (ext_env.canonical_def(def), String::from_str("#generics"));
+        let (note, foreign) = match table.trait_methods.get(&key) {
+            Option::Some(n) => (n, false),
+            Option::None => match ext_env.trait_methods.get(&ckey) {
+                Option::Some(n) => (n, true),
+                Option::None => match ext_env.trait_methods.get(&key) {
+                    Option::Some(n) => (n, true),
+                    Option::None => return Vec::new(),
+                },
+            },
+        };
+        let mut atoms: Vec<(u32, String)> = Vec::new();
+        for i in 0usize..note.effect_row.atoms.len() {
+            let EffectAtom::Written(a) = &note.effect_row.atoms[i] else { continue; };
+            if !a.starts_with("W") { continue; }
+            if let Option::Some(x) = TypeChecker::counted_atom(a.as_str()) { atoms.push(x); }
+        }
+        let subjects = copy_tys(&note.param_tys);
+        let mut out: Vec<(TyId, String)> = Vec::with_capacity(atoms.len());
+        for i in 0usize..atoms.len() {
+            let at = atoms[i].0 as usize;
+            if at >= subjects.len() { continue; }
+            let mut t = subjects[at];
+            if foreign { t = self.import_ext_ty(t, ext_env); }
+            out.push((t, atoms[i].1.clone()));
+        }
+        out
+    }
+
+    /// What bounds and `impl`s match the trait `def` by: its name, and its declaration too unless
+    /// it is one the checker knows by name (`lang`'s, and `std`'s derivable ones), so that no
+    /// trait passes for another of its name. `written` names a trait declared by a later group of
+    /// files, whose name is not yet known.
+    fn trait_ident(&self, def: DefId, written: String, ext_env: &WorkspaceTypeEnv) -> String with Alloc {
+        let mut name = match self.lookup_def_name(def, ext_env) {
+            Option::Some(declared) => declared,
+            Option::None => written,
+        };
+        let cd = self.note_def(def, ext_env);
+        // Checking `std` itself, whose crate `ext_env` does not name yet, every other trait is its.
+        let in_std = self.in_library || match ext_env.std_crate {
+            Option::Some(k) => k == cd.krate,
+            Option::None => false,
+        };
+        if cd.krate != CrateId::LANG
+            && !(in_std && (name.as_str() == "Clone" || name.as_str() == "Hash" || name.as_str() == "Default"))
+        {
+            name.push('@');
+            TypeChecker::push_count(&mut name, cd.krate.0 as usize);
+            name.push('.');
+            TypeChecker::push_count(&mut name, cd.index as usize);
+        }
+        name
+    }
+
+    /// `trait_ident` of the trait declared by `name`, or the name where its `def` is unknown.
+    fn declared_trait_ident(&self, name: DeclIdent, ext_env: &WorkspaceTypeEnv) -> String with Alloc {
+        match self.decl_ident_def(name) {
+            Option::Some(d) => self.trait_ident(d, self.decl_ident_name(name), ext_env),
+            Option::None => self.decl_ident_name(name),
+        }
+    }
+
+    /// The identity, as `trait_ident` gives it, of the trait the bound `b` names; the name as
+    /// written where it resolves to nothing.
+    fn bound_trait_name(&self, b: &BoundAst, res_map: &ResolveMap, ext_env: &WorkspaceTypeEnv) -> String with Alloc {
+        let BoundAst::Trait { path, .. } = b else { return String::new(); };
+        let mut written = String::new();
+        if path.segs.len() > 0usize {
+            if let PathSegKind::Ident(sp) = path.segs[path.segs.len() - 1usize].kind {
+                written = self.span_ident(sp);
+            }
+        }
+        if let Option::Some(Option::Some(d)) = res_map.bound_res.get(&(path.span.file.index(), path.span.lo, path.span.hi)) {
+            return self.trait_ident(*d, written, ext_env);
+        }
+        written
+    }
+
+    /// What `note_generics` recorded for `def`: the number of its parent's type parameters, its
+    /// bounds as (parameter index, trait name), and `Self`'s trait.
+    fn generics_of(&self, def: DefId, ext_env: &WorkspaceTypeEnv, table: &TypeTable) -> Option<(u32, Vec<(u32, String)>, String, bool)> with Alloc {
+        let key = (def, String::from_str("#generics"));
+        let ckey = (ext_env.canonical_def(def), String::from_str("#generics"));
+        let note = match table.trait_methods.get(&key) {
+            Option::Some(n) => n,
+            Option::None => match ext_env.trait_methods.get(&ckey) {
+                Option::Some(n) => n,
+                Option::None => match ext_env.trait_methods.get(&key) {
+                    Option::Some(n) => n,
+                    Option::None => return Option::None,
+                },
+            },
+        };
+        let mut parent = 0u32;
+        let mut bounds: Vec<(u32, String)> = Vec::new();
+        let mut self_trait = String::new();
+        let mut declared = false;
+        for i in 0usize..note.effect_row.atoms.len() {
+            let EffectAtom::Written(a) = &note.effect_row.atoms[i] else { continue; };
+            if a.starts_with("W") { continue; }
+            if a.starts_with("S ") || a.starts_with("D ") {
+                if let Option::Some(n) = a.get(2usize, a.len()) { self_trait = String::from_str(n); }
+                declared = a.starts_with("D ");
+                continue;
+            }
+            let b = a.as_bytes();
+            let mut n = 0u32;
+            let mut at = 1usize;
+            while at < b.len() && b[at] == 35u8
+                decreases b.len() - at
+            {
+                n = n.wrapping_add(1u32);
+                at += 1usize;
+            }
+            if a.starts_with("P") {
+                parent = n;
+            } else if let Option::Some(t) = a.get(at + 1usize, a.len()) {
+                bounds.push((n, String::from_str(t)));
+            }
+        }
+        Option::Some((parent, bounds, self_trait, declared))
+    }
+
+    /// Binds the own type parameters of `def` to the types its turbofish names, at the indices
+    /// after its parent's: an argument converts to such a type, so it cannot decide it. Only a
+    /// parameter of the signature is bound unless `add`.
+    fn bind_turbofish(
+        &mut self,
+        def: DefId,
+        gargs: &Vec<GenericArgAst>,
+        subst: &mut HashMap<u32, TyId>,
+        add: bool,
+        is_ghost: bool,
+        eid: ExprId,
+        span: Span,
+        ast: &AstArena,
+        res_map: &ResolveMap,
+        param_index_map: &HashMap<DefId, u32>,
+        const_param_map: &HashMap<DefId, u32>,
+        ext_env: &WorkspaceTypeEnv,
+        table: &TypeTable,
+    ) with Diag + Alloc {
+        let Option::Some((parent, _, _, _)) = self.generics_of(def, ext_env, table) else { return; };
+        let kinds = self.lookup_fn_param_kinds(def, ext_env);
+        let mut k = parent;
+        for gi in 0usize..gargs.len() {
+            let kind = match &kinds {
+                Option::Some(ks) => if gi < ks.len() { ks[gi] } else { 0u8 },
+                Option::None => 0u8,
+            };
+            if kind != 0u8 { continue; }
+            let pk: Option<u8> = match &kinds {
+                Option::Some(ks) => if gi < ks.len() { Option::Some(ks[gi]) } else { Option::None },
+                Option::None => Option::None,
+            };
+            if let Option::Some(t) = self.turbofish_type(&gargs[gi], pk, ast, res_map, param_index_map, const_param_map, ext_env) {
+                let bound = match subst.get(&k) {
+                    Option::Some(v) => Option::Some(*v),
+                    Option::None => Option::None,
+                };
+                if let Option::Some(v) = bound {
+                    // A type argument is not a value: it takes no array for a slice.
+                    self.coerce_or_unify_bounded(t, v, is_ghost, false, eid, span, 32u32);
+                } else if add {
+                    let _ = subst.insert(k, t);
+                }
+                k = k.wrapping_add(1u32);
+            }
+        }
+    }
+
+    fn push_bound_use(&mut self, ty: TyId, name: String, args: Option<Vec<TyId>>, span: Span) with Alloc {
+        let mut caller: Vec<(u32, String)> = Vec::with_capacity(self.caller_bounds.len());
+        for i in 0usize..self.caller_bounds.len() {
+            caller.push((self.caller_bounds[i].0, self.caller_bounds[i].1.clone()));
+        }
+        let mut wheres: Vec<(TyId, String)> = Vec::with_capacity(self.caller_wheres.len());
+        for i in 0usize..self.caller_wheres.len() {
+            wheres.push((self.caller_wheres[i].0, self.caller_wheres[i].1.clone()));
+        }
+        // Normalised while the function's equality bounds hold.
+        let ty = self.normalize_proj(ty, 16u32);
+        let mut keys: Vec<u32> = Vec::new();
+        self.param_fn_sigs.for_each(|k, _| { keys.push(*k); });
+        let mut fn_sigs: Vec<(u32, Vec<TyId>, TyId)> = Vec::new();
+        for i in 0usize..keys.len() {
+            let k = keys[i];
+            let Option::Some(r) = self.param_fn_rets.get(&k) else { continue; };
+            let r = *r;
+            if let Option::Some(ps) = self.param_fn_sigs.get(&k) { fn_sigs.push((k, copy_tys(ps), r)); }
+        }
+        let caller_args = copy_bargs(&self.bound_args);
+        let caller_eqs = self.eqs_in_scope();
+        let self_trait = self.current_trait_name.clone();
+        self.bound_uses.push(BoundUse { ty, name, span, caller, wheres, self_trait, args, caller_args, caller_eqs, via: Vec::new(), via_vars: Vec::new(), fn_sigs });
+    }
+
+    /// The equality bounds on associated types in scope, as (parameter index, name, type).
+    fn eqs_in_scope(&self) -> Vec<(u32, String, TyId)> with Alloc {
+        let mut out: Vec<(u32, String, TyId)> = Vec::new();
+        for p in 0u32..64u32 {
+            let Option::Some(es) = self.param_assoc_eq_bounds.get(&p) else { continue; };
+            for i in 0usize..es.len() { out.push((p, es[i].0.clone(), es[i].1)); }
+        }
+        out
+    }
+
+    fn set_eqs(&mut self, eqs: &Vec<(u32, String, TyId)>) with Alloc {
+        self.param_assoc_eq_bounds = HashMap::new();
+        for i in 0usize..eqs.len() { self.record_param_assoc_eq(eqs[i].0, eqs[i].1.clone(), eqs[i].2); }
+    }
+
+    /// The equality bounds on associated types of the parameters in scope, as
+    /// (projection, "=", [type]), so that a use can find the parameters they fix.
+    fn assoc_eq_notes(&mut self, ext_env: &WorkspaceTypeEnv, table: &TypeTable) -> Vec<(TyId, String, Vec<TyId>)> with Alloc {
+        let mut out: Vec<(TyId, String, Vec<TyId>)> = Vec::new();
+        for p in 0u32..64u32 {
+            let mut entries: Vec<(String, TyId)> = Vec::new();
+            if let Option::Some(es) = self.param_assoc_eq_bounds.get(&p) {
+                for i in 0usize..es.len() { entries.push((es[i].0.clone(), es[i].1)); }
+            }
+            if entries.len() == 0usize { continue; }
+            // The parameter's traits and their supertraits, one of which declares the type.
+            let mut traits: Vec<String> = Vec::new();
+            if let Option::Some(ts) = self.current_param_trait_names.get(&p) {
+                for i in 0usize..ts.len() { traits.push(ts[i].clone()); }
+            }
+            for w in 0usize..64usize {
+                if w >= traits.len() { break; }
+                let supers = self.direct_supers(traits[w].as_str(), ext_env, table);
+                for s in 0usize..supers.len() {
+                    let mut seen = false;
+                    for q in 0usize..traits.len() { if traits[q].as_str() == supers[s].as_str() { seen = true; } }
+                    if !seen { traits.push(supers[s].clone()); }
+                }
+            }
+            for i in 0usize..entries.len() {
+                let mut ad: Option<DefId> = Option::None;
+                for t in 0usize..traits.len() {
+                    let key = (traits[t].clone(), entries[i].0.clone());
+                    if let Option::Some(d) = self.trait_name_assoc.get(&key) {
+                        ad = Option::Some(*d);
+                    } else if let Option::Some(d) = ext_env.trait_name_assoc.get(&key) {
+                        ad = Option::Some(*d);
+                    }
+                    if ad.is_some() { break; }
+                }
+                let proj = match ad {
+                    Option::Some(ad) => {
+                        let st = self.alloc_ty(TyKind::Param { index: p, span: Span::DUMMY });
+                        self.alloc_ty(TyKind::AssocProj { self_ty: st, trait_ref: TraitRef { def: ad, args: Vec::new() }, assoc_def: ad })
+                    }
+                    // Unknown: what it fixes stays unfixed.
+                    Option::None => self.alloc_ty(TyKind::Error),
+                };
+                let mut rhs: Vec<TyId> = Vec::new();
+                rhs.push(entries[i].1);
+                out.push((proj, String::from_str("="), rhs));
+            }
+        }
+        out
+    }
+
+    /// Whether `ty` names the parameter `index`, projections' `Self` included.
+    fn names_param(&self, ty: TyId, index: u32, fuel: u32) -> bool with Alloc
+        decreases fuel
+    {
+        if fuel == 0u32 { return true; }
+        let Option::Some(t) = self.arena.tys.get(self.resolve_ty(ty)) else { return false; };
+        if let TyKind::AssocProj { self_ty, .. } = &t.kind { return self.names_param(*self_ty, index, fuel - 1u32); }
+        self.mentions_param(ty, index, fuel)
+    }
+
+    /// Whether this pass cannot tell the type `ty`: an open one, or an associated type that an
+    /// `impl` of the type gives (normalisation does not do all of them), in a library type one that
+    /// may not be loaded.
+    fn is_unknown_ty(&self, ty: TyId, fuel: u32) -> bool
+        decreases fuel
+    {
+        if fuel == 0u32 { return false; }
+        match self.arena.tys.get(self.resolve_ty(ty)) {
+            Option::Some(t) => match &t.kind {
+                TyKind::Infer(_) | TyKind::Error => true,
+                TyKind::AssocProj { self_ty, trait_ref, assoc_def } => match self.arena.tys.get(self.resolve_ty(*self_ty)) {
+                    Option::Some(s) => match &s.kind {
+                        TyKind::Infer(_) | TyKind::Error => true,
+                        // A library type whose `impl` is not loaded here, or one that gives it.
+                        TyKind::Adt { def, .. } => def.krate != CrateId::LOCAL
+                            || self.assoc_ty_bindings.contains_key(&(*def, trait_ref.def, *assoc_def)),
+                        TyKind::AssocProj { .. } => self.is_unknown_ty(*self_ty, fuel - 1u32),
+                        _ => false,
+                    },
+                    Option::None => true,
+                },
+                _ => false,
+            },
+            Option::None => true,
+        }
+    }
+
+    fn is_open_ty(&self, ty: TyId) -> bool {
+        match self.arena.tys.get(self.resolve_ty(ty)) {
+            Option::Some(t) => match &t.kind { TyKind::AssocProj { .. } | TyKind::Infer(_) | TyKind::Error => true, _ => false },
+            Option::None => true,
+        }
+    }
+
+    /// `ty` with the placeholder parameters `binds` fixes; `None` where one it names is not fixed.
+    fn fill_via(&mut self, ty: TyId, binds: &HashMap<u32, TyId>) -> Option<TyId> with Alloc {
+        let mut named = false;
+        for k in 0u32..64u32 {
+            if !self.names_param(ty, VIA + k, 32u32) { continue; }
+            if !binds.contains_key(&(VIA + k)) { return Option::None; }
+            named = true;
+        }
+        if !named { return Option::Some(ty); }
+        // Every other parameter stays itself.
+        let mut subst: HashMap<u32, TyId> = HashMap::new();
+        for k in 0u32..64u32 {
+            let p = self.alloc_ty(TyKind::Param { index: k, span: Span::DUMMY });
+            let _ = subst.insert(k, p);
+            if let Option::Some(b) = binds.get(&(VIA + k)) { let b = *b; let _ = subst.insert(VIA + k, b); }
+        }
+        let me = self.alloc_ty(TyKind::Param { index: u32::MAX, span: Span::DUMMY });
+        let _ = subst.insert(u32::MAX, me);
+        let mut consts: HashMap<u32, ConstVal> = HashMap::new();
+        Option::Some(self.instantiate_ty(ty, &mut subst, &mut consts, 32u32))
+    }
+
+    /// The placeholders of a bound use that the projections `via` fix, or else the variables
+    /// inference gave them.
+    fn bind_via(&mut self, via: &Vec<(TyId, TyId)>, vars: &Vec<(u32, TyId)>, ext_env: &WorkspaceTypeEnv) -> HashMap<u32, TyId> with Alloc {
+        let mut binds: HashMap<u32, TyId> = HashMap::new();
+        for _ in 0usize..2usize {
+            for i in 0usize..via.len() {
+                let Option::Some(p) = self.fill_via(via[i].0, &binds) else { continue; };
+                let t = self.normalize_proj_mut(p, 16u32);
+                if self.is_open_ty(t) { continue; }
+                let _ = self.impl_takes(via[i].1, t, false, &mut binds, ext_env, 32u32);
+            }
+        }
+        for i in 0usize..vars.len() {
+            if binds.contains_key(&vars[i].0) { continue; }
+            let r = self.resolve_ty(vars[i].1);
+            if !self.is_open_ty(r) { let _ = binds.insert(vars[i].0, r); }
+        }
+        binds
+    }
+
+    fn names_unbound_param(&self, ty: TyId, binds: &HashMap<u32, TyId>) -> bool with Alloc {
+        for k in 0u32..64u32 {
+            if self.names_param(ty, k, 32u32) && !binds.contains_key(&k) { return true; }
+        }
+        false
+    }
+
+    /// Binds in `binds` the parameters of an `impl` that the equality bounds `eqs` on projections
+    /// of those it binds fix; `false` where one of them does not hold.
+    fn bind_by_eqs(&mut self, eqs: &Vec<(TyId, String, Vec<TyId>)>, binds: &mut HashMap<u32, TyId>, ext_env: &WorkspaceTypeEnv) -> bool with Alloc {
+        let mut holds = true;
+        for pass in 0usize..2usize {
+            for i in 0usize..eqs.len() {
+                let mut at: Option<(u32, DefId)> = Option::None;
+                if let Option::Some(x) = self.arena.tys.get(eqs[i].0) {
+                    if let TyKind::AssocProj { self_ty, assoc_def, .. } = &x.kind {
+                        if let Option::Some(y) = self.arena.tys.get(*self_ty) {
+                            if let TyKind::Param { index, .. } = &y.kind { at = Option::Some((*index, *assoc_def)); }
+                        }
+                    }
+                }
+                let Option::Some((p, ad)) = at else { continue; };
+                let Option::Some(s) = binds.get(&p) else { continue; };
+                let s = *s;
+                if eqs[i].2.len() == 0usize { continue; }
+                let proj = self.alloc_ty(TyKind::AssocProj { self_ty: s, trait_ref: TraitRef { def: ad, args: Vec::new() }, assoc_def: ad });
+                let t = self.normalize_proj_mut(proj, 16u32);
+                if self.is_unknown_ty(t, 8u32) { continue; }
+                // A projection not settled binds nothing, and meets no type written out.
+                if self.is_open_ty(t) && self.names_unbound_param(eqs[i].2[0usize], binds) { continue; }
+                if !self.impl_takes(eqs[i].2[0usize], t, false, binds, ext_env, 32u32) && pass == 1usize { holds = false; }
+            }
+        }
+        holds
+    }
+
+    /// The `where` bounds `preds` put on types, as (type, trait).
+    fn where_bounds(&mut self, preds: &[WherePredAst], ast: &AstArena, res_map: &ResolveMap, pmap: &HashMap<DefId, u32>, cmap: &HashMap<DefId, u32>, ext_env: &WorkspaceTypeEnv) -> Vec<(TyId, String)> with Alloc {
+        let mut out: Vec<(TyId, String)> = Vec::new();
+        let mut names: HashMap<String, u32> = HashMap::new();
+        for i in 0usize..self.generic_names.len() {
+            let _ = names.insert(self.generic_names[i].clone(), u32::truncate(i));
+        }
+        for wi in 0usize..preds.len() {
+            let WherePredAst::Bound { subject, bounds, .. } = &preds[wi] else { continue; };
+            // `P::X` of a parameter is known by the parameter's bounds, as in a bound's types.
+            let t = match self.lower_bound_assoc_ty(*subject, ast, res_map, pmap, &names, cmap, ext_env, 16u32) {
+                Option::Some(t) => t,
+                Option::None => self.lower_type(*subject, ast, res_map, pmap, cmap, ext_env, 16u32),
+            };
+            for bi in 0usize..bounds.len() {
+                let n = self.bound_trait_name(&bounds[bi], res_map, ext_env);
+                if !n.is_empty() { out.push((t, n)); }
+            }
+        }
+        out
+    }
+
+    /// Notes the bounds and `where` clauses a use of `def`, with its parameters as `subst` has
+    /// them, must meet; a method a trait declares needs `Self` to implement the trait. In ghost
+    /// code (`in_ghost`) only `Discard` is asked: a value passed to a generic function there may
+    /// still be dropped or copied by it.
+    fn push_bound_uses(&mut self, def: DefId, subst: &HashMap<u32, TyId>, in_ghost: bool, span: Span, ext_env: &WorkspaceTypeEnv, table: &TypeTable) with Alloc {
+        let wheres = self.where_notes(def, ext_env, table);
+        let mut bargs = self.get_bargs(def, "#bargs", ext_env, table);
+        if bargs.len() == 0usize { bargs = self.get_bargs(ext_env.canonical_def(def), "#bargs", ext_env, table); }
+        let mut eqs = self.get_bargs(def, "#assoceq", ext_env, table);
+        if eqs.len() == 0usize { eqs = self.get_bargs(ext_env.canonical_def(def), "#assoceq", ext_env, table); }
+        // The parameters only an equality bound on a projection fixes: their bounds are checked
+        // once the projection is known, with `Param{VIA + k}` standing for one until then.
+        let mut open: Vec<u32> = Vec::new();
+        for k in 0u32..64u32 {
+            if eqs.len() == 0usize { break; }
+            let mut named = false;
+            for i in 0usize..eqs.len() {
+                if eqs[i].2.len() > 0usize && self.names_param(eqs[i].2[0usize], k, 32u32) { named = true; }
+            }
+            if !named { continue; }
+            let unfixed = match subst.get(&k) {
+                Option::Some(v) => self.is_open_ty(*v),
+                Option::None => true,
+            };
+            if unfixed { open.push(k); }
+        }
+        let mut given: HashMap<u32, TyId> = HashMap::new();
+        subst.for_each(|k, v| { let _ = given.insert(*k, *v); });
+        for i in 0usize..open.len() {
+            let p = self.alloc_ty(TyKind::Param { index: VIA + open[i], span });
+            let _ = given.insert(open[i], p);
+        }
+        let start = self.bound_uses.len();
+        for i in 0usize..wheres.len() {
+            if in_ghost && wheres[i].1.as_str() != "Discard" { continue; }
+            let mut uses: HashMap<u32, TyId> = HashMap::new();
+            given.for_each(|k, v| { let _ = uses.insert(*k, *v); });
+            let mut consts: HashMap<u32, ConstVal> = HashMap::new();
+            let t = self.instantiate_ty(wheres[i].0, &mut uses, &mut consts, 16u32);
+            self.push_bound_use_each(t, wheres[i].0, wheres[i].1.as_str(), &bargs, &given, span, ext_env);
+        }
+        if let Option::Some((parent, bounds, self_trait, declared)) = self.generics_of(def, ext_env, table) {
+            for i in 0usize..bounds.len() {
+                if in_ghost && bounds[i].1.as_str() != "Discard" { continue; }
+                if let Option::Some(t) = given.get(&bounds[i].0) {
+                    let t = *t;
+                    let p = self.alloc_ty(TyKind::Param { index: bounds[i].0, span });
+                    self.push_bound_use_each(t, p, bounds[i].1.as_str(), &bargs, &given, span, ext_env);
+                }
+            }
+            if declared && !in_ghost {
+                if let Option::Some(t) = given.get(&u32::MAX) {
+                    let t = *t;
+                    // `Self` has the trait at the trait's own parameters.
+                    let mut args: Vec<TyId> = Vec::new();
+                    for k in 0u32..parent {
+                        args.push(match given.get(&k) { Option::Some(a) => *a, Option::None => self.alloc_ty(TyKind::Error) });
+                    }
+                    self.push_bound_use(t, self_trait, Option::Some(args), span);
+                }
+            }
+        }
+        // The equalities themselves: the callee is typed by them, so the types the use gives it
+        // must make each one hold, in ghost code too.
+        for i in 0usize..eqs.len() {
+            if eqs[i].2.len() == 0usize { continue; }
+            let mut uses: HashMap<u32, TyId> = HashMap::new();
+            given.for_each(|k, v| { let _ = uses.insert(*k, *v); });
+            let mut consts: HashMap<u32, ConstVal> = HashMap::new();
+            let proj = self.instantiate_ty(eqs[i].0, &mut uses, &mut consts, 16u32);
+            let mut want: Vec<TyId> = Vec::new();
+            want.push(self.instantiate_ty(eqs[i].2[0usize], &mut uses, &mut consts, 16u32));
+            self.push_bound_use(proj, String::from_str("#assoc-eq"), Option::Some(want), span);
+        }
+        if open.len() == 0usize { return; }
+        let mut via: Vec<(TyId, TyId)> = Vec::new();
+        for i in 0usize..eqs.len() {
+            if eqs[i].2.len() == 0usize { continue; }
+            let mut uses: HashMap<u32, TyId> = HashMap::new();
+            given.for_each(|k, v| { let _ = uses.insert(*k, *v); });
+            let mut consts: HashMap<u32, ConstVal> = HashMap::new();
+            let proj = self.instantiate_ty(eqs[i].0, &mut uses, &mut consts, 16u32);
+            let rhs = self.instantiate_ty(eqs[i].2[0usize], &mut uses, &mut consts, 16u32);
+            via.push((proj, rhs));
+        }
+        let mut vars: Vec<(u32, TyId)> = Vec::new();
+        for i in 0usize..open.len() {
+            if let Option::Some(v) = subst.get(&open[i]) { vars.push((VIA + open[i], *v)); }
+        }
+        for u in start..self.bound_uses.len() {
+            let mut vs: Vec<(TyId, TyId)> = Vec::with_capacity(via.len());
+            for i in 0usize..via.len() { vs.push((via[i].0, via[i].1)); }
+            let mut xs: Vec<(u32, TyId)> = Vec::with_capacity(vars.len());
+            for i in 0usize..vars.len() { xs.push((vars[i].0, vars[i].1)); }
+            self.bound_uses[u].via = vs;
+            self.bound_uses[u].via_vars = xs;
+        }
+    }
+
+    /// Notes that `ty` must meet the bound of `subject` by `name`, at each list of arguments
+    /// `bargs` has it write, instantiated by `subst`.
+    fn push_bound_use_each(&mut self, ty: TyId, subject: TyId, name: &str, bargs: &Vec<(TyId, String, Vec<TyId>)>,
+        subst: &HashMap<u32, TyId>, span: Span, ext_env: &WorkspaceTypeEnv) with Alloc {
+        let mut found = false;
+        for j in 0usize..bargs.len() {
+            if bargs[j].1.as_str() != name { continue; }
+            let mut binds: HashMap<u32, TyId> = HashMap::new();
+            if !self.impl_takes(bargs[j].0, subject, true, &mut binds, ext_env, 32u32) { continue; }
+            found = true;
+            let mut args: Vec<TyId> = Vec::new();
+            for k in 0usize..bargs[j].2.len() {
+                let mut uses: HashMap<u32, TyId> = HashMap::new();
+                subst.for_each(|k, v| { let _ = uses.insert(*k, *v); });
+                let mut consts: HashMap<u32, ConstVal> = HashMap::new();
+                args.push(self.instantiate_ty(bargs[j].2[k], &mut uses, &mut consts, 16u32));
+            }
+            self.push_bound_use(ty, String::from_str(name), Option::Some(args), span);
+        }
+        if !found { self.push_bound_use(ty, String::from_str(name), Option::None, span); }
+    }
+
+    /// Whether a type of trait `have` has trait `need`: the same, or a supertrait.
+    fn trait_implies(&self, have: &str, need: &str, ext_env: &WorkspaceTypeEnv, table: &TypeTable) -> bool with Alloc {
+        if have.is_empty() { return false; }
+        let mut work: Vec<String> = Vec::new();
+        work.push(String::from_str(have));
+        for w in 0usize..64usize {
+            if w >= work.len() { return false; }
+            if work[w].as_str() == need { return true; }
+            let supers = self.direct_supers(work[w].as_str(), ext_env, table);
+            for s in 0usize..supers.len() {
+                let mut seen = false;
+                for q in 0usize..work.len() {
+                    if work[q].as_str() == supers[s].as_str() { seen = true; }
+                }
+                if !seen { work.push(supers[s].clone()); }
+            }
+        }
+        false
+    }
+
+    /// The traits the trait `name` directly requires of its types.
+    fn direct_supers(&self, name: &str, ext_env: &WorkspaceTypeEnv, table: &TypeTable) -> Vec<String> with Alloc {
+        let mut out: Vec<String> = Vec::new();
+        let lang = if name == "Ord" {
+            "Eq"
+        } else if name == "Copy" {
+            "Discard"
+        } else if name == "DerefMut" {
+            "Deref"
+        } else if name == "IndexMut" {
+            "Index"
+        } else if name == "Fn" {
+            "FnMut"
+        } else if name == "FnMut" {
+            "FnOnce"
+        } else {
+            ""
+        };
+        if !lang.is_empty() { out.push(String::from_str(lang)); }
+        let mut k = String::from_str("#super ");
+        k.push_str(name);
+        let key = (TypeChecker::blanket_key(), k);
+        let note = match table.trait_methods.get(&key) {
+            Option::Some(n) => Option::Some(n),
+            Option::None => ext_env.trait_methods.get(&key),
+        };
+        let Option::Some(note) = note else { return out; };
+        for s in 0usize..note.effect_row.atoms.len() {
+            let EffectAtom::Written(sup) = &note.effect_row.atoms[s] else { continue; };
+            if sup.as_str() != lang { out.push(sup.clone()); }
+        }
+        out
+    }
+
+    /// Records the trait an `impl` gives its self type, with the bounds it puts on the type's
+    /// arguments, and queues its method names for `check_impls`.
+    fn note_impl_block(&mut self, im: &ImplItem, span: Span, self_ty: TyId, key: Option<DefId>, ast: &AstArena, res_map: &ResolveMap, pmap: &HashMap<DefId, u32>, cmap: &HashMap<DefId, u32>, ext_env: &WorkspaceTypeEnv, table: &mut TypeTable) with Alloc {
+        let mut traits: Option<(DefId, DefId)> = Option::None;
+        // The trait's name: declared, or as written where a single file loads no declaration.
+        let mut trait_name = String::new();
+        if let Option::Some(tt) = im.trait_ty {
+            if let Option::Some(node) = ast.types.get(tt) {
+                if let TypeKind::Path { path, .. } = &node.kind {
+                    if path.segs.len() > 0usize {
+                        if let PathSegKind::Ident(sp) = path.segs[path.segs.len() - 1usize].kind {
+                            trait_name = self.span_ident(sp);
+                        }
+                    }
+                }
+            }
+            if let Option::Some(Resolution::Def(_, td)) = res_map.type_res.get(&tt) {
+                traits = Option::Some((*td, ext_env.canonical_def(*td)));
+                trait_name = self.trait_ident(*td, trait_name.clone(), ext_env);
+            }
+            if trait_name.is_empty() { return; }
+        }
+        // The trait's type arguments, which tell one `impl` of it from another.
+        let mut targs: Option<Vec<TyId>> = Option::Some(Vec::new());
+        if let Option::Some(tt) = im.trait_ty {
+            self.note_where_bound_args(im.where_preds.as_slice(), ast, res_map, pmap, cmap, ext_env);
+            if let Option::Some(node) = ast.types.get(tt) {
+                if let TypeKind::Path { path, .. } = &node.kind {
+                    let names = self.generic_name_map();
+                    targs = self.path_type_args(path, ast, res_map, pmap, &names, cmap, ext_env);
+                }
+            }
+            // The trait's supertraits, which the type must have too: checked once all are known.
+            let mut mark = String::from_str("#supers ");
+            mark.push_str(trait_name.as_str());
+            let margs = match &targs { Option::Some(a) => Option::Some(copy_tys(a)), Option::None => Option::None };
+            self.push_bound_use(self_ty, mark, margs, span);
+        }
+        let mut t = self.resolve_ty(self_ty);
+        let mut blanket = false;
+        let mut tuple = false;
+        let mut bounds = String::new();
+        let mut args: Vec<GenericArgTy> = Vec::new();
+        let mut adt: Option<DefId> = Option::None;
+        {
+            if let Option::Some(x) = self.arena.tys.get(t) {
+                match &x.kind {
+                    TyKind::Param { .. } => blanket = true,
+                    TyKind::Tuple(_) => tuple = true,
+                    TyKind::Adt { def, args: xs } => {
+                        adt = Option::Some(*def);
+                        for i in 0usize..xs.len() { args.push(clone_generic_arg(&xs[i], 16u32)); }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let key = if blanket {
+            Option::Some(TypeChecker::blanket_key())
+        } else if let Option::Some(d) = adt {
+            Option::Some(self.note_def(d, ext_env))
+        } else {
+            key
+        };
+        if self.orphan_home.is_some() {
+            self.note_by_name_impl(im, span, t, adt, traits, ast, ext_env);
+        }
+        // A tuple has no methods to look up, but its `impl`s say which bounds it meets.
+        let bounds_only = tuple && key.is_none();
+        let key = if bounds_only { Option::Some(TypeChecker::tuple_key()) } else { key };
+        let Option::Some(key) = key else { return; };
+        if im.trait_ty.is_some() {
+            // By the `impl`'s parameter, which the self type binds where the trait is used.
+            let mut conds: Vec<(u32, String)> = Vec::new();
+            let mut k = 0u32;
+            for g in 0usize..im.generics.len() {
+                let GenericParamAst::Type { bounds, .. } = &im.generics[g] else { continue; };
+                for b in 0usize..bounds.len() {
+                    let n = self.bound_trait_name(&bounds[b], res_map, ext_env);
+                    if !n.is_empty() { conds.push((k, n)); }
+                }
+                if !TypeChecker::relaxes_discard(bounds.as_slice()) {
+                    conds.push((k, String::from_str("Discard")));
+                }
+                k = k.wrapping_add(1u32);
+            }
+            let mut wheres = self.where_bounds(im.where_preds.as_slice(), ast, res_map, pmap, cmap, ext_env);
+            self.push_fn_sig_wheres(im.generics.as_slice(), im.where_preds.as_slice(), ast, res_map, pmap, cmap, ext_env, &mut wheres);
+            let slot = self.note_impl(key, trait_name.as_str(), Option::Some(t), &conds, &wheres, &targs, ext_env, table);
+            if trait_name.as_str() == "Iterator" || trait_name.as_str() == "IntoIter" {
+                self.note_for_item(key, trait_name.as_str(), t, im, ast, res_map, pmap, cmap, ext_env, table);
+            }
+            let mut prefix = String::from_str("#bargs ");
+            prefix.push_str(TypeChecker::impl_slot(trait_name.as_str(), slot).as_str());
+            let entries = copy_bargs(&self.bound_args);
+            self.put_bargs(key, prefix.as_str(), &entries, table);
+            let mut eq_prefix = String::from_str("#assoceq ");
+            eq_prefix.push_str(TypeChecker::impl_slot(trait_name.as_str(), slot).as_str());
+            let eqs = self.assoc_eq_notes(ext_env, table);
+            self.put_bargs(key, eq_prefix.as_str(), &eqs, table);
+            if let Option::Some((_, ctd)) = traits {
+                if self.is_lang_def("drop", ctd, ext_env) {
+                    let bounds = if wheres.len() == 0usize { self.every_instance_bounds(&args, &conds) } else { Option::None };
+                    self.drop_shapes.push(DropShape { def: key, bounds });
+                    if let Option::Some(d) = adt {
+                        for mi in 0usize..im.members.len() {
+                            if let ImplMemberKind::Fn(f) = &im.members[mi].kind {
+                                if let Option::Some(bid) = f.body { let _ = table.drop_bodies.insert(bid, d); }
+                            }
+                        }
+                    }
+                }
+            }
+            if blanket {
+                let at = match self.arena.tys.get(t) {
+                    Option::Some(x) => match &x.kind { TyKind::Param { index, .. } => *index, _ => 0u32 },
+                    Option::None => 0u32,
+                };
+                for i in 0usize..conds.len() {
+                    // Which types have what a blanket `impl` asks for does not turn on `Discard`.
+                    if conds[i].0 != at || conds[i].1.as_str() == "Discard" { continue; }
+                    bounds.push(' ');
+                    bounds.push_str(conds[i].1.as_str());
+                }
+            }
+            // What the trait declares of an associated type, this `impl`'s must have.
+            let mut assocs: Vec<(String, TyId)> = Vec::new();
+            // The equalities the trait's bounds ask, checked once every member is known.
+            let mut equalities: Vec<(String, Vec<String>, TyId, Option<Vec<TyId>>)> = Vec::new();
+            for mi in 0usize..im.members.len() {
+                let ImplMemberKind::AssocTyDef { name, ty } = &im.members[mi].kind else { continue; };
+                let Option::Some((raw, ctd)) = traits else { continue; };
+                let bound_ty = self.lower_type(*ty, ast, res_map, pmap, cmap, ext_env, 32u32);
+                assocs.push((self.decl_ident_name(*name), bound_ty));
+                // `<S as Trait>::X` of a type without parameters, for a `where` that asks its
+                // traits; two `impl`s that give it leave it unknown.
+                if args.len() == 0usize && im.generics.len() == 0usize {
+                    let tkey = (trait_name.clone(), self.decl_ident_name(*name));
+                    let ad = match self.trait_name_assoc.get(&tkey) {
+                        Option::Some(d) => Option::Some(*d),
+                        Option::None => match ext_env.trait_name_assoc.get(&tkey) {
+                            Option::Some(d) => Option::Some(*d),
+                            Option::None => Option::None,
+                        },
+                    };
+                    if let Option::Some(ad) = ad {
+                        let pk = TypeChecker::passoc_key(ext_env.canonical_def(ad));
+                        let mut note = self.empty_note(key);
+                        note.exec_ret_ty = bound_ty;
+                        note.has_self_ref = TypeChecker::has_trait_note(key, pk.clone(), ext_env, table);
+                        let twice = note.has_self_ref;
+                        TypeChecker::put_trait_note(key, pk, note, table);
+                        self.bind_plain_proj(key, adt, ad, ext_env.canonical_def(ad), bound_ty, twice);
+                    }
+                }
+                let mut k = String::from_str("#abound ");
+                k.push_str(self.decl_ident_name(*name).as_str());
+                let note = match table.trait_methods.get(&(raw, k.clone())) {
+                    Option::Some(n) => Option::Some(n),
+                    Option::None => match ext_env.trait_methods.get(&(ctd, k.clone())) {
+                        Option::Some(n) => Option::Some(n),
+                        Option::None => ext_env.trait_methods.get(&(raw, k)),
+                    },
+                };
+                let Option::Some(note) = note else { continue; };
+                let mut declared: Vec<String> = Vec::new();
+                for i in 0usize..note.effect_row.atoms.len() {
+                    if let EffectAtom::Written(a) = &note.effect_row.atoms[i] { declared.push(a.clone()); }
+                }
+                // The derives of a type a later group of files declares are not yet known. Copying
+                // one that has none would give it two owners; the other traits are then trusted.
+                let known = match self.arena.tys.get(self.resolve_ty(bound_ty)) {
+                    Option::Some(x) => match &x.kind {
+                        TyKind::Adt { def, .. } => self.lookup_def_name(*def, ext_env).is_some(),
+                        _ => true,
+                    },
+                    Option::None => true,
+                };
+                // The arguments the declaration gives each bound, of this `impl`'s.
+                let mut ak = String::from_str("#abargs ");
+                ak.push_str(self.decl_ident_name(*name).as_str());
+                let mut abargs = self.get_bargs(raw, ak.as_str(), ext_env, table);
+                if abargs.len() == 0usize { abargs = self.get_bargs(ctd, ak.as_str(), ext_env, table); }
+                let filled = match &targs {
+                    Option::Some(a) => Option::Some(self.filled_args(a, trait_name.as_str(), self_ty, ext_env, table)),
+                    Option::None => Option::None,
+                };
+                for i in 0usize..declared.len() {
+                    if !known && declared[i].as_str() != "Copy" { continue; }
+                    let mut found = false;
+                    if let Option::Some(filled) = &filled {
+                        for j in 0usize..abargs.len() {
+                            if abargs[j].1.as_str() != declared[i].as_str() { continue; }
+                            found = true;
+                            let mut want: Vec<TyId> = Vec::new();
+                            for k in 0usize..abargs[j].2.len() { want.push(self.instantiate_trait_ty(abargs[j].2[k], filled, self_ty)); }
+                            self.push_bound_use(bound_ty, declared[i].clone(), Option::Some(want), span);
+                        }
+                    }
+                    if !found { self.push_bound_use(bound_ty, declared[i].clone(), Option::None, span); }
+                }
+                let member = self.decl_ident_name(*name);
+                equalities.push((member, declared, bound_ty, filled));
+            }
+            for i in 0usize..equalities.len() {
+                self.push_bound_assoc_eqs(trait_name.as_str(), equalities[i].0.as_str(), &equalities[i].1, equalities[i].2, &equalities[i].3, &assocs, self_ty, span, ext_env, table);
+            }
+            let mut trait_args: Vec<TyId> = Vec::new();
+            if let Option::Some(tt) = im.trait_ty {
+                if let Option::Some(node) = ast.types.get(tt) {
+                    if let TypeKind::Path { path, .. } = &node.kind {
+                        if path.segs.len() > 0usize {
+                            if let Option::Some(gargs) = &path.segs[path.segs.len() - 1usize].args {
+                                for i in 0usize..gargs.len() {
+                                    if let Option::Some(a) = self.turbofish_type(&gargs[i], Option::None, ast, res_map, pmap, cmap, ext_env) {
+                                        trait_args.push(a);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let mut caller: Vec<(u32, String)> = Vec::with_capacity(self.caller_bounds.len());
+            for i in 0usize..self.caller_bounds.len() {
+                caller.push((self.caller_bounds[i].0, self.caller_bounds[i].1.clone()));
+            }
+            let no_code = match traits {
+                Option::Some((_, ctd)) => ctd.krate == CrateId::LANG && res_map.mod_tree.krate != CrateId::LANG,
+                Option::None => true,
+            };
+            self.impl_discards.push(ImplDiscard { traits, span, self_ty, args: trait_args, assocs, caller, no_code });
+        }
+        if bounds_only { return; }
+        let mut names: Vec<String> = Vec::new();
+        let mut forwards: Vec<String> = Vec::new();
+        let mut plain: Vec<String> = Vec::new();
+        for mi in 0usize..im.members.len() {
+            if let ImplMemberKind::Fn(f) = &im.members[mi].kind {
+                let name = self.decl_ident_name(f.name);
+                // Ghost code is never lowered, and a bare value performs and calls nothing.
+                if im.trait_ty.is_none() {
+                    if im.members[mi].mods.ghost_span.is_some() { continue; }
+                    if TypeChecker::plain_value(f, ast) {
+                        plain.push(name);
+                        continue;
+                    }
+                }
+                let of = match adt {
+                    Option::Some(d) => self.lookup_def_name(d, ext_env),
+                    Option::None => Option::None,
+                };
+                if let Option::Some(of) = of {
+                    if self.forwards(f, name.as_str(), of.as_str(), ast) { forwards.push(name.clone()); }
+                }
+                names.push(name);
+            }
+        }
+        let here = self.declared_here(self_ty, res_map, ext_env);
+        let of_trait = im.trait_ty.is_some();
+        let drops = trait_name.as_str() == "Drop";
+        self.impl_checks.push(ImplCheck { key, of_trait, traits, names, forwards, plain, bounds, here, drops, self_ty, span });
+    }
+
+    /// Records, for `for`, the `Item` an `impl` of `Iterator` or `IntoIter` gives the self type
+    /// `pattern`, and the items its parameters' bounds give them (`I: Iterator<Item = &T>`).
+    fn note_for_item(&mut self, key: DefId, name: &str, pattern: TyId, im: &ImplItem, ast: &AstArena, res_map: &ResolveMap, pmap: &HashMap<DefId, u32>, cmap: &HashMap<DefId, u32>, ext_env: &WorkspaceTypeEnv, table: &mut TypeTable) with Alloc {
+        let mut params: Vec<(String, u32)> = Vec::new();
+        let mut k = 0u32;
+        for g in 0usize..im.generics.len() {
+            let GenericParamAst::Type { name: pname, .. } = &im.generics[g] else { continue; };
+            params.push((self.span_ident(*pname), k));
+            k = k.wrapping_add(1u32);
+        }
+        let mut item: Option<TyId> = Option::None;
+        for mi in 0usize..im.members.len() {
+            let ImplMemberKind::AssocTyDef { name: an, ty } = &im.members[mi].kind else { continue; };
+            if self.decl_ident_name(*an).as_str() == "Item" {
+                item = Option::Some(self.item_template(*ty, &params, ast, res_map, pmap, cmap, ext_env, 16u32));
+            }
+        }
+        let Option::Some(item) = item else { return; };
+        let mut note = self.empty_note(key);
+        note.self_param_ty = Option::Some(pattern);
+        note.exec_ret_ty = item;
+        let mut k = 0u32;
+        for g in 0usize..im.generics.len() {
+            let GenericParamAst::Type { bounds, span: gspan, .. } = &im.generics[g] else { continue; };
+            for b in 0usize..bounds.len() {
+                let BoundAst::Trait { path, .. } = &bounds[b] else { continue; };
+                for s in 0usize..path.segs.len() {
+                    let Option::Some(gargs) = &path.segs[s].args else { continue; };
+                    for a in 0usize..gargs.len() {
+                        let GenericArgAst::Assoc { name: an, rhs, .. } = &gargs[a] else { continue; };
+                        if rhs.len() != 1usize || self.span_ident(*an).as_str() != "Item" { continue; }
+                        let want = self.item_template(rhs[0usize], &params, ast, res_map, pmap, cmap, ext_env, 16u32);
+                        let subject = self.alloc_ty(TyKind::Param { index: k, span: *gspan });
+                        note.param_tys.push(subject);
+                        note.param_tys.push(want);
+                    }
+                }
+            }
+            k = k.wrapping_add(1u32);
+        }
+        let mut slot = 0usize;
+        while slot < 4096usize && TypeChecker::has_trait_note(key, TypeChecker::item_slot(name, slot), ext_env, table)
+            decreases 4096usize - slot
+        {
+            slot += 1usize;
+        }
+        TypeChecker::put_trait_note(key, TypeChecker::item_slot(name, slot), note, table);
+    }
+
+    fn item_slot(name: &str, slot: usize) -> String with Alloc {
+        let mut k = String::from_str("#item ");
+        k.push_str(name);
+        k.push(' ');
+        TypeChecker::push_count(&mut k, slot);
+        k
+    }
+
+    /// An `Item` as written, keeping a parameter's `P::Item` as a projection of it.
+    fn item_template(&mut self, tid: TypeId, params: &Vec<(String, u32)>, ast: &AstArena, res_map: &ResolveMap, pmap: &HashMap<DefId, u32>, cmap: &HashMap<DefId, u32>, ext_env: &WorkspaceTypeEnv, limit: u32) -> TyId with Alloc
+        decreases limit
+    {
+        if limit == 0u32 { return self.alloc_ty(TyKind::Error); }
+        let next = limit - 1u32;
+        let Option::Some(node) = ast.types.get(tid) else { return self.alloc_ty(TyKind::Error); };
+        match &node.kind {
+            TypeKind::Ref { is_mut, inner, .. } => {
+                let i = self.item_template(*inner, params, ast, res_map, pmap, cmap, ext_env, next);
+                return self.alloc_ty(TyKind::Ref { is_mut: *is_mut, is_static: false, fallback_lifetime: Option::None, inner: i });
+            }
+            TypeKind::Tuple(ts) => {
+                let mut out: Vec<TyId> = Vec::with_capacity(ts.len());
+                for i in 0usize..ts.len() {
+                    out.push(self.item_template(ts[i], params, ast, res_map, pmap, cmap, ext_env, next));
+                }
+                return self.alloc_ty(TyKind::Tuple(out));
+            }
+            TypeKind::Path { path, .. } => {
+                if path.segs.len() == 1usize {
+                    if let PathSegKind::Ident(s0) = path.segs[0usize].kind {
+                        let pname = self.span_ident(s0);
+                        for i in 0usize..params.len() {
+                            if params[i].0.as_str() == pname.as_str() {
+                                return self.alloc_ty(TyKind::Param { index: params[i].1, span: node.span });
+                            }
+                        }
+                    }
+                }
+                if path.segs.len() == 2usize {
+                    if let (PathSegKind::Ident(s0), PathSegKind::Ident(s1)) = (path.segs[0usize].kind, path.segs[1usize].kind) {
+                        let pname = self.span_ident(s0);
+                        if self.span_ident(s1).as_str() == "Item" {
+                            for i in 0usize..params.len() {
+                                if params[i].0.as_str() != pname.as_str() { continue; }
+                                let p = self.alloc_ty(TyKind::Param { index: params[i].1, span: node.span });
+                                return match self.item_proj(p, ext_env) {
+                                    Option::Some(t) => t,
+                                    Option::None => self.alloc_ty(TyKind::Error),
+                                };
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        self.lower_type(tid, ast, res_map, pmap, cmap, ext_env, 32u32)
+    }
+
+    /// Whether `lang`'s `Iterator` is loaded, as it is wherever the libraries are.
+    fn libs_loaded(&self, ext_env: &WorkspaceTypeEnv) -> bool with Alloc {
+        let key = (String::from_str("Iterator"), String::from_str("Item"));
+        self.trait_name_assoc.contains_key(&key) || ext_env.trait_name_assoc.contains_key(&key)
+    }
+
+    /// `<ty as Iterator>::Item`.
+    fn item_proj(&mut self, ty: TyId, ext_env: &WorkspaceTypeEnv) -> Option<TyId> with Alloc {
+        let key = (String::from_str("Iterator"), String::from_str("Item"));
+        let ad = match self.trait_name_assoc.get(&key) {
+            Option::Some(d) => *d,
+            Option::None => *ext_env.trait_name_assoc.get(&key)?,
+        };
+        Option::Some(self.alloc_ty(TyKind::AssocProj { self_ty: ty, trait_ref: TraitRef { def: ad, args: Vec::new() }, assoc_def: ad }))
+    }
+
+    /// What `for` takes from a value of type `ty`: the element of an array, slice or vector, by
+    /// reference where `ty` refers to one, else its `IntoIter::Item`. None where it cannot be told.
+    fn for_item(&mut self, ty: TyId, ext_env: &WorkspaceTypeEnv, table: &TypeTable, limit: u32) -> Option<TyId> with Alloc
+        decreases limit
+    {
+        if limit == 0u32 { return Option::None; }
+        let next = limit - 1u32;
+        let t = self.normalize_proj_mut(ty, 16u32);
+        let mut elem: Option<TyId> = Option::None;
+        let mut reference: Option<(bool, TyId)> = Option::None;
+        let mut adt: Option<(DefId, Option<TyId>)> = Option::None;
+        {
+            let Option::Some(x) = self.arena.tys.get(t) else { return Option::None; };
+            match &x.kind {
+                TyKind::Array { elem: e, .. } | TyKind::Slice(e) => elem = Option::Some(*e),
+                TyKind::Ref { is_mut, inner, .. } => reference = Option::Some((*is_mut, *inner)),
+                TyKind::Adt { def, args } => {
+                    let mut first: Option<TyId> = Option::None;
+                    if args.len() > 0usize {
+                        if let GenericArgTy::Type(a) = &args[0usize] { first = Option::Some(*a); }
+                    }
+                    adt = Option::Some((*def, first));
+                }
+                TyKind::Param { .. } | TyKind::AssocProj { .. } => {}
+                TyKind::Error => return Option::Some(t),
+                _ => return Option::None,
+            }
+        }
+        if let Option::Some(e) = elem { return Option::Some(e); }
+        if let Option::Some((is_mut, inner)) = reference {
+            let r = self.normalize_proj_mut(inner, 16u32);
+            let mut seq: Option<TyId> = match self.arena.tys.get(r) {
+                Option::Some(x) => match &x.kind { TyKind::Array { elem, .. } | TyKind::Slice(elem) => Option::Some(*elem), _ => Option::None },
+                Option::None => Option::None,
+            };
+            if seq.is_none() { seq = self.vec_elem_of(r, ext_env); }
+            if let Option::Some(e) = seq {
+                return Option::Some(self.alloc_ty(TyKind::Ref { is_mut, is_static: false, fallback_lifetime: Option::None, inner: e }));
+            }
+            // An `IntoIter` of the reference itself, else of what it refers to.
+            let mut own: Option<DefId> = Option::None;
+            if let Option::Some(x) = self.arena.tys.get(r) {
+                if let TyKind::Adt { def, .. } = &x.kind { own = Option::Some(*def); }
+            }
+            if let Option::Some(def) = own {
+                let key = self.note_def(def, ext_env);
+                if let Option::Some(item) = self.impl_item(key, t, ext_env, table, next) { return Option::Some(item); }
+            }
+            return self.for_item(r, ext_env, table, next);
+        }
+        if let Option::Some((def, first)) = adt {
+            if self.is_lang_def("range", def, ext_env) || self.is_lang_def("range_inclusive", def, ext_env) {
+                return first;
+            }
+            if let Option::Some(e) = self.vec_elem_of(t, ext_env) { return Option::Some(e); }
+            let key = self.note_def(def, ext_env);
+            return self.impl_item(key, t, ext_env, table, next);
+        }
+        // A type parameter or projection: what its bounds say, else the projection itself.
+        let p = self.item_proj(t, ext_env)?;
+        Option::Some(self.normalize_proj_mut(p, 16u32))
+    }
+
+    /// The element of a `std` vector held by value.
+    fn vec_elem_of(&mut self, ty: TyId, ext_env: &WorkspaceTypeEnv) -> Option<TyId> with Alloc {
+        let adt = match self.arena.tys.get(self.resolve_ty(ty)) {
+            Option::Some(x) => match &x.kind { TyKind::Adt { .. } => true, _ => false },
+            Option::None => false,
+        };
+        if adt { self.std_vec_elem(ty, ext_env) } else { Option::None }
+    }
+
+    /// The item of the first `IntoIter`, else `Iterator`, `impl` keyed `key` that takes `ty`.
+    fn impl_item(&mut self, key: DefId, ty: TyId, ext_env: &WorkspaceTypeEnv, table: &TypeTable, limit: u32) -> Option<TyId> with Alloc
+        decreases limit
+    {
+        if limit == 0u32 { return Option::None; }
+        let next = limit - 1u32;
+        for tr in 0usize..2usize {
+            let name = if tr == 0usize { "IntoIter" } else { "Iterator" };
+            for slot in 0usize..4096usize {
+                let k = (key, TypeChecker::item_slot(name, slot));
+                let (note, foreign) = match table.trait_methods.get(&k) {
+                    Option::Some(n) => (n, false),
+                    Option::None => match ext_env.trait_methods.get(&k) {
+                        Option::Some(n) => (n, true),
+                        Option::None => break,
+                    },
+                };
+                let Option::Some(mut pattern) = note.self_param_ty else { continue; };
+                let mut template = note.exec_ret_ty;
+                let mut eqs = copy_tys(&note.param_tys);
+                if foreign {
+                    pattern = self.import_ext_ty(pattern, ext_env);
+                    template = self.import_ext_ty(template, ext_env);
+                    for i in 0usize..eqs.len() { eqs[i] = self.import_ext_ty(eqs[i], ext_env); }
+                }
+                let mut binds: HashMap<u32, TyId> = HashMap::new();
+                if !self.impl_takes(pattern, ty, false, &mut binds, ext_env, 32u32) { continue; }
+                let mut i = 0usize;
+                while i + 1usize < eqs.len()
+                    decreases eqs.len() - i
+                {
+                    if let Option::Some(subject) = self.item_subst(eqs[i], &binds, ext_env, table, next) {
+                        if let Option::Some(got) = self.for_item(subject, ext_env, table, next) {
+                            self.item_bind(eqs[i + 1usize], got, &mut binds, 16u32);
+                        }
+                    }
+                    i += 2usize;
+                }
+                return self.item_subst(template, &binds, ext_env, table, next);
+            }
+        }
+        Option::None
+    }
+
+    /// `template`, an `impl`'s `Item`, with its parameters as `binds` gives them.
+    fn item_subst(&mut self, template: TyId, binds: &HashMap<u32, TyId>, ext_env: &WorkspaceTypeEnv, table: &TypeTable, limit: u32) -> Option<TyId> with Alloc
+        decreases limit
+    {
+        if limit == 0u32 { return Option::None; }
+        let next = limit - 1u32;
+        let t = self.resolve_ty(template);
+        let mut tag: u8 = 0u8;
+        let mut is_mut = false;
+        let mut inner = t;
+        let mut parts: Vec<TyId> = Vec::new();
+        let mut adt: Option<(DefId, Vec<GenericArgTy>)> = Option::None;
+        let mut len = ConstVal::U64(0u64);
+        {
+            let Option::Some(x) = self.arena.tys.get(t) else { return Option::None; };
+            match &x.kind {
+                TyKind::Param { index, .. } => {
+                    return match binds.get(index) { Option::Some(b) => Option::Some(*b), Option::None => Option::None };
+                }
+                TyKind::Ref { is_mut: m, inner: i, .. } => { tag = 1u8; is_mut = *m; inner = *i; }
+                TyKind::RawPtr { is_mut: m, inner: i } => { tag = 2u8; is_mut = *m; inner = *i; }
+                TyKind::Slice(e) => { tag = 3u8; inner = *e; }
+                TyKind::Array { elem, len: l } => { tag = 4u8; inner = *elem; len = *l; }
+                TyKind::Tuple(ts) => { tag = 5u8; for i in 0usize..ts.len() { parts.push(ts[i]); } }
+                TyKind::Adt { def, args } => {
+                    tag = 6u8;
+                    let mut cloned: Vec<GenericArgTy> = Vec::with_capacity(args.len());
+                    for i in 0usize..args.len() { cloned.push(clone_generic_arg(&args[i], 16u32)); }
+                    adt = Option::Some((*def, cloned));
+                }
+                TyKind::AssocProj { self_ty, .. } => { tag = 7u8; inner = *self_ty; }
+                TyKind::Error => return Option::None,
+                _ => return Option::Some(t),
+            }
+        }
+        if tag == 5u8 {
+            let mut out: Vec<TyId> = Vec::with_capacity(parts.len());
+            for i in 0usize..parts.len() { out.push(self.item_subst(parts[i], binds, ext_env, table, next)?); }
+            return Option::Some(self.alloc_ty(TyKind::Tuple(out)));
+        }
+        if tag == 6u8 {
+            let Option::Some((def, args)) = adt else { return Option::None; };
+            let mut out: Vec<GenericArgTy> = Vec::with_capacity(args.len());
+            for i in 0usize..args.len() {
+                match &args[i] {
+                    GenericArgTy::Type(a) => out.push(GenericArgTy::Type(self.item_subst(*a, binds, ext_env, table, next)?)),
+                    other => out.push(clone_generic_arg(other, 16u32)),
+                }
+            }
+            return Option::Some(self.alloc_ty(TyKind::Adt { def, args: out }));
+        }
+        let n = self.item_subst(inner, binds, ext_env, table, next)?;
+        if tag == 7u8 { return self.for_item(n, ext_env, table, next); }
+        let kind = if tag == 1u8 {
+            TyKind::Ref { is_mut, is_static: false, fallback_lifetime: Option::None, inner: n }
+        } else if tag == 2u8 {
+            TyKind::RawPtr { is_mut, inner: n }
+        } else if tag == 3u8 {
+            TyKind::Slice(n)
+        } else {
+            TyKind::Array { elem: n, len }
+        };
+        Option::Some(self.alloc_ty(kind))
+    }
+
+    /// Binds the parameters of `want`, a bound's `Item`, from the item `got`.
+    fn item_bind(&self, want: TyId, got: TyId, binds: &mut HashMap<u32, TyId>, limit: u32) with Alloc
+        decreases limit
+    {
+        if limit == 0u32 { return; }
+        let next = limit - 1u32;
+        let g = self.resolve_ty(got);
+        let (Option::Some(w), Option::Some(x)) = (self.arena.tys.get(self.resolve_ty(want)), self.arena.tys.get(g)) else { return; };
+        match (&w.kind, &x.kind) {
+            (TyKind::Param { index, .. }, _) => {
+                if !binds.contains_key(index) { let _ = binds.insert(*index, g); }
+            }
+            (TyKind::Ref { inner: wi, .. }, TyKind::Ref { inner: gi, .. }) => self.item_bind(*wi, *gi, binds, next),
+            (TyKind::Tuple(ws), TyKind::Tuple(gs)) => {
+                for i in 0usize..ws.len() {
+                    if i < gs.len() { self.item_bind(ws[i], gs[i], binds, next); }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Whether the method is only a value: a literal body, with no row and no contract.
+    fn plain_value(f: &FnItem, ast: &AstArena) -> bool {
+        if f.tail.row.is_some() || f.tail.clauses.len != 0u32 { return false; }
+        let Option::Some(bid) = f.body else { return false; };
+        let Option::Some(block) = ast.blocks.get(bid) else { return false; };
+        if block.stmts.len() != 0u32 { return false; }
+        let Option::Some(tail) = block.tail else { return false; };
+        match ast.exprs.get(tail) {
+            Option::Some(e) => match &e.kind { ExprKind::Lit(_) => true, _ => false },
+            Option::None => false,
+        }
+    }
+
+    /// The note key of the `impl` number `slot` of `name` for one self type key.
+    fn impl_slot(name: &str, slot: usize) -> String with Alloc {
+        let mut k = String::from_str("#impl ");
+        k.push_str(name);
+        if slot > 0usize {
+            k.push(' ');
+            TypeChecker::push_count(&mut k, slot);
+        }
+        k
+    }
+
+    fn has_impl(&self, key: DefId, name: &str, ext_env: &WorkspaceTypeEnv, table: &TypeTable) -> bool with Alloc {
+        TypeChecker::has_trait_note(key, TypeChecker::impl_slot(name, 0usize), ext_env, table)
+    }
+
+    /// Records an `impl` or derive of `name` for types keyed `key`: of the self type `pattern`
+    /// under `conds` on the `impl`'s parameters and `wheres` on types that name them; with no
+    /// pattern, of every argument list, under `conds` on argument positions.
+    fn note_impl(&mut self, key: DefId, name: &str, pattern: Option<TyId>, conds: &Vec<(u32, String)>, wheres: &Vec<(TyId, String)>,
+        targs: &Option<Vec<TyId>>, ext_env: &WorkspaceTypeEnv, table: &mut TypeTable) -> usize with Alloc {
+        let mut row = EffectRow::empty();
+        for i in 0usize..conds.len() {
+            let mut atom = String::from_str("C");
+            for _ in 0u32..conds[i].0 { atom.push('#'); }
+            atom.push(' ');
+            atom.push_str(conds[i].1.as_str());
+            row.push_unique(EffectAtom::Written(atom));
+        }
+        let mut note = self.empty_note(key);
+        for i in 0usize..wheres.len() {
+            let mut atom = String::from_str("W");
+            for _ in 0usize..i { atom.push('#'); }
+            atom.push(' ');
+            atom.push_str(wheres[i].1.as_str());
+            row.push_unique(EffectAtom::Written(atom));
+            note.param_tys.push(wheres[i].0);
+        }
+        // The trait's arguments, or that they are not known.
+        match targs {
+            Option::Some(a) => for i in 0usize..a.len() { note.ghost_ret_tys.push(a[i]); },
+            Option::None => row.push_unique(EffectAtom::Written(String::from_str("U"))),
+        }
+        note.effect_row = row;
+        note.self_param_ty = pattern;
+        let mut slot = 0usize;
+        while slot < 4096usize && TypeChecker::has_trait_note(key, TypeChecker::impl_slot(name, slot), ext_env, table)
+            decreases 4096usize - slot
+        {
+            slot += 1usize;
+        }
+        TypeChecker::put_trait_note(key, TypeChecker::impl_slot(name, slot), note, table);
+        slot
+    }
+
+    /// A noted atom `<tag>#.. <text>` as (number of `#`s, text).
+    fn counted_atom(a: &str) -> Option<(u32, String)> with Alloc {
+        let b = a.as_bytes();
+        let mut n = 0u32;
+        let mut at = 1usize;
+        while at < b.len() && b[at] == 35u8
+            decreases b.len() - at
+        {
+            n = n.wrapping_add(1u32);
+            at += 1usize;
+        }
+        match a.get(at + 1usize, a.len()) {
+            Option::Some(t) => Option::Some((n, String::from_str(t))),
+            Option::None => Option::None,
+        }
+    }
+
+    /// An `Fn*` bound on a parameter the self type does not name is one the trait's arguments
+    /// bind, which no use of the `impl` checks: a closure taking `&mut` could be given where the
+    /// bound passes `&`. Such an `impl` is refused.
+    fn refuse_unchecked_fn_bounds(&mut self, im: &ImplItem, ast: &AstArena) with Diag + Alloc {
+        if im.trait_ty.is_none() { return; }
+        let Option::Some(node) = ast.types.get(im.self_ty) else { return; };
+        let selfty = self.span_ident(node.span);
+        let mut unnamed: Vec<String> = Vec::new();
+        for g in 0usize..im.generics.len() {
+            let GenericParamAst::Type { name, bounds, .. } = &im.generics[g] else { continue; };
+            let n = self.span_ident(*name);
+            if names_word(selfty.as_str(), n.as_str()) { continue; }
+            for b in 0usize..bounds.len() { self.refuse_fn_bound(&bounds[b]); }
+            unnamed.push(n);
+        }
+        for wi in 0usize..im.where_preds.len() {
+            let WherePredAst::Bound { subject, bounds, .. } = &im.where_preds[wi] else { continue; };
+            let Option::Some(s) = ast.types.get(*subject) else { continue; };
+            let s = self.span_ident(s.span);
+            for u in 0usize..unnamed.len() {
+                if unnamed[u].as_str() != s.as_str() { continue; }
+                for b in 0usize..bounds.len() { self.refuse_fn_bound(&bounds[b]); }
+            }
+        }
+    }
+
+    fn refuse_fn_bound(&self, b: &BoundAst) with Diag + Alloc {
+        let BoundAst::Trait { path, fn_sugar: Option::Some(_), .. } = b else { return; };
+        emit_type_diag("unchecked-fn-bound", DiagSeverity::Error, "an `Fn` bound on a parameter the self type does not name is not checked where the `impl` is used; not supported", Option::Some(path.span), Option::None);
+    }
+
+    /// An `impl`'s `Fn*` bounds on its parameters, as `where` entries of what they take and return:
+    /// a use of the `impl` must meet them.
+    fn push_fn_sig_wheres(&mut self, generics: &[GenericParamAst], preds: &[WherePredAst], ast: &AstArena, res_map: &ResolveMap, pmap: &HashMap<DefId, u32>, cmap: &HashMap<DefId, u32>, ext_env: &WorkspaceTypeEnv, out: &mut Vec<(TyId, String)>) with Alloc {
+        let mut k = 0u32;
+        for g in 0usize..generics.len() {
+            let GenericParamAst::Type { bounds, .. } = &generics[g] else { continue; };
+            for b in 0usize..bounds.len() {
+                self.push_fn_sig_where(k, &bounds[b], ast, res_map, pmap, cmap, ext_env, out);
+            }
+            k = k.wrapping_add(1u32);
+        }
+        for wi in 0usize..preds.len() {
+            let WherePredAst::Bound { subject, bounds, .. } = &preds[wi] else { continue; };
+            let t = self.lower_type(*subject, ast, res_map, pmap, cmap, ext_env, 16u32);
+            let at = match self.arena.tys.get(t) {
+                Option::Some(x) => match &x.kind { TyKind::Param { index, .. } => Option::Some(*index), _ => Option::None },
+                Option::None => Option::None,
+            };
+            let Option::Some(at) = at else { continue; };
+            for b in 0usize..bounds.len() {
+                self.push_fn_sig_where(at, &bounds[b], ast, res_map, pmap, cmap, ext_env, out);
+            }
+        }
+    }
+
+    /// The entry `#fnsig` with `k` `#`s: a tuple of what the bound takes, then what it returns.
+    fn push_fn_sig_where(&mut self, k: u32, b: &BoundAst, ast: &AstArena, res_map: &ResolveMap, pmap: &HashMap<DefId, u32>, cmap: &HashMap<DefId, u32>, ext_env: &WorkspaceTypeEnv, out: &mut Vec<(TyId, String)>) with Alloc {
+        let BoundAst::Trait { fn_sugar: Option::Some(sugar), .. } = b else { return; };
+        let mut ts = self.sugar_param_tys(sugar, ast, res_map, pmap, cmap, ext_env);
+        ts.push(self.sugar_ret_ty(sugar, ast, res_map, pmap, cmap, ext_env));
+        let mut name = String::from_str("#fnsig ");
+        for _ in 0u32..k { name.push('#'); }
+        out.push((self.alloc_ty(TyKind::Tuple(ts)), name));
+    }
+
+    /// Whether what the `impl`'s parameter is bound to meets the `#fnsig` entry `name`, whose
+    /// tuple is `sig`.
+    fn fn_sig_met(&mut self, name: &str, sig: TyId, binds: &HashMap<u32, TyId>, ext_env: &WorkspaceTypeEnv) -> bool with Alloc {
+        let k = u32::truncate(name.len() - "#fnsig ".len());
+        // A parameter the self type does not name is one of the trait's arguments.
+        let Option::Some(f) = binds.get(&k) else { return true; };
+        let f = *f;
+        let mut have: Vec<TyId> = Vec::new();
+        if let Option::Some(x) = self.arena.tys.get(sig) {
+            if let TyKind::Tuple(ts) = &x.kind {
+                for i in 0usize..ts.len() { have.push(ts[i]); }
+            }
+        }
+        let Option::Some(ret) = have.pop() else { return false; };
+        match self.value_call_sig(f) {
+            Option::Some((want, got)) => {
+                for i in 0usize..want.len() {
+                    if i < have.len() && self.takes_more_mut(want[i], have[i], 8u32) { return false; }
+                }
+                !self.takes_more_mut(ret, got, 8u32)
+            }
+            Option::None => {
+                if !self.libs_loaded(ext_env) { return true; }
+                for i in 0usize..have.len() {
+                    if self.is_shared_ref(have[i]) { return false; }
+                }
+                !self.holds_mut(ret, 8u32)
+            }
+        }
+    }
+
+    /// Whether an `impl` or derive of `name` for types keyed `key` covers `ty` at the trait
+    /// arguments `want`; none if there is no such `impl`.
+    fn impls_cover(&mut self, key: DefId, name: &str, ty: TyId, want: &Option<Vec<TyId>>, caller: &Vec<(u32, String)>, wheres: &Vec<(TyId, String)>, self_trait: &str, ext_env: &WorkspaceTypeEnv, table: &TypeTable, fuel: u32) -> Option<bool> with Alloc
+        decreases fuel
+    {
+        let mut found = false;
+        for slot in 0usize..4096usize {
+            let k = (key, TypeChecker::impl_slot(name, slot));
+            let (note, foreign) = match table.trait_methods.get(&k) {
+                Option::Some(n) => (n, false),
+                Option::None => match ext_env.trait_methods.get(&k) {
+                    Option::Some(n) => (n, true),
+                    Option::None => break,
+                },
+            };
+            let mut atoms: Vec<String> = Vec::new();
+            for i in 0usize..note.effect_row.atoms.len() {
+                if let EffectAtom::Written(a) = &note.effect_row.atoms[i] { atoms.push(a.clone()); }
+            }
+            let mut known = true;
+            for i in 0usize..atoms.len() {
+                if atoms[i].as_str() == "U" { known = false; }
+            }
+            let mut pattern = note.self_param_ty;
+            let mut subjects = copy_tys(&note.param_tys);
+            let mut targs = copy_tys(&note.ghost_ret_tys);
+            if foreign {
+                if let Option::Some(p) = pattern { pattern = Option::Some(self.import_ext_ty(p, ext_env)); }
+                for i in 0usize..subjects.len() { subjects[i] = self.import_ext_ty(subjects[i], ext_env); }
+                for i in 0usize..targs.len() { targs[i] = self.import_ext_ty(targs[i], ext_env); }
+            }
+            let mut prefix = String::from_str("#bargs ");
+            prefix.push_str(TypeChecker::impl_slot(name, slot).as_str());
+            let bargs = self.get_bargs(key, prefix.as_str(), ext_env, table);
+            let mut eq_prefix = String::from_str("#assoceq ");
+            eq_prefix.push_str(TypeChecker::impl_slot(name, slot).as_str());
+            let eqs = self.get_bargs(key, eq_prefix.as_str(), ext_env, table);
+            let have = if known { Option::Some(targs) } else { Option::None };
+            found = true;
+            if self.impl_covers(&atoms, pattern, &subjects, &have, &bargs, &eqs, name, ty, want, caller, wheres, self_trait, ext_env, table, fuel) {
+                return Option::Some(true);
+            }
+        }
+        if found { Option::Some(false) } else { Option::None }
+    }
+
+    /// Whether the noted `impl` of `name` with the trait arguments `have` takes `ty` at `want`,
+    /// its conditions met; `bargs` are the arguments those write, and `eqs` its equality bounds on
+    /// projections.
+    fn impl_covers(&mut self, atoms: &Vec<String>, pattern: Option<TyId>, subjects: &Vec<TyId>, have: &Option<Vec<TyId>>,
+        bargs: &Vec<(TyId, String, Vec<TyId>)>, eqs: &Vec<(TyId, String, Vec<TyId>)>, name: &str, ty: TyId, want: &Option<Vec<TyId>>,
+        caller: &Vec<(u32, String)>, wheres: &Vec<(TyId, String)>, self_trait: &str, ext_env: &WorkspaceTypeEnv, table: &TypeTable,
+        fuel: u32) -> bool with Alloc
+        decreases fuel
+    {
+        if fuel == 0u32 { return false; }
+        let f = fuel - 1u32;
+        let mut binds: HashMap<u32, TyId> = HashMap::new();
+        let mut args: Vec<GenericArgTy> = Vec::new();
+        if let Option::Some(p) = pattern {
+            if !self.impl_takes(p, ty, false, &mut binds, ext_env, 32u32) { return false; }
+            // The trait's arguments, which bind parameters the self type does not name.
+            if let Option::Some(h) = have {
+                if let Option::Some(w) = want {
+                    if !self.args_agree(h, p, w, ty, name, false, &mut binds, ext_env, table) { return false; }
+                }
+            }
+        } else if let Option::Some(x) = self.arena.tys.get(self.resolve_ty(ty)) {
+            if let TyKind::Adt { args: xs, .. } = &x.kind {
+                for i in 0usize..xs.len() { args.push(clone_generic_arg(&xs[i], 16u32)); }
+            }
+        }
+        // Parameters an equality bound on a projection fixes.
+        if pattern.is_some() && !self.bind_by_eqs(eqs, &mut binds, ext_env) { return false; }
+        // The `impl`'s parameters as `ty` binds them.
+        let mut top = 0u32;
+        binds.for_each(|k, _| { if *k < 64u32 && *k >= top { top = *k + 1u32; } });
+        let mut subst: Vec<GenericArgTy> = Vec::new();
+        for i in 0u32..top {
+            match binds.get(&i) {
+                Option::Some(b) => subst.push(GenericArgTy::Type(*b)),
+                Option::None => subst.push(GenericArgTy::Lifetime(0u32)),
+            }
+        }
+        // For the conditions' own arguments, where an unbound one is anything.
+        let mut wild: Vec<GenericArgTy> = Vec::new();
+        for i in 0u32..64u32 {
+            let t = match binds.get(&i) { Option::Some(b) => *b, Option::None => self.alloc_ty(TyKind::Error) };
+            wild.push(GenericArgTy::Type(t));
+        }
+        for i in 0usize..atoms.len() {
+            let Option::Some((n, trait_name)) = TypeChecker::counted_atom(atoms[i].as_str()) else { continue; };
+            if atoms[i].starts_with("W") && trait_name.starts_with("#fnsig ") {
+                if n as usize >= subjects.len() { return false; }
+                let sig = self.subst_ty(subjects[n as usize], subst.as_slice());
+                if !self.fn_sig_met(trait_name.as_str(), sig, &binds, ext_env) { return false; }
+                continue;
+            }
+            let on_where = atoms[i].starts_with("W");
+            let subject = if on_where {
+                if n as usize >= subjects.len() { return false; }
+                // A parameter only an equality bound names, not fixed: nothing shows it.
+                for k in 0usize..eqs.len() {
+                    for p in 0u32..64u32 {
+                        if eqs[k].2.len() > 0usize && !binds.contains_key(&p) && self.names_param(eqs[k].2[0usize], p, 32u32)
+                            && self.names_param(subjects[n as usize], p, 32u32)
+                        {
+                            return false;
+                        }
+                    }
+                }
+                self.subst_ty(subjects[n as usize], subst.as_slice())
+            } else if pattern.is_some() {
+                match binds.get(&n) {
+                    Option::Some(b) => *b,
+                    Option::None => {
+                        // A parameter only the trait's arguments or an equality bound name, which
+                        // were not told: the condition cannot be shown.
+                        let mut named = have.is_none();
+                        if let Option::Some(h) = have {
+                            for k in 0usize..h.len() {
+                                if self.mentions_param(h[k], n, 16u32) { named = true; }
+                            }
+                        }
+                        for k in 0usize..eqs.len() {
+                            if eqs[k].2.len() > 0usize && self.names_param(eqs[k].2[0usize], n, 32u32) { named = true; }
+                        }
+                        if named { return false; }
+                        continue
+                    }
+                }
+            } else {
+                if n as usize >= args.len() { continue; }
+                match &args[n as usize] { GenericArgTy::Type(a) => *a, _ => continue }
+            };
+            let mut wanted: Vec<Vec<TyId>> = Vec::new();
+            for j in 0usize..bargs.len() {
+                if trait_name.as_str() == "Discard" || bargs[j].1.as_str() != trait_name.as_str() { continue; }
+                let on = if on_where {
+                    let mut none: HashMap<u32, TyId> = HashMap::new();
+                    self.impl_takes(subjects[n as usize], bargs[j].0, true, &mut none, ext_env, 32u32)
+                } else {
+                    match self.arena.tys.get(self.resolve_ty(bargs[j].0)) {
+                        Option::Some(x) => match &x.kind { TyKind::Param { index, .. } => *index == n, _ => false },
+                        Option::None => false,
+                    }
+                };
+                if !on { continue; }
+                let mut one: Vec<TyId> = Vec::new();
+                for k in 0usize..bargs[j].2.len() { one.push(self.subst_ty(bargs[j].2[k], wild.as_slice())); }
+                wanted.push(one);
+            }
+            if wanted.len() == 0usize {
+                self.want_args = Option::None;
+                if !self.bound_met(subject, trait_name.as_str(), caller, wheres, self_trait, ext_env, table, f) { return false; }
+            }
+            for j in 0usize..wanted.len() {
+                self.want_args = Option::Some(copy_tys(&wanted[j]));
+                if !self.bound_met(subject, trait_name.as_str(), caller, wheres, self_trait, ext_env, table, f) { return false; }
+            }
+        }
+        true
+    }
+
+    /// Whether an `impl` for the self type `pat` takes `ty` in, binding its parameters in `binds`;
+    /// with `exact`, whether the two are one type. Refused where unsure.
+    fn impl_takes(&self, pat: TyId, ty: TyId, exact: bool, binds: &mut HashMap<u32, TyId>, ext_env: &WorkspaceTypeEnv, limit: u32) -> bool with Alloc
+        decreases limit
+    {
+        if limit == 0u32 { return false; }
+        let next = limit - 1u32;
+        let rp = self.resolve_ty(pat);
+        let ra = self.normalize_proj(ty, 16u32);
+        let (Option::Some(p), Option::Some(a)) = (self.arena.tys.get(rp), self.arena.tys.get(ra)) else { return false; };
+        match (&p.kind, &a.kind) {
+            (TyKind::Param { index, .. }, _) => {
+                let i = *index;
+                if exact {
+                    return match &a.kind { TyKind::Param { index: j, .. } => *j == i, _ => false };
+                }
+                if let Option::Some(prev) = binds.get(&i) {
+                    let prev = *prev;
+                    let mut none: HashMap<u32, TyId> = HashMap::new();
+                    return self.impl_takes(prev, ra, true, &mut none, ext_env, next);
+                }
+                let _ = binds.insert(i, ra);
+                true
+            }
+            (_, TyKind::Error) => true,
+            (TyKind::Prim(x), TyKind::Prim(y)) => *x == *y,
+            (TyKind::Ref { is_mut: m1, inner: x, .. }, TyKind::Ref { is_mut: m2, inner: y, .. }) => {
+                *m1 == *m2 && self.impl_takes(*x, *y, exact, binds, ext_env, next)
+            }
+            (TyKind::RawPtr { is_mut: m1, inner: x }, TyKind::RawPtr { is_mut: m2, inner: y }) => {
+                *m1 == *m2 && self.impl_takes(*x, *y, exact, binds, ext_env, next)
+            }
+            (TyKind::Slice(x), TyKind::Slice(y)) => self.impl_takes(*x, *y, exact, binds, ext_env, next),
+            (TyKind::GhostFn { params: xs, ret: x }, TyKind::GhostFn { params: ys, ret: y }) => {
+                if xs.len() != ys.len() { return false; }
+                for i in 0usize..xs.len() {
+                    if !self.impl_takes(xs[i], ys[i], exact, binds, ext_env, next) { return false; }
+                }
+                self.impl_takes(*x, *y, exact, binds, ext_env, next)
+            }
+            (TyKind::Array { elem: x, len: l1 }, TyKind::Array { elem: y, len: l2 }) => {
+                let any_len = match l1 { ConstVal::Param(_) => !exact, _ => false };
+                (any_len || *l1 == *l2) && self.impl_takes(*x, *y, exact, binds, ext_env, next)
+            }
+            (TyKind::Tuple(xs), TyKind::Tuple(ys)) => {
+                if xs.len() != ys.len() { return false; }
+                for i in 0usize..xs.len() {
+                    if !self.impl_takes(xs[i], ys[i], exact, binds, ext_env, next) { return false; }
+                }
+                true
+            }
+            (TyKind::AssocProj { self_ty: x, assoc_def: d1, .. }, TyKind::AssocProj { self_ty: y, assoc_def: d2, .. }) => {
+                self.note_def(*d1, ext_env) == self.note_def(*d2, ext_env) && self.impl_takes(*x, *y, exact, binds, ext_env, next)
+            }
+            (TyKind::Adt { def: d1, args: xs }, TyKind::Adt { def: d2, args: ys }) => {
+                if self.note_def(*d1, ext_env) != self.note_def(*d2, ext_env) || xs.len() != ys.len() { return false; }
+                for i in 0usize..xs.len() {
+                    let same = match (&xs[i], &ys[i]) {
+                        (GenericArgTy::Type(x), GenericArgTy::Type(y)) => self.impl_takes(*x, *y, exact, binds, ext_env, next),
+                        (GenericArgTy::Const(x), GenericArgTy::Const(y)) => {
+                            let any = match x { ConstVal::Param(_) => !exact, _ => false };
+                            any || *x == *y
+                        }
+                        (GenericArgTy::Effect(_), GenericArgTy::Effect(_)) => true,
+                        (GenericArgTy::Lifetime(_), GenericArgTy::Lifetime(_)) => true,
+                        _ => false,
+                    };
+                    if !same { return false; }
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether a value of `ty` may be linear, so that nothing may drop or copy it unnoticed: a
+    /// `linear` type, a type parameter, associated type or `Self` relaxed with `?Discard`, or
+    /// something holding one.
+    fn may_be_linear(&mut self, ty: TyId, caller: &Vec<(u32, String)>, self_trait: &str, ext_env: &WorkspaceTypeEnv, table: &TypeTable, fuel: u32) -> bool with Alloc
+        decreases fuel
+    {
+        if fuel == 0u32 { return true; }
+        let f = fuel - 1u32;
+        let t = self.normalize_proj(ty, 16u32);
+        let mut parts: Vec<TyId> = Vec::new();
+        let mut assoc: Option<(TyId, DefId)> = Option::None;
+        {
+            let Option::Some(x) = self.arena.tys.get(t) else { return false; };
+            match &x.kind {
+                TyKind::Param { index, .. } => {
+                    let i = *index;
+                    if i == u32::MAX { return self.relaxes_self(self_trait, ext_env, table); }
+                    let mut relaxed = false;
+                    for c in 0usize..caller.len() {
+                        if caller[c].0 != i { continue; }
+                        if caller[c].1.as_str() == "?Discard" {
+                            relaxed = true;
+                        } else if self.trait_implies(caller[c].1.as_str(), "Discard", ext_env, table) {
+                            return false;
+                        }
+                    }
+                    return relaxed;
+                }
+                TyKind::AssocProj { self_ty, assoc_def, .. } => assoc = Option::Some((*self_ty, *assoc_def)),
+                TyKind::Adt { def, args } => {
+                    if self.is_linear_def(*def, ext_env) { return true; }
+                    for i in 0usize..args.len() {
+                        if let GenericArgTy::Type(a) = &args[i] { parts.push(*a); }
+                    }
+                }
+                TyKind::Tuple(ts) => {
+                    for i in 0usize..ts.len() { parts.push(ts[i]); }
+                }
+                TyKind::Array { elem, .. } => parts.push(*elem),
+                TyKind::Slice(elem) => parts.push(*elem),
+                _ => return false,
+            }
+        }
+        if let Option::Some((ps, ad)) = assoc {
+            if let Option::Some(bound) = self.plain_proj(ps, ad, ext_env, table) {
+                return self.may_be_linear(bound, caller, self_trait, ext_env, table, f);
+            }
+            return self.relaxed_assoc(ad, ext_env, table) && !self.declared_bound(ad, "Discard", ext_env, table);
+        }
+        for i in 0usize..parts.len() {
+            if self.may_be_linear(parts[i], caller, self_trait, ext_env, table, f) { return true; }
+        }
+        false
+    }
+
+    /// Whether the declaration of the associated type `ad` relaxes `Discard`.
+    fn relaxed_assoc(&self, ad: DefId, ext_env: &WorkspaceTypeEnv, table: &TypeTable) -> bool with Alloc {
+        TypeChecker::has_trait_note(ad, String::from_str("#relaxed"), ext_env, table)
+            || TypeChecker::has_trait_note(self.note_def(ad, ext_env), String::from_str("#relaxed"), ext_env, table)
+    }
+
+    /// Whether the trait named `self_trait` relaxes `Discard` of its `Self`.
+    fn relaxes_self(&self, self_trait: &str, ext_env: &WorkspaceTypeEnv, table: &TypeTable) -> bool with Alloc {
+        let mut k = String::from_str("#linear-self ");
+        k.push_str(self_trait);
+        TypeChecker::has_trait_note(TypeChecker::blanket_key(), k, ext_env, table)
+    }
+
+    /// Whether `ty` implements the trait `name`, at the trait arguments `want_args` asks for, by
+    /// an `impl` or derive this crate can see, by what the type is, or by a bound of the function
+    /// using it.
+    fn bound_met(&mut self, ty: TyId, name: &str, caller: &Vec<(u32, String)>, wheres: &Vec<(TyId, String)>, self_trait: &str, ext_env: &WorkspaceTypeEnv, table: &TypeTable, fuel: u32) -> bool with Alloc
+        decreases fuel
+    {
+        let want = replace(&mut self.want_args, Option::None);
+        if name == "Sized" || name == "Fn" || name == "FnMut" || name == "FnOnce" { return true; }
+        if fuel == 0u32 { return false; }
+        let f = fuel - 1u32;
+        let t = self.normalize_proj(ty, 16u32);
+        for i in 0usize..wheres.len() {
+            let mut binds: HashMap<u32, TyId> = HashMap::new();
+            if self.trait_implies(wheres[i].1.as_str(), name, ext_env, table) && self.impl_takes(wheres[i].0, t, true, &mut binds, ext_env, 32u32)
+                && self.caller_agrees(t, wheres[i].1.as_str(), name, &want, ext_env, table)
+            {
+                return true;
+            }
+        }
+        if name == "Discard" {
+            return !self.may_be_linear(t, caller, self_trait, ext_env, table, 16u32);
+        }
+        let derivable = name == "Eq" || name == "Ord" || name == "Clone" || name == "Copy" || name == "Hash" || name == "Default";
+        let mut parts: Vec<TyId> = Vec::new();
+        let mut key: Option<DefId> = Option::None;
+        let mut adt: Option<DefId> = Option::None;
+        let mut args: Vec<GenericArgTy> = Vec::new();
+        let mut reference: Option<(TyId, bool)> = Option::None;
+        let mut assoc: Option<(TyId, DefId)> = Option::None;
+        let mut proj_args: Vec<TyId> = Vec::new();
+        let mut param: Option<u32> = Option::None;
+        let mut opaque: Vec<(String, Vec<TyId>)> = Vec::new();
+        {
+            let Option::Some(x) = self.arena.tys.get(t) else { return true; };
+            match &x.kind {
+                TyKind::Param { index, .. } => param = Option::Some(*index),
+                TyKind::AssocProj { self_ty, assoc_def, trait_ref } => {
+                    assoc = Option::Some((*self_ty, *assoc_def));
+                    for i in 0usize..trait_ref.args.len() {
+                        if let GenericArgTy::Type(a) = &trait_ref.args[i] { proj_args.push(*a); }
+                    }
+                }
+                TyKind::Ref { is_mut, inner, .. } => {
+                    if name == "Copy" { return !*is_mut; }
+                    if name == "Clone" && !*is_mut { return true; }
+                    reference = Option::Some((*inner, *is_mut));
+                }
+                TyKind::Prim(p) => {
+                    if derivable || name == "WidenSrc" || name == "NarrowSrc" || name == "MachineInt" || name == "CharWidenSrc" {
+                        return true;
+                    }
+                    if *p == PrimTy::Never { return true; }
+                    key = TypeChecker::builtin_self_key(&x.kind);
+                }
+                TyKind::RawPtr { .. } => {
+                    if derivable { return true; }
+                    key = TypeChecker::builtin_self_key(&x.kind);
+                }
+                TyKind::Tuple(ts) => {
+                    if derivable {
+                        for i in 0usize..ts.len() { parts.push(ts[i]); }
+                    } else {
+                        key = Option::Some(TypeChecker::tuple_key());
+                    }
+                }
+                TyKind::Array { elem, .. } => {
+                    if derivable { parts.push(*elem); } else { key = TypeChecker::builtin_self_key(&x.kind); }
+                }
+                TyKind::Slice(elem) => {
+                    if derivable { parts.push(*elem); } else { key = TypeChecker::builtin_self_key(&x.kind); }
+                }
+                TyKind::Adt { def, args: xs } => {
+                    adt = Option::Some(*def);
+                    for i in 0usize..xs.len() { args.push(clone_generic_arg(&xs[i], 16u32)); }
+                }
+                TyKind::Closure { .. } | TyKind::GhostFn { .. } => {
+                    if name == "Copy" || name == "Clone" { return true; }
+                    key = Option::Some(TypeChecker::opaque_key());
+                }
+                TyKind::ImplTrait { bounds, .. } => {
+                    for i in 0usize..bounds.len() {
+                        let written = match self.lookup_def_name(bounds[i].def, ext_env) { Option::Some(n) => n, Option::None => String::new() };
+                        let have = self.trait_ident(bounds[i].def, written, ext_env);
+                        let mut xs: Vec<TyId> = Vec::new();
+                        for k in 0usize..bounds[i].args.len() {
+                            if let GenericArgTy::Type(a) = &bounds[i].args[k] { xs.push(*a); }
+                        }
+                        opaque.push((have, xs));
+                    }
+                    key = Option::Some(TypeChecker::opaque_key());
+                }
+                _ => return true,
+            }
+        }
+        for i in 0usize..opaque.len() {
+            if !self.trait_implies(opaque[i].0.as_str(), name, ext_env, table) { continue; }
+            let Option::Some(w) = &want else { return true; };
+            if self.args_reach(opaque[i].0.as_str(), &opaque[i].1, t, name, w, ext_env, table, 16u32) { return true; }
+        }
+        if let Option::Some(i) = param {
+            // `Self` has its trait at the trait's own parameters.
+            if i == u32::MAX {
+                return self.trait_implies(self_trait, name, ext_env, table) && self.caller_agrees(t, self_trait, name, &want, ext_env, table);
+            }
+            for c in 0usize..caller.len() {
+                if caller[c].0 == i && self.trait_implies(caller[c].1.as_str(), name, ext_env, table)
+                    && self.caller_agrees(t, caller[c].1.as_str(), name, &want, ext_env, table)
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+        // An unresolved projection has what its trait declares of it.
+        if let Option::Some((ps, ad)) = assoc {
+            if let Option::Some(bound) = self.plain_proj(ps, ad, ext_env, table) {
+                self.want_args = want;
+                return self.bound_met(bound, name, caller, wheres, self_trait, ext_env, table, f);
+            }
+            let nd = self.note_def(ad, ext_env);
+            if (self.declared_bound(nd, name, ext_env, table) || self.declared_bound(ad, name, ext_env, table))
+                && self.declared_agrees(nd, ad, ps, &proj_args, t, name, &want, ext_env, table)
+            {
+                return true;
+            }
+            // Cloning a `Copy` value is copying it.
+            return name == "Clone" && self.bound_met(t, "Copy", caller, wheres, self_trait, ext_env, table, f);
+        }
+        if let Option::Some((inner, is_mut)) = reference {
+            // An `impl` for the reference itself is noted under what it refers to.
+            let mut rk = self.ref_self_key(t);
+            if rk.is_none() {
+                if let Option::Some(x) = self.arena.tys.get(self.resolve_ty(inner)) {
+                    if let TyKind::Adt { def, .. } = &x.kind { rk = Option::Some(self.note_def(*def, ext_env)); }
+                }
+            }
+            if let Option::Some(rk) = rk {
+                if let Option::Some(true) = self.impls_cover(rk, name, t, &want, caller, wheres, self_trait, ext_env, table, f) { return true; }
+            }
+            // A reference meets a bound of what it refers to only where the trait's methods, and
+            // its supertraits, take the reference: else one could take what it only borrows.
+            let plain_str = match self.arena.tys.get(self.resolve_ty(inner)) {
+                Option::Some(x) => match &x.kind { TyKind::Prim(PrimTy::Str) | TyKind::Slice(_) => true, _ => false },
+                Option::None => false,
+            };
+            let mut through = (!is_mut && (name == "Eq" || name == "Ord" || (name == "Default" && plain_str)))
+                || !self.refs_refused(name, is_mut, ext_env, table);
+            if through {
+                let supers = self.direct_supers(name, ext_env, table);
+                for i in 0usize..supers.len() {
+                    if !self.bound_met(t, supers[i].as_str(), caller, wheres, self_trait, ext_env, table, f) { through = false; }
+                }
+            }
+            if through {
+                self.want_args = match &want { Option::Some(w) => Option::Some(copy_tys(w)), Option::None => Option::None };
+                if self.bound_met(inner, name, caller, wheres, self_trait, ext_env, table, f) { return true; }
+            }
+            return match self.impls_cover(TypeChecker::blanket_key(), name, t, &want, caller, wheres, self_trait, ext_env, table, f) {
+                Option::Some(x) => x,
+                Option::None => false,
+            };
+        }
+        if let Option::Some(def) = adt {
+            let cd = self.note_def(def, ext_env);
+            let own = self.impls_cover(cd, name, t, &want, caller, wheres, self_trait, ext_env, table, f);
+            if let Option::Some(true) = own { return true; }
+            if let Option::Some(true) = self.impls_cover(TypeChecker::blanket_key(), name, t, &want, caller, wheres, self_trait, ext_env, table, f) { return true; }
+            // Cloning a `Copy` value is copying it.
+            if name == "Clone" { return self.bound_met(t, "Copy", caller, wheres, self_trait, ext_env, table, f); }
+            // Every `impl` of this trait for the type is for other arguments, or unmet ones.
+            if own.is_some() { return false; }
+            if name == "Copy" && self.is_copy_def(def, ext_env) {
+                if TypeChecker::has_trait_note(cd, String::from_str("#uncond-copy"), ext_env, table) { return true; }
+                for i in 0usize..args.len() {
+                    if let GenericArgTy::Type(a) = &args[i] { parts.push(*a); }
+                }
+            } else {
+                return derivable && self.fieldless_enum(def, cd, ext_env);
+            }
+        }
+        if let Option::Some(k) = key {
+            if let Option::Some(true) = self.impls_cover(k, name, t, &want, caller, wheres, self_trait, ext_env, table, f) { return true; }
+            if let Option::Some(true) = self.impls_cover(TypeChecker::blanket_key(), name, t, &want, caller, wheres, self_trait, ext_env, table, f) { return true; }
+            return false;
+        }
+        for i in 0usize..parts.len() {
+            if !self.bound_met(parts[i], name, caller, wheres, self_trait, ext_env, table, f) { return false; }
+        }
+        true
+    }
+
+    /// Whether the declared bound of the associated type `ad` (noted under `nd`) by a trait
+    /// implying `name` agrees with `want`, its trait's arguments being `args` and `Self` `ps`.
+    fn declared_agrees(&mut self, nd: DefId, ad: DefId, ps: TyId, args: &Vec<TyId>, subject: TyId, name: &str,
+        want: &Option<Vec<TyId>>, ext_env: &WorkspaceTypeEnv, table: &TypeTable) -> bool with Alloc {
+        let Option::Some(want) = want else { return true; };
+        let mut entries = self.get_bargs(nd, "#abargs", ext_env, table);
+        if entries.len() == 0usize { entries = self.get_bargs(ad, "#abargs", ext_env, table); }
+        let mut told = false;
+        for i in 0usize..entries.len() {
+            if !self.trait_implies(entries[i].1.as_str(), name, ext_env, table) { continue; }
+            told = true;
+            let mut have: Vec<TyId> = Vec::new();
+            for k in 0usize..entries[i].2.len() { have.push(self.instantiate_trait_ty(entries[i].2[k], args, ps)); }
+            if self.args_reach(entries[i].1.as_str(), &have, subject, name, want, ext_env, table, 16u32) { return true; }
+        }
+        !told
+    }
+
+    /// Makes `<S as Trait>::X` of a type without parameters mean the type its one `impl` gives,
+    /// wherever it is normalised. A projection names the associated type in both its places.
+    fn bind_plain_proj(&mut self, key: DefId, adt: Option<DefId>, ad: DefId, cad: DefId, ty: TyId, twice: bool) with Alloc {
+        let own = match adt { Option::Some(d) => d, Option::None => key };
+        for si in 0usize..2usize {
+            let sd = if si == 0usize { key } else { own };
+            for di in 0usize..2usize {
+                let d = if di == 0usize { ad } else { cad };
+                let ak = (sd, d, d);
+                if twice {
+                    let _ = self.assoc_ty_bindings.remove(&ak);
+                    continue;
+                }
+                if !self.assoc_ty_bindings.contains_key(&ak) { self.assoc_ty_binding_keys.push(ak); }
+                let _ = self.assoc_ty_bindings.insert(ak, ty);
+            }
+        }
+    }
+
+    /// `bind_plain_proj` while signatures are collected, so the bodies of this unit see what
+    /// `check_impls` records only after them; and for an `impl` of every instance of a generic type,
+    /// over its parameters.
+    fn bind_early_proj(&mut self, self_ty: TyId, generics: usize, trait_ty: TypeId, trait_def: DefId, name: DeclIdent, ty: TyId, ast: &AstArena, ext_env: &WorkspaceTypeEnv) with Alloc {
+        let t = self.resolve_ty(self_ty);
+        let mut adt: Option<DefId> = Option::None;
+        let key = match self.arena.tys.get(t) {
+            Option::Some(x) => match &x.kind {
+                TyKind::Adt { def, args } => {
+                    if args.len() != generics || !self.params_in_order(args) { return; }
+                    adt = Option::Some(*def);
+                    Option::Some(self.note_def(*def, ext_env))
+                }
+                TyKind::Prim(_) => if generics == 0usize { TypeChecker::builtin_self_key(&x.kind) } else { Option::None },
+                _ => Option::None,
+            },
+            Option::None => Option::None,
+        };
+        let Option::Some(key) = key else { return; };
+        let mut written = String::new();
+        if let Option::Some(node) = ast.types.get(trait_ty) {
+            if let TypeKind::Path { path, .. } = &node.kind {
+                if path.segs.len() > 0usize {
+                    if let PathSegKind::Ident(sp) = path.segs[path.segs.len() - 1usize].kind {
+                        written = self.span_ident(sp);
+                    }
+                }
+            }
+        }
+        let tkey = (self.trait_ident(trait_def, written, ext_env), self.decl_ident_name(name));
+        let ad = match self.trait_name_assoc.get(&tkey) {
+            Option::Some(d) => Option::Some(*d),
+            Option::None => match ext_env.trait_name_assoc.get(&tkey) {
+                Option::Some(d) => Option::Some(*d),
+                Option::None => Option::None,
+            },
+        };
+        match ad {
+            Option::Some(ad) => self.bind_plain_proj(key, adt, ad, ext_env.canonical_def(ad), ty, false),
+            Option::None => {
+                let own = match adt { Option::Some(d) => d, Option::None => key };
+                self.pending_binds.push(PendingBind { key, own, trait_ident: tkey.0, name: tkey.1, ty });
+            }
+        }
+    }
+
+    /// Binds what `impl`s of units checked before gave associated types of traits since declared.
+    fn bind_pending(&mut self, ext_env: &WorkspaceTypeEnv) with Alloc {
+        for i in 0usize..ext_env.pending_binds.len() {
+            let tkey = (ext_env.pending_binds[i].trait_ident.clone(), ext_env.pending_binds[i].name.clone());
+            let ad = match self.trait_name_assoc.get(&tkey) {
+                Option::Some(d) => Option::Some(*d),
+                Option::None => match ext_env.trait_name_assoc.get(&tkey) {
+                    Option::Some(d) => Option::Some(*d),
+                    Option::None => Option::None,
+                },
+            };
+            let Option::Some(ad) = ad else { continue; };
+            let key = ext_env.pending_binds[i].key;
+            let own = ext_env.pending_binds[i].own;
+            let lt = self.import_ext_ty(ext_env.pending_binds[i].ty, ext_env);
+            self.bind_plain_proj(key, Option::Some(own), ad, ext_env.canonical_def(ad), lt, false);
+        }
+    }
+
+    /// Whether `args` are the parameters of an `impl`, each in its own place.
+    fn params_in_order(&self, args: &Vec<GenericArgTy>) -> bool {
+        for i in 0usize..args.len() {
+            let ok = match &args[i] {
+                GenericArgTy::Type(a) => match self.arena.tys.get(self.resolve_ty(*a)) {
+                    Option::Some(x) => match &x.kind { TyKind::Param { index, .. } => *index as usize == i, _ => false },
+                    Option::None => false,
+                },
+                GenericArgTy::Const(ConstVal::Param(k)) => *k as usize == i,
+                _ => false,
+            };
+            if !ok { return false; }
+        }
+        true
+    }
+
+    /// Whether any type or const parameter occurs in `ty`.
+    fn has_generics(&self, ty: TyId, fuel: u32) -> bool
+        decreases fuel
+    {
+        if fuel == 0u32 {
+            return true;
+        }
+        let Option::Some(t) = self.arena.tys.get(self.resolve_ty(ty)) else { return false; };
+        match &t.kind {
+            TyKind::Param { .. } => true,
+            TyKind::Ref { inner, .. } | TyKind::RawPtr { inner, .. } => self.has_generics(*inner, fuel - 1u32),
+            TyKind::Slice(e) => self.has_generics(*e, fuel - 1u32),
+            TyKind::Array { elem, len } => match len { ConstVal::Param(_) => true, _ => self.has_generics(*elem, fuel - 1u32) },
+            TyKind::AssocProj { self_ty, .. } => self.has_generics(*self_ty, fuel - 1u32),
+            TyKind::Tuple(ts) => {
+                let mut has = false;
+                for i in 0usize..ts.len() {
+                    if self.has_generics(ts[i], fuel - 1u32) { has = true; }
+                }
+                has
+            }
+            TyKind::GhostFn { params, ret } => {
+                let mut has = self.has_generics(*ret, fuel - 1u32);
+                for i in 0usize..params.len() {
+                    if self.has_generics(params[i], fuel - 1u32) { has = true; }
+                }
+                has
+            }
+            TyKind::Adt { args, .. } => {
+                let mut has = false;
+                for i in 0usize..args.len() {
+                    match &args[i] {
+                        GenericArgTy::Type(a) => if self.has_generics(*a, fuel - 1u32) { has = true; },
+                        GenericArgTy::Const(ConstVal::Param(_)) => has = true,
+                        _ => {}
+                    }
+                }
+                has
+            }
+            _ => false,
+        }
+    }
+
+    /// What the `impl` for `self_ty` gives the associated type `ad`, written over its own
+    /// parameters, when they need no substitution.
+    fn proj_target(&self, self_ty: TyId, ad: DefId) -> Option<TyId> {
+        match self.arena.tys.get(self.resolve_ty(self_ty)) {
+            Option::Some(x) => match &x.kind {
+                TyKind::Adt { def, args } => match self.assoc_ty_bindings.get(&(*def, ad, ad)) {
+                    Option::Some(t) => if self.params_in_order(args) || !self.has_generics(*t, 16u32) { Option::Some(*t) } else { Option::None },
+                    Option::None => Option::None,
+                },
+                _ => Option::None,
+            },
+            Option::None => Option::None,
+        }
+    }
+
+    /// The note key saying some method called `name` takes its receiver by value or by `&mut`.
+    fn taking_key(name: &str) -> String with Alloc {
+        let mut k = String::from_str("#taking ");
+        k.push_str(name);
+        k
+    }
+
+    /// The note key of the type an `impl` gives the trait's associated type `ad`.
+    fn passoc_key(ad: DefId) -> String with Alloc {
+        let mut k = String::from_str("#passoc ");
+        TypeChecker::push_count(&mut k, ad.krate.0 as usize);
+        k.push('.');
+        TypeChecker::push_count(&mut k, ad.index as usize);
+        k
+    }
+
+    /// `<S as Trait>::X` where `S` is a type without parameters whose `impl` is known.
+    fn plain_proj(&mut self, self_ty: TyId, ad: DefId, ext_env: &WorkspaceTypeEnv, table: &TypeTable) -> Option<TyId> with Alloc {
+        let t = self.normalize_proj(self_ty, 16u32);
+        let sd = match self.arena.tys.get(t) {
+            Option::Some(x) => match &x.kind {
+                TyKind::Adt { def, args } => {
+                    if args.len() != 0usize { return Option::None; }
+                    *def
+                }
+                _ => return Option::None,
+            },
+            Option::None => return Option::None,
+        };
+        let k = (self.note_def(sd, ext_env), TypeChecker::passoc_key(ext_env.canonical_def(ad)));
+        let (note, foreign) = match table.trait_methods.get(&k) {
+            Option::Some(n) => (n, false),
+            Option::None => match ext_env.trait_methods.get(&k) {
+                Option::Some(n) => (n, true),
+                Option::None => return Option::None,
+            },
+        };
+        if note.has_self_ref { return Option::None; }
+        let mut out = note.exec_ret_ty;
+        if foreign { out = self.import_ext_ty(out, ext_env); }
+        Option::Some(out)
+    }
+
+    /// Whether a bound on the declaration of the associated type `ad` gives it the trait `name`.
+    fn declared_bound(&self, ad: DefId, name: &str, ext_env: &WorkspaceTypeEnv, table: &TypeTable) -> bool with Alloc {
+        let key = (ad, String::from_str("#abound"));
+        let note = match table.trait_methods.get(&key) {
+            Option::Some(n) => n,
+            Option::None => match ext_env.trait_methods.get(&key) {
+                Option::Some(n) => n,
+                Option::None => return false,
+            },
+        };
+        for i in 0usize..note.effect_row.atoms.len() {
+            let EffectAtom::Written(b) = &note.effect_row.atoms[i] else { continue; };
+            if self.trait_implies(b.as_str(), name, ext_env, table) { return true; }
+        }
+        false
+    }
+
+    /// The key of the `impl`s for any type, `impl<T: ..> Tr for T`.
+    fn blanket_key() -> DefId {
+        DefId::new(CrateId::LANG, 0x7000_0000u32 + 999u32)
+    }
+
+    /// The key of the `impl`s for tuple types.
+    fn tuple_key() -> DefId {
+        DefId::new(CrateId::LANG, 0x7000_0000u32 + 104u32)
+    }
+
+    /// A key no `impl` has: a closure, ghost function or `impl Trait` value meets a trait only
+    /// through what it is or a blanket `impl`.
+    fn opaque_key() -> DefId {
+        DefId::new(CrateId::LANG, 0x7000_0000u32 + 105u32)
+    }
+
+    /// Whether a method of the trait `name` would take through a `&T` (with `is_mut`, a `&mut T`)
+    /// more than it gives: `self` by value or `&mut`, or another `Self`.
+    fn refs_refused(&self, name: &str, is_mut: bool, ext_env: &WorkspaceTypeEnv, table: &TypeTable) -> bool with Alloc {
+        let mut k = String::from_str(if is_mut { "#nomutrefsafe " } else { "#norefsafe " });
+        k.push_str(name);
+        TypeChecker::has_trait_note(TypeChecker::blanket_key(), k, ext_env, table)
+    }
+
+    /// Whether parameter `index` (`u32::MAX` for `Self`) occurs in `ty` other than in a projection.
+    fn mentions_param(&self, ty: TyId, index: u32, fuel: u32) -> bool with Alloc
+        decreases fuel
+    {
+        if fuel == 0u32 { return true; }
+        let f = fuel - 1u32;
+        let Option::Some(t) = self.arena.tys.get(self.resolve_ty(ty)) else { return false; };
+        let mut parts: Vec<TyId> = Vec::new();
+        match &t.kind {
+            TyKind::Param { index: i, .. } => return *i == index,
+            TyKind::Ref { inner, .. } | TyKind::RawPtr { inner, .. } => parts.push(*inner),
+            TyKind::Slice(e) => parts.push(*e),
+            TyKind::Array { elem, .. } => parts.push(*elem),
+            TyKind::Tuple(ts) => {
+                for i in 0usize..ts.len() { parts.push(ts[i]); }
+            }
+            TyKind::Adt { args, .. } => {
+                for i in 0usize..args.len() {
+                    if let GenericArgTy::Type(a) = &args[i] { parts.push(*a); }
+                }
+            }
+            TyKind::GhostFn { params, ret } => {
+                for i in 0usize..params.len() { parts.push(params[i]); }
+                parts.push(*ret);
+            }
+            _ => return false,
+        }
+        for i in 0usize..parts.len() {
+            if self.mentions_param(parts[i], index, f) { return true; }
+        }
+        false
+    }
+
+    /// Notes where a reference may not stand for its referent in a bound of the trait `tr`.
+    fn note_ref_safety(&mut self, trait_def: DefId, tr: &TraitItem, ext_env: &WorkspaceTypeEnv, table: &mut TypeTable) with Alloc {
+        let mut shared = true;
+        let mut unique = true;
+        for mi in 0usize..tr.members.len() {
+            let TraitMemberKind::Fn(f) = &tr.members[mi].kind else { continue; };
+            let name = self.decl_ident_name(f.name);
+            if name.is_empty() { continue; }
+            let key = (trait_def, name);
+            let Option::Some(sig) = table.trait_methods.get(&key) else {
+                shared = false;
+                unique = false;
+                continue;
+            };
+            if sig.is_ghost_fn || sig.is_law { continue; }
+            let mut other = self.mentions_param(sig.exec_ret_ty, u32::MAX, 16u32);
+            for i in 0usize..sig.param_tys.len() {
+                if i < sig.param_is_ghost.len() && sig.param_is_ghost[i] { continue; }
+                if self.mentions_param(sig.param_tys[i], u32::MAX, 16u32) { other = true; }
+            }
+            let (by_value, by_mut) = match f.params.self_param {
+                Option::Some(sp) => (!sp.is_ref, sp.is_ref && sp.is_mut),
+                Option::None => (false, false),
+            };
+            if other || by_value { unique = false; }
+            if other || by_value || by_mut { shared = false; }
+        }
+        let ident = self.trait_ident(trait_def, self.decl_ident_name(tr.name), ext_env);
+        for pass in 0u32..2u32 {
+            if (pass == 0u32 && shared) || (pass == 1u32 && unique) { continue; }
+            let mut k = String::from_str(if pass == 0u32 { "#norefsafe " } else { "#nomutrefsafe " });
+            k.push_str(ident.as_str());
+            let note = self.empty_note(TypeChecker::blanket_key());
+            TypeChecker::put_trait_note(TypeChecker::blanket_key(), k, note, table);
+        }
+    }
+
+    fn fieldless_enum(&mut self, def: DefId, cd: DefId, ext_env: &WorkspaceTypeEnv) -> bool with Alloc {
+        if !self.enum_variants.contains_key(&def) && !ext_env.enum_variants.contains_key(&cd) { return false; }
+        let fields = match self.field_tys_of(def, ext_env) {
+            Option::Some(f) => Option::Some(f),
+            Option::None => self.field_tys_of(cd, ext_env),
+        };
+        match fields {
+            Option::Some(f) => f.len() == 0usize,
+            Option::None => true,
+        }
+    }
+
+    /// Whether `f`'s body is one call of the function `of::name`, or of `self`'s method `name`,
+    /// with `self` and `f`'s parameters in order: calling that one instead does the same.
+    fn forwards(&self, f: &FnItem, name: &str, of: &str, ast: &AstArena) -> bool with Alloc {
+        let Option::Some(bid) = f.body else { return false; };
+        let Option::Some(block) = ast.blocks.get(bid) else { return false; };
+        if block.stmts.len() != 0u32 { return false; }
+        let Option::Some(tail) = block.tail else { return false; };
+        let Option::Some(e) = ast.exprs.get(tail) else { return false; };
+        let mut args = String::new();
+        for i in 0usize..f.params.params.len() {
+            let Option::Some(p) = ast.pats.get(f.params.params[i].pat) else { return false; };
+            if i > 0usize { args.push_str(", "); }
+            args.push_str(self.span_ident(p.span).as_str());
+        }
+        let text = self.span_ident(e.span);
+        let mut path = String::from_str(of);
+        path.push_str("::");
+        path.push_str(name);
+        path.push_str("(self");
+        if args.len() > 0usize { path.push_str(", "); }
+        path.push_str(args.as_str());
+        path.push(')');
+        let mut method = String::from_str("self.");
+        method.push_str(name);
+        method.push('(');
+        method.push_str(args.as_str());
+        method.push(')');
+        text.as_str() == path.as_str() || text.as_str() == method.as_str()
+    }
+
+    /// Whether the self type `ty` of an `impl` is declared in the files being checked.
+    fn declared_here(&self, ty: TyId, res_map: &ResolveMap, ext_env: &WorkspaceTypeEnv) -> bool with Alloc {
+        let mut t = self.resolve_ty(ty);
+        for _ in 0usize..4usize {
+            let Option::Some(n) = self.arena.tys.get(t) else { return false; };
+            match &n.kind {
+                TyKind::Ref { inner, .. } => t = self.resolve_ty(*inner),
+                TyKind::Adt { def, .. } => {
+                    let def = *def;
+                    let want = ext_env.canonical_def(self.canon_def(def));
+                    for i in 0usize..res_map.defs.len() {
+                        let d = res_map.defs[i].id;
+                        if d == def || ext_env.canonical_def(self.canon_def(d)) == want { return true; }
+                    }
+                    return false;
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    /// What calls are read by name on a receiver of type `ty`, as a set of kinds: 1 those of
+    /// integers and other scalars, 2 those of sequences and library types, 4 a map's `get`. None
+    /// for a type the program declares.
+    fn by_name_kinds(&self, ty: TyId, ext_env: &WorkspaceTypeEnv) -> u8 with Alloc {
+        let mut t = self.normalize_proj(ty, 16u32);
+        for _ in 0usize..8usize {
+            let Option::Some(n) = self.arena.tys.get(t) else { return 7u8; };
+            match &n.kind {
+                TyKind::Ref { inner, .. } => t = self.normalize_proj(*inner, 16u32),
+                TyKind::Prim(PrimTy::Str) => return 3u8,
+                TyKind::Prim(_) => return 1u8,
+                TyKind::Slice(_) | TyKind::Array { .. } => return 2u8,
+                TyKind::Adt { def, .. } => {
+                    let cd = ext_env.canonical_def(self.canon_def(*def));
+                    let library = cd.krate == CrateId::LANG || match ext_env.std_crate {
+                        Option::Some(k) => k == cd.krate,
+                        Option::None => false,
+                    };
+                    if !library { return 0u8; }
+                    let name = match self.lookup_def_name(*def, ext_env) {
+                        Option::Some(n) => n,
+                        Option::None => return 7u8,
+                    };
+                    // A `Box` or `Ghost` is read as what it holds.
+                    return match name.as_str() {
+                        "Box" | "Ghost" => 7u8,
+                        "Map" | "HashMap" => 6u8,
+                        _ => 2u8,
+                    };
+                }
+                // A blanket `impl`'s type parameter, a tuple, and the rest may be any of them.
+                _ => return 7u8,
+            }
+        }
+        7u8
+    }
+
+    /// Whether a contract, a law, a constant or a back end takes a call `x.name(..)` on a receiver
+    /// of the kinds `recv` (`by_name_kinds`) for the built-in operation of that name.
+    fn read_by_name(name: &str, recv: u8) -> bool {
+        let any = name == "view" || name == "as_slice" || name == "as_str" || name == "clone" || name == "copy";
+        let scalar = int_method_takes_arg(name).is_some() || name == "min" || name == "max" || name == "pow"
+            || name == "cmp" || name == "truncate" || name == "narrow" || name == "widen";
+        let seq = name == "len" || name == "is_empty" || name == "index_at" || name == "push" || name == "set"
+            || name == "swap" || name == "append" || name == "subrange" || name == "truncate" || name == "map"
+            || name == "fold" || name == "is_sorted" || name == "as_bytes" || name == "is_some" || name == "is_none"
+            || name == "contains" || name == "contains_key" || name == "insert" || name == "lookup" || name == "subset";
+        any || ((recv & 1u8) != 0u8 && scalar) || ((recv & 2u8) != 0u8 && seq) || ((recv & 4u8) != 0u8 && name == "get")
+    }
+
+    /// Queues an `impl` whose receiver some calls are read by name on, for `check_by_name`.
+    fn note_by_name_impl(&mut self, im: &ImplItem, span: Span, self_ty: TyId, adt: Option<DefId>, traits: Option<(DefId, DefId)>, ast: &AstArena, ext_env: &WorkspaceTypeEnv) with Alloc {
+        let recv = self.by_name_kinds(self_ty, ext_env);
+        if recv == 0u8 { return; }
+        // A library type's method that only calls the method of its name does what that one does.
+        let of = match adt {
+            Option::Some(d) => if recv != 7u8 { self.lookup_def_name(d, ext_env) } else { Option::None },
+            Option::None => Option::None,
+        };
+        let mut names: Vec<String> = Vec::new();
+        let mut forwards: Vec<String> = Vec::new();
+        for mi in 0usize..im.members.len() {
+            let ImplMemberKind::Fn(f) = &im.members[mi].kind else { continue; };
+            let name = self.decl_ident_name(f.name);
+            if let Option::Some(of) = &of {
+                if self.forwards(f, name.as_str(), of.as_str(), ast) { forwards.push(name.clone()); }
+            }
+            names.push(name);
+        }
+        self.by_name_impls.push(ByNameImpl { recv, traits, names, forwards, span });
+    }
+
+    fn report_by_name(name: &str, span: Option<Span>) with Diag + Alloc {
+        let mut msg = String::from_str("contracts, constants and the back ends take a call of `");
+        msg.push_str(name);
+        msg.push_str("` on this type for the built-in operation, so a program cannot give the type its own method of that name");
+        emit_type_diag("impl-shadowed", DiagSeverity::Error, msg.as_str(), span, Option::None);
+    }
+
+    /// Refuses a method of a name read by name on its receiver (`read_by_name`): what reads it
+    /// would give the call the built-in's meaning, not the method's.
+    fn check_by_name(&mut self, ext_env: &WorkspaceTypeEnv, table: &mut TypeTable) with Diag + Alloc {
+        let impls = replace(&mut self.by_name_impls, Vec::new());
+        for c in 0usize..impls.len() {
+            let mut names: Vec<String> = Vec::new();
+            if let Option::Some((raw, ctd)) = impls[c].traits {
+                names = self.trait_method_names(raw, ctd, ext_env, table);
+            }
+            for i in 0usize..impls[c].names.len() { names.push(impls[c].names[i].clone()); }
+            for i in 0usize..names.len() {
+                if !TypeChecker::read_by_name(names[i].as_str(), impls[c].recv) { continue; }
+                let mut forwarded = false;
+                for k in 0usize..impls[c].forwards.len() {
+                    if impls[c].forwards[k].as_str() == names[i].as_str() { forwarded = true; }
+                }
+                if forwarded { continue; }
+                TypeChecker::report_by_name(names[i].as_str(), Option::Some(impls[c].span));
+                // For the crates that use this one, whose checks do not report this crate's errors.
+                self.put_mark(TypeChecker::blanket_key(), "#by-name ", names[i].as_str(), table);
+                break;
+            }
+        }
+    }
+
+    /// Refuses what `check_by_name` refused in a dependency, whose diagnostics are not reported.
+    fn check_by_name_marks(&self, ext_env: &WorkspaceTypeEnv) with Diag + Alloc {
+        let blanket = TypeChecker::blanket_key();
+        let mut found: Vec<String> = Vec::new();
+        ext_env.trait_methods.for_each(|k, _| { if k.0 == blanket && k.1.starts_with("#by-name ") { found.push(k.1.clone()); } });
+        for i in 0usize..found.len() {
+            if let Option::Some(name) = found[i].get(9usize, found[i].len()) {
+                TypeChecker::report_by_name(name, Option::None);
+            }
+        }
+    }
+
+    /// The names of the functions the trait declares.
+    fn trait_method_names(&self, raw: DefId, canonical: DefId, ext_env: &WorkspaceTypeEnv, table: &TypeTable) -> Vec<String> with Alloc {
+        let key = String::from_str("#methods");
+        let note = match table.trait_methods.get(&(raw, key.clone())) {
+            Option::Some(n) => Option::Some(n),
+            Option::None => match ext_env.trait_methods.get(&(canonical, key.clone())) {
+                Option::Some(n) => Option::Some(n),
+                Option::None => ext_env.trait_methods.get(&(raw, key)),
+            },
+        };
+        match note {
+            Option::Some(n) => TypeChecker::written_names(&n.effect_row),
+            Option::None => Vec::new(),
+        }
+    }
+
+    /// Whether `name` is a method a derive gives, or one a type has for what it is.
+    fn derived_method(name: &str) -> bool {
+        name == "eq" || name == "cmp" || name == "clone" || name == "copy" || name == "hash"
+    }
+
+    fn marked(&self, key: DefId, mark: &str, name: &str, ext_env: &WorkspaceTypeEnv, table: &TypeTable) -> bool with Alloc {
+        let mut k = String::from_str(mark);
+        k.push_str(name);
+        TypeChecker::has_trait_note(key, k, ext_env, table)
+    }
+
+    fn put_mark(&mut self, key: DefId, mark: &str, name: &str, table: &mut TypeTable) with Alloc {
+        let mut k = String::from_str(mark);
+        k.push_str(name);
+        let note = self.empty_note(key);
+        TypeChecker::put_trait_note(key, k, note, table);
+    }
+
+    /// The note key of a mark `<mark><name>` of blanket `impl`s and inherent methods.
+    fn mark_key(mark: &str, name: &str) -> String with Alloc {
+        let mut k = String::from_str(mark);
+        k.push_str(name);
+        k
+    }
+
+    /// The blanket `impl` methods noted here and before, as (method, the trait bounds on `T`).
+    fn blanket_methods(&self, ext_env: &WorkspaceTypeEnv, table: &TypeTable) -> Vec<(String, String)> with Alloc {
+        let mut out: Vec<(String, String)> = Vec::new();
+        let blanket = TypeChecker::blanket_key();
+        let mut keys: Vec<String> = Vec::new();
+        table.trait_methods.for_each(|k, _| { if k.0 == blanket && k.1.starts_with("#blanket ") { keys.push(k.1.clone()); } });
+        ext_env.trait_methods.for_each(|k, _| { if k.0 == blanket && k.1.starts_with("#blanket ") { keys.push(k.1.clone()); } });
+        for i in 0usize..keys.len() {
+            let b = keys[i].as_bytes();
+            let mut at = 9usize;
+            while at < b.len() && b[at] != 124u8
+                decreases b.len() - at
+            {
+                at += 1usize;
+            }
+            let (Option::Some(name), Option::Some(bounds)) = (keys[i].get(9usize, at), keys[i].get(at + 1usize, keys[i].len())) else { continue; };
+            out.push((String::from_str(name), String::from_str(bounds)));
+        }
+        out
+    }
+
+    /// Whether an instance of the type keyed `key` may have every trait in `bounds`: some `impl`
+    /// or derive of each is noted for it, or the trait is one a type may have for what it is.
+    fn may_have_all(&self, key: DefId, bounds: &str, ext_env: &WorkspaceTypeEnv, table: &TypeTable) -> bool with Alloc {
+        let b = bounds.as_bytes();
+        let mut at = 0usize;
+        while at < b.len()
+            decreases b.len() - at
+        {
+            let mut end = at;
+            while end < b.len() && b[end] != 32u8
+                decreases b.len() - end
+            {
+                end += 1usize;
+            }
+            if let Option::Some(n) = bounds.get(at, end) {
+                let shape = n == "Sized" || n == "Discard" || n == "Fn" || n == "FnMut" || n == "FnOnce" || n == "Copy"
+                    || n == "Clone" || n == "Eq" || n == "Ord" || n == "Hash" || n == "Default";
+                if !n.is_empty() && !shape && !self.has_impl(key, n, ext_env, table) && !self.has_impl(TypeChecker::blanket_key(), n, ext_env, table) {
+                    return false;
+                }
+            }
+            if end >= b.len() { break; }
+            at = end + 1usize;
+        }
+        true
+    }
+
+    /// The back ends resolve a method by the type's name among every `impl` of the crate, an
+    /// inherent one first, and only then a derived one, whatever the checker saw. So an inherent
+    /// method may not share a name with a method of a trait the type implements, nor be declared
+    /// away from its type; and away from its type no method may be named like a derived one.
+    fn check_impls(&mut self, res_map: &ResolveMap, ext_env: &WorkspaceTypeEnv, table: &mut TypeTable) with Diag + Alloc {
+        let checks = replace(&mut self.impl_checks, Vec::new());
+        let mut blankets = self.blanket_methods(ext_env, table);
+        for c in 0usize..checks.len() {
+            let key = self.note_def(checks[c].key, ext_env);
+            let mut bad = false;
+            let mut why = String::new();
+            // Code of an earlier group would have dropped the type as having no destructor.
+            if checks[c].drops && !checks[c].here && self.orphan_home.is_some() {
+                emit_type_diag(
+                    "drop-away-from-type",
+                    DiagSeverity::Error,
+                    "a `Drop` impl must be in the file that declares its type: code checked before it would drop the type as having none",
+                    Option::Some(checks[c].span),
+                    Option::None,
+                );
+            }
+            if !checks[c].of_trait {
+                let derefs = self.has_impl(key, "Deref", ext_env, table);
+                let fieldless = match self.arena.tys.get(self.resolve_ty(checks[c].self_ty)) {
+                    Option::Some(n) => match &n.kind {
+                        TyKind::Adt { def, .. } => {
+                            let d = *def;
+                            self.fieldless_enum(d, key, ext_env)
+                        }
+                        _ => false,
+                    },
+                    Option::None => false,
+                };
+                for i in 0usize..checks[c].names.len() {
+                    let name = checks[c].names[i].clone();
+                    if self.marked(key, "#timpl ", name.as_str(), ext_env, table) { bad = true; why = name.clone(); }
+                    if fieldless && TypeChecker::derived_method(name.as_str()) { bad = true; why = name.clone(); }
+                    if derefs && !checks[c].here { bad = true; why = name.clone(); }
+                    self.put_mark(key, "#inherent ", name.as_str(), table);
+                }
+                // A blanket `impl`'s method is one every type within its bounds has, but the back
+                // ends take an inherent one first: also a value-only one, which gives another value.
+                for i in 0usize..checks[c].names.len() + checks[c].plain.len() {
+                    let n = checks[c].names.len();
+                    let name = if i < n { checks[c].names[i].clone() } else { checks[c].plain[i - n].clone() };
+                    for k in 0usize..blankets.len() {
+                        if blankets[k].0.as_str() == name.as_str() && self.may_have_all(key, blankets[k].1.as_str(), ext_env, table) {
+                            bad = true;
+                            why = name.clone();
+                        }
+                    }
+                    self.put_mark(key, "#ival ", name.as_str(), table);
+                }
+            } else {
+                let mut names: Vec<String> = Vec::new();
+                if let Option::Some((raw, ctd)) = checks[c].traits {
+                    // Ghost code is never lowered, so no back end picks among its methods.
+                    if self.is_ghost_def(ctd, ext_env) { continue; }
+                    names = self.trait_method_names(raw, ctd, ext_env, table);
+                }
+                for i in 0usize..checks[c].names.len() { names.push(checks[c].names[i].clone()); }
+                for i in 0usize..names.len() {
+                    let name = names[i].clone();
+                    let mut forwarded = false;
+                    for k in 0usize..checks[c].forwards.len() {
+                        if checks[c].forwards[k].as_str() == name.as_str() { forwarded = true; }
+                    }
+                    // Calling the function it forwards to does what it does.
+                    if forwarded { continue; }
+                    if self.marked(key, "#inherent ", name.as_str(), ext_env, table) { bad = true; why = name.clone(); }
+                    if !checks[c].here && TypeChecker::derived_method(name.as_str()) { bad = true; why = name.clone(); }
+                    self.put_mark(key, "#timpl ", name.as_str(), table);
+                    if key == TypeChecker::blanket_key() {
+                        let mut entry = TypeChecker::mark_key(name.as_str(), "|");
+                        entry.push_str(checks[c].bounds.as_str());
+                        self.put_mark(key, "#blanket ", entry.as_str(), table);
+                        blankets.push((name.clone(), checks[c].bounds.clone()));
+                        let ival = TypeChecker::mark_key("#ival ", name.as_str());
+                        let mut with: Vec<DefId> = Vec::new();
+                        table.trait_methods.for_each(|k, _| { if k.1.as_str() == ival.as_str() { with.push(k.0); } });
+                        ext_env.trait_methods.for_each(|k, _| { if k.1.as_str() == ival.as_str() { with.push(k.0); } });
+                        for k in 0usize..with.len() {
+                            if self.may_have_all(with[k], checks[c].bounds.as_str(), ext_env, table) { bad = true; why = name.clone(); }
+                        }
+                    }
+                }
+            }
+            if bad && self.orphan_home.is_some() {
+                let mut msg = String::from_str("the back ends would not pick the method `");
+                msg.push_str(why.as_str());
+                msg.push_str("` as the checker does: an inherent method shares no name with one a trait, blanket `impl` or derive gives its type, and away from its type no method is named like a derived one");
+                emit_type_diag(
+                    "impl-shadowed",
+                    DiagSeverity::Error,
+                    msg.as_str(),
+                    Option::Some(checks[c].span),
+                    Option::None,
+                );
+            }
+        }
+    }
+
+    /// Refuses a method of an `impl` for other arguments of the receiver's type: the back ends
+    /// pick a method by the type's name, so they would run it all the same.
+    fn report_recv_unfit(&self, recv: TyId, span: Span, ext_env: &WorkspaceTypeEnv) with Diag + Alloc {
+        let mut msg = String::from_str("this method's `impl` is for other type arguments than the receiver's, and the back ends would run it all the same: ");
+        msg.push_str(self.describe_ty(recv, ext_env).as_str());
+        emit_type_diag("method-not-for-type", DiagSeverity::Error, msg.as_str(), Option::Some(span), Option::None);
+    }
+
+    /// Each receiver an inherent method was found for is an instance of the `self` type its `impl`
+    /// writes, now that its types are inferred.
+    fn check_recv_fits(&mut self, ext_env: &WorkspaceTypeEnv) with Diag + Alloc {
+        let fits = replace(&mut self.recv_fits, Vec::new());
+        for i in 0usize..fits.len() {
+            let mut pat = self.resolve_ty(fits[i].pat);
+            let mut ty = self.normalize_proj(fits[i].ty, 16u32);
+            // An array is taken as a slice.
+            if let (Option::Some(p), Option::Some(a)) = (self.arena.tys.get(pat), self.arena.tys.get(ty)) {
+                if let (TyKind::Slice(x), TyKind::Array { elem, .. }) = (&p.kind, &a.kind) {
+                    pat = *x;
+                    ty = *elem;
+                }
+            }
+            let mut binds: HashMap<u32, TyId> = HashMap::new();
+            if !self.impl_takes(pat, ty, false, &mut binds, ext_env, 32u32) {
+                self.report_recv_unfit(fits[i].ty, fits[i].span, ext_env);
+            }
+        }
+    }
+
+    /// Notes which type parameters of `def` (by index, `impl`'s or trait's first) may not be given
+    /// a linear type: those not relaxed with `?Discard` of which a value may be dropped here,
+    /// which is any but one only behind a `&` or a raw pointer.
+    fn note_discard_params(&mut self, def: DefId, outer: &[GenericParamAst], own: &[GenericParamAst], table: &mut TypeTable) with Alloc {
+        let mut tys: Vec<TyId> = Vec::new();
+        match table.fn_sigs.get(&def) {
+            Option::Some(sig) => {
+                for i in 0usize..sig.param_tys.len() { tys.push(sig.param_tys[i]); }
+                tys.push(sig.exec_ret_ty);
+                for i in 0usize..sig.ghost_ret_tys.len() { tys.push(sig.ghost_ret_tys[i]); }
+                if let Option::Some(t) = sig.self_param_ty { tys.push(t); }
+            }
+            Option::None => return,
+        }
+        let mut row = EffectRow::empty();
+        let mut k = 0u32;
+        for i in 0usize..outer.len() + own.len() {
+            let g = if i < outer.len() { &outer[i] } else { &own[i - outer.len()] };
+            let GenericParamAst::Type { bounds, .. } = g else { continue; };
+            let mut implicit = ImplicitBounds::TYPE_PARAM;
+            for b in 0usize..bounds.len() {
+                if let BoundAst::Relaxed(tp, _) = &bounds[b] {
+                    TypeChecker::apply_relaxed_bound(&mut implicit, tp);
+                }
+            }
+            let mut owned = false;
+            for t in 0usize..tys.len() {
+                owned = owned || self.may_own_param(tys[t], k, 32u32);
+            }
+            if implicit.discard && owned {
+                let mut atom = String::from_str("D");
+                for _ in 0u32..k { atom.push('#'); }
+                row.push_unique(EffectAtom::Written(atom));
+            }
+            k = k.wrapping_add(1u32);
+        }
+        if row.atoms.len() == 0usize {
+            return;
+        }
+        let mut note = self.empty_note(def);
+        note.effect_row = row;
+        TypeChecker::put_trait_note(def, String::from_str("#discard"), note, table);
+    }
+
+    /// Whether a value of type `ty` may hold a value of type parameter `k` of its own, not only
+    /// a reference or pointer to one.
+    fn may_own_param(&self, ty: TyId, k: u32, fuel: u32) -> bool
+        decreases fuel
+    {
+        if fuel == 0u32 { return true; }
+        let f = fuel - 1u32;
+        let Option::Some(x) = self.arena.tys.get(ty) else { return false; };
+        match &x.kind {
+            TyKind::Param { index, .. } => *index == k,
+            TyKind::Ref { is_mut, inner, .. } => *is_mut && self.may_own_param(*inner, k, f),
+            TyKind::Tuple(ts) => {
+                for i in 0usize..ts.len() {
+                    if self.may_own_param(ts[i], k, f) { return true; }
+                }
+                false
+            }
+            TyKind::Array { elem, .. } => self.may_own_param(*elem, k, f),
+            TyKind::Slice(elem) => self.may_own_param(*elem, k, f),
+            TyKind::Adt { args, .. } => {
+                for i in 0usize..args.len() {
+                    if let GenericArgTy::Type(a) = &args[i] {
+                        if self.may_own_param(*a, k, f) { return true; }
+                    }
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
+    /// Notes the types a use of `def` gives the parameters `note_discard_params` named.
+    fn push_discard_uses(&mut self, def: DefId, subst: &HashMap<u32, TyId>, span: Span, ext_env: &WorkspaceTypeEnv, table: &TypeTable) with Alloc {
+        let key = (def, String::from_str("#discard"));
+        let ckey = (ext_env.canonical_def(def), String::from_str("#discard"));
+        let note = match table.trait_methods.get(&key) {
+            Option::Some(n) => n,
+            Option::None => match ext_env.trait_methods.get(&ckey) {
+                Option::Some(n) => n,
+                Option::None => match ext_env.trait_methods.get(&key) {
+                    Option::Some(n) => n,
+                    Option::None => return,
+                },
+            },
+        };
+        let mut ks: Vec<u32> = Vec::new();
+        for i in 0usize..note.effect_row.atoms.len() {
+            if let EffectAtom::Written(a) = &note.effect_row.atoms[i] {
+                ks.push(u32::truncate(a.len().saturating_sub(1usize)));
+            }
+        }
+        for i in 0usize..ks.len() {
+            let Option::Some(t) = subst.get(&ks[i]) else { continue; };
+            let t = *t;
+            let mut relaxed: Vec<u32> = Vec::new();
+            let mut p = 0u32;
+            while p < 64u32
+                decreases 64u32 - p
+            {
+                if let Option::Some(b) = self.param_bounds.get(&p) {
+                    if !b.discard { relaxed.push(p); }
+                }
+                p += 1u32;
+            }
+            // Normalised while the function's equality bounds hold.
+            let ty = self.normalize_proj(t, 16u32);
+            self.discard_uses.push(DiscardUse { ty, span, relaxed });
+        }
+    }
+
+    /// Whether a value of type `ty` owns a linear value, `relaxed` being the `?Discard`
+    /// parameters in scope.
+    fn owns_linear(&mut self, ty: TyId, relaxed: &Vec<u32>, ext_env: &WorkspaceTypeEnv, fuel: u32) -> bool with Alloc
+        decreases fuel
+    {
+        if fuel == 0u32 { return false; }
+        let f = fuel - 1u32;
+        let t = self.normalize_proj(ty, 16u32);
+        let mut parts: Vec<TyId> = Vec::new();
+        {
+            let Option::Some(x) = self.arena.tys.get(t) else { return false; };
+            match &x.kind {
+                TyKind::Param { index, .. } => {
+                    for i in 0usize..relaxed.len() {
+                        if relaxed[i] == *index { return true; }
+                    }
+                    return false;
+                }
+                TyKind::Adt { def, args } => {
+                    if self.is_linear_def(*def, ext_env) { return true; }
+                    for i in 0usize..args.len() {
+                        if let GenericArgTy::Type(a) = &args[i] { parts.push(*a); }
+                    }
+                }
+                TyKind::Tuple(ts) => {
+                    for i in 0usize..ts.len() { parts.push(ts[i]); }
+                }
+                TyKind::Array { elem, .. } => parts.push(*elem),
+                TyKind::Slice(elem) => parts.push(*elem),
+                _ => return false,
+            }
+        }
+        for i in 0usize..parts.len() {
+            if self.owns_linear(parts[i], relaxed, ext_env, f) { return true; }
+        }
+        false
+    }
+
+    /// A `ghost` field holds what it owns as any other field does, except that a type with an
+    /// `impl Drop` (which consumes it) need not be declared `linear`.
+    fn check_ghost_owners(&mut self, ext_env: &WorkspaceTypeEnv) with Diag + Alloc {
+        let owners = replace(&mut self.ghost_owners, Vec::new());
+        for i in 0usize..owners.len() {
+            let def = owners[i].def;
+            if self.drop_impls.contains_key(&def) && !self.is_copy_def(def, ext_env) {
+                continue;
+            }
+            self.require_linear_owner(def, &owners[i].tys, owners[i].span, ext_env);
+        }
+    }
+
+    /// The bounds of a `Drop` impl by the position of the type's argument each is on, or none
+    /// where the impl does not take every instance: an argument is not a distinct parameter.
+    fn every_instance_bounds(&self, args: &Vec<GenericArgTy>, conds: &Vec<(u32, String)>) -> Option<Vec<(u32, String)>> with Alloc {
+        let mut params: Vec<u32> = Vec::new();
+        let mut at: Vec<u32> = Vec::new();
+        for i in 0usize..args.len() {
+            match &args[i] {
+                GenericArgTy::Type(a) => {
+                    let Option::Some(x) = self.arena.tys.get(self.resolve_ty(*a)) else { return Option::None; };
+                    let TyKind::Param { index, .. } = &x.kind else { return Option::None; };
+                    for k in 0usize..params.len() {
+                        if params[k] == *index { return Option::None; }
+                    }
+                    params.push(*index);
+                    at.push(u32::truncate(i));
+                }
+                GenericArgTy::Const(c) => {
+                    let ConstVal::Param(_) = c else { return Option::None; };
+                }
+                _ => {}
+            }
+        }
+        let mut out: Vec<(u32, String)> = Vec::new();
+        for c in 0usize..conds.len() {
+            if conds[c].1.as_str() == "Discard" { continue; }
+            let mut found = false;
+            for k in 0usize..params.len() {
+                if params[k] == conds[c].0 {
+                    out.push((at[k], conds[c].1.clone()));
+                    found = true;
+                }
+            }
+            if !found { return Option::None; }
+        }
+        Option::Some(out)
+    }
+
+    /// Every type of this group that holds a linear `ghost` value without being linear has a
+    /// `Drop` that takes every instance of it, and so consumes it.
+    fn check_token_owners(&mut self, ext_env: &WorkspaceTypeEnv) with Diag + Alloc {
+        let owners = replace(&mut self.token_owners, Vec::new());
+        for i in 0usize..owners.len() {
+            let key = self.note_def(owners[i].def, ext_env);
+            let mut dropped = false;
+            for d in 0usize..self.drop_shapes.len() {
+                if self.drop_shapes[d].def != key { continue; }
+                let Option::Some(bounds) = &self.drop_shapes[d].bounds else { continue; };
+                let mut within = true;
+                for b in 0usize..bounds.len() {
+                    let mut declared = false;
+                    for o in 0usize..owners[i].bounds.len() {
+                        if owners[i].bounds[o].0 == bounds[b].0 && owners[i].bounds[o].1.as_str() == bounds[b].1.as_str() {
+                            declared = true;
+                        }
+                    }
+                    within = within && declared;
+                }
+                dropped = dropped || within;
+            }
+            if !dropped {
+                emit_type_diag(
+                    "linear-field",
+                    DiagSeverity::Error,
+                    "a `ghost` field holds a linear value, so the type must be `linear` or have a `Drop` for every instance of it",
+                    Option::Some(owners[i].span),
+                    Option::None,
+                );
+            }
+        }
+    }
+
+    /// An `impl` binds a linear type only where its trait relaxes `Discard`: as `Self` of a trait
+    /// with method bodies, which may drop or copy `Self` as they please, as a type argument of the
+    /// trait, or as an associated type.
+    fn check_impl_discards(&mut self, ext_env: &WorkspaceTypeEnv, table: &TypeTable) with Diag + Alloc {
+        let checks = replace(&mut self.impl_discards, Vec::new());
+        for c in 0usize..checks.len() {
+            // Without the trait's declaration nothing relaxes a parameter or an associated type.
+            let mut atoms: Vec<String> = Vec::new();
+            let mut known = false;
+            if let Option::Some((raw, ctd)) = checks[c].traits {
+                let k = String::from_str("#discard");
+                let note = match table.trait_methods.get(&(raw, k.clone())) {
+                    Option::Some(n) => Option::Some(n),
+                    Option::None => match ext_env.trait_methods.get(&(ctd, k.clone())) {
+                        Option::Some(n) => Option::Some(n),
+                        Option::None => ext_env.trait_methods.get(&(raw, k)),
+                    },
+                };
+                if let Option::Some(note) = note {
+                    known = true;
+                    for i in 0usize..note.effect_row.atoms.len() {
+                        if let EffectAtom::Written(a) = &note.effect_row.atoms[i] { atoms.push(a.clone()); }
+                    }
+                }
+            }
+            let mut bad = false;
+            let self_ty = checks[c].self_ty;
+            if self.may_be_linear(self_ty, &checks[c].caller, "", ext_env, table, 16u32) {
+                bad = if known { !holds_atom(&atoms, "Self") && holds_atom(&atoms, "default") } else { !checks[c].no_code };
+            }
+            for i in 0usize..checks[c].args.len() {
+                let a = checks[c].args[i];
+                if self.may_be_linear(a, &checks[c].caller, "", ext_env, table, 16u32) {
+                    let mut p = String::from_str("P");
+                    for _ in 0usize..i { p.push('#'); }
+                    bad = bad || !holds_atom(&atoms, p.as_str());
+                }
+            }
+            for i in 0usize..checks[c].assocs.len() {
+                let a = checks[c].assocs[i].1;
+                if self.may_be_linear(a, &checks[c].caller, "", ext_env, table, 16u32) {
+                    let mut n = String::from_str("A ");
+                    n.push_str(checks[c].assocs[i].0.as_str());
+                    bad = bad || !holds_atom(&atoms, n.as_str());
+                }
+            }
+            if bad {
+                emit_type_diag(
+                    "trait-bound-unsatisfied",
+                    DiagSeverity::Error,
+                    "a linear type is given where the trait does not relax `Discard`",
+                    Option::Some(checks[c].span),
+                    Option::Some("declare the trait, parameter or associated type `?Discard`"),
+                );
+            }
+        }
+    }
+
+    /// Marks in `table` the associated types of which a value generic code cannot name is linear.
+    fn note_linear_assocs(&mut self, ext_env: &WorkspaceTypeEnv, table: &mut TypeTable) with Alloc {
+        let mut ads: Vec<DefId> = Vec::new();
+        for idx in 0usize..self.arena.tys.len() {
+            let tid: TyId = Id::from_raw(u32::truncate(idx));
+            if let Option::Some(t) = self.arena.tys.get(tid) {
+                if let TyKind::AssocProj { assoc_def, .. } = &t.kind { ads.push(*assoc_def); }
+            }
+        }
+        for i in 0usize..ads.len() {
+            if self.relaxed_assoc(ads[i], ext_env, table) && !self.declared_bound(ads[i], "Discard", ext_env, table) {
+                let _ = table.linear_assocs.insert(ads[i], true);
+            }
+        }
+    }
+
+    /// Checks every use of a generic bound, after the group's `impl`s are all recorded.
+    fn check_bound_uses(&mut self, ext_env: &WorkspaceTypeEnv, table: &mut TypeTable) with Diag + Alloc {
+        // The last function's equality bounds say nothing of the others' types.
+        self.param_assoc_eq_bounds = HashMap::new();
+        self.self_assoc_eq_bounds.clear();
+        let drops = replace(&mut self.discard_uses, Vec::new());
+        // Where a bound below is refused, the linear instantiation it makes is not refused again.
+        let mut refused: Vec<Span> = Vec::new();
+        // Supertraits an earlier group of files of this crate could not show.
+        let mut pending: Vec<PendingSuper> = Vec::new();
+        for i in 0usize..ext_env.pending_supers.len() {
+            if !self.final_group { break; }
+            let ty = self.import_ext_ty(ext_env.pending_supers[i].ty, ext_env);
+            let mut wheres: Vec<(TyId, String)> = Vec::new();
+            for w in 0usize..ext_env.pending_supers[i].wheres.len() {
+                let t = self.import_ext_ty(ext_env.pending_supers[i].wheres[w].0, ext_env);
+                wheres.push((t, ext_env.pending_supers[i].wheres[w].1.clone()));
+            }
+            let mut caller: Vec<(u32, String)> = Vec::new();
+            for c in 0usize..ext_env.pending_supers[i].caller.len() {
+                caller.push((ext_env.pending_supers[i].caller[c].0, ext_env.pending_supers[i].caller[c].1.clone()));
+            }
+            let name = ext_env.pending_supers[i].name.clone();
+            let mut caller_args = copy_bargs(&ext_env.pending_supers[i].caller_args);
+            for k in 0usize..caller_args.len() {
+                caller_args[k].0 = self.import_ext_ty(caller_args[k].0, ext_env);
+                for j in 0usize..caller_args[k].2.len() { caller_args[k].2[j] = self.import_ext_ty(caller_args[k].2[j], ext_env); }
+            }
+            self.checking_args = caller_args;
+            let mut want = copy_opt_tys(&ext_env.pending_supers[i].args);
+            if let Option::Some(w) = &mut want {
+                for k in 0usize..w.len() { w[k] = self.import_ext_ty(w[k], ext_env); }
+            }
+            self.want_args = want;
+            let mut eqs = copy_eqs(&ext_env.pending_supers[i].caller_eqs);
+            for k in 0usize..eqs.len() { eqs[k].2 = self.import_ext_ty(eqs[k].2, ext_env); }
+            self.set_eqs(&eqs);
+            if !self.bound_met(ty, name.as_str(), &caller, &wheres, "", ext_env, table, 16u32) {
+                self.report_bound_unmet("supertrait-unsatisfied", name.as_str(), "` its supertrait asks for: ", ty, ext_env.pending_supers[i].span, ext_env);
+                refused.push(ext_env.pending_supers[i].span);
+            }
+        }
+        let uses = replace(&mut self.bound_uses, Vec::new());
+        for i in 0usize..uses.len() {
+            let name = uses[i].name.clone();
+            let self_trait = uses[i].self_trait.clone();
+            let mut caller: Vec<(u32, String)> = Vec::with_capacity(uses[i].caller.len());
+            for c in 0usize..uses[i].caller.len() {
+                caller.push((uses[i].caller[c].0, uses[i].caller[c].1.clone()));
+            }
+            let mut wheres: Vec<(TyId, String)> = Vec::with_capacity(uses[i].wheres.len());
+            for c in 0usize..uses[i].wheres.len() {
+                wheres.push((uses[i].wheres[c].0, uses[i].wheres[c].1.clone()));
+            }
+            self.param_fn_sigs.clear();
+            self.param_fn_rets.clear();
+            for c in 0usize..uses[i].fn_sigs.len() {
+                let k = uses[i].fn_sigs[c].0;
+                let _ = self.param_fn_rets.insert(k, uses[i].fn_sigs[c].2);
+                let _ = self.param_fn_sigs.insert(k, copy_tys(&uses[i].fn_sigs[c].1));
+            }
+            self.checking_args = copy_bargs(&uses[i].caller_args);
+            self.set_eqs(&uses[i].caller_eqs);
+            let mut ty = uses[i].ty;
+            let mut args = copy_opt_tys(&uses[i].args);
+            if uses[i].via.len() > 0usize {
+                let binds = self.bind_via(&uses[i].via, &uses[i].via_vars, ext_env);
+                let mut unfixed = false;
+                match self.fill_via(ty, &binds) {
+                    Option::Some(t) => ty = t,
+                    Option::None => unfixed = true,
+                }
+                if let Option::Some(a) = &mut args {
+                    for k in 0usize..a.len() {
+                        match self.fill_via(a[k], &binds) {
+                            Option::Some(t) => a[k] = t,
+                            Option::None => unfixed = true,
+                        }
+                    }
+                }
+                if unfixed {
+                    self.report_bound_unmet("trait-bound-unsatisfied", name.as_str(), "` this use needs of a type that no `impl` visible here tells: ", ty, uses[i].span, ext_env);
+                    refused.push(uses[i].span);
+                    continue;
+                }
+            }
+            if name.as_str() == "#ghost-consume" {
+                // `args` holds the type of the function value called, known only now.
+                if let Option::Some(a) = &args {
+                    if a.len() == 1usize && self.is_ghost_fn_ty(a[0usize]) { continue; }
+                }
+                let mut seen: Vec<TyId> = Vec::new();
+                if self.copies_token(ty, &mut seen, &caller, &wheres, self_trait.as_str(), ext_env, table, 16u32) {
+                    let mut msg = String::from_str("ghost code passes ");
+                    let q = self.quoted_ty(ty, ext_env);
+                    msg.push_str(q.as_str());
+                    msg.push_str(" by value, which may consume a token it only copies: call it in executable code, or pass a reference");
+                    emit_type_diag(
+                        "ghost-linear-copy",
+                        DiagSeverity::Error,
+                        msg.as_str(),
+                        Option::Some(uses[i].span),
+                        Option::None,
+                    );
+                }
+                continue;
+            }
+            if name.as_str() == "#assoc-eq" {
+                let Option::Some(a) = &args else { continue; };
+                if a.len() != 1usize { continue; }
+                let found = self.normalize_proj_mut(ty, 16u32);
+                let want = self.normalize_proj_mut(a[0usize], 16u32);
+                let mut none: HashMap<u32, TyId> = HashMap::new();
+                // A type this pass cannot tell (of a library not loaded) is checked by the one that can.
+                // Nor is a projection this pass could not normalize: an `impl` over a lifetime.
+                let open_proj = match self.arena.tys.get(self.resolve_ty(found)) {
+                    Option::Some(t) => match &t.kind { TyKind::AssocProj { .. } => true, _ => false },
+                    Option::None => false,
+                };
+                if found != want && !open_proj && !self.is_unknown_ty(found, 8u32) && !self.impl_takes(want, found, true, &mut none, ext_env, 32u32) {
+                    let mut msg = String::from_str("this use needs the associated type to be `");
+                    let w = self.describe_ty(want, ext_env);
+                    msg.push_str(w.as_str());
+                    msg.push_str("`, and it is `");
+                    let f = self.describe_ty(found, ext_env);
+                    msg.push_str(f.as_str());
+                    msg.push('`');
+                    emit_type_diag("type-mismatch", DiagSeverity::Error, msg.as_str(), Option::Some(uses[i].span), Option::None);
+                }
+                continue;
+            }
+            if name.starts_with("#supers ") {
+                let Option::Some(tr) = name.get(8usize, name.len()) else { continue; };
+                let supers = self.direct_supers(tr, ext_env, table);
+                for s in 0usize..supers.len() {
+                    // `copy-linear` says a `Copy` type is not linear.
+                    if tr == "Copy" && supers[s].as_str() == "Discard" { continue; }
+                    // Each list of arguments the trait gives the supertrait; `None` where its
+                    // own are not known.
+                    let mut wanted: Vec<Option<Vec<TyId>>> = Vec::new();
+                    if let Option::Some(a) = &args {
+                        if let Option::Some(sa) = self.super_args(tr, supers[s].as_str(), a, ty, ext_env, table) {
+                            for k in 0usize..sa.len() { wanted.push(Option::Some(copy_tys(&sa[k]))); }
+                        }
+                    }
+                    if wanted.len() == 0usize { wanted.push(Option::None); }
+                    for n in 0usize..wanted.len() {
+                        self.want_args = copy_opt_tys(&wanted[n]);
+                        if self.bound_met(ty, supers[s].as_str(), &caller, &wheres, self_trait.as_str(), ext_env, table, 16u32) { continue; }
+                        if self.final_group {
+                            self.report_bound_unmet("supertrait-unsatisfied", supers[s].as_str(), "` its supertrait asks for: ", ty, uses[i].span, ext_env);
+                            refused.push(uses[i].span);
+                        } else {
+                            let mut c: Vec<(u32, String)> = Vec::new();
+                            for k in 0usize..caller.len() { c.push((caller[k].0, caller[k].1.clone())); }
+                            let mut w: Vec<(TyId, String)> = Vec::new();
+                            for k in 0usize..wheres.len() { w.push((wheres[k].0, wheres[k].1.clone())); }
+                            pending.push(PendingSuper {
+                                ty, name: supers[s].clone(), span: uses[i].span, caller: c, wheres: w,
+                                args: copy_opt_tys(&wanted[n]), caller_args: copy_bargs(&uses[i].caller_args),
+                                caller_eqs: copy_eqs(&uses[i].caller_eqs),
+                            });
+                        }
+                    }
+                }
+                continue;
+            }
+            self.want_args = args;
+            if !self.bound_met(ty, name.as_str(), &caller, &wheres, self_trait.as_str(), ext_env, table, 16u32) {
+                self.report_bound_unmet("trait-bound-unsatisfied", name.as_str(), "` this use needs: ", ty, uses[i].span, ext_env);
+                refused.push(uses[i].span);
+            }
+        }
+        table.pending_supers = pending;
+        for i in 0usize..drops.len() {
+            let sp = drops[i].span;
+            let mut seen = false;
+            for r in 0usize..refused.len() {
+                seen = seen || (refused[r].file.index() == sp.file.index() && refused[r].lo == sp.lo && refused[r].hi == sp.hi);
+            }
+            if !seen && self.owns_linear(drops[i].ty, &drops[i].relaxed, ext_env, 16u32) {
+                emit_type_diag(
+                    "linear-instantiation",
+                    DiagSeverity::Error,
+                    "linear (`?Discard`) type cannot instantiate a `Discard` type parameter",
+                    Option::Some(sp),
+                    Option::Some("relax the parameter with `?Discard`"),
+                );
+            }
+        }
+    }
+
+    /// Reports that `ty` does not have the trait `name`.
+    fn report_bound_unmet(&mut self, code: &str, name: &str, why: &str, ty: TyId, span: Span, ext_env: &WorkspaceTypeEnv) with Diag + Alloc {
+        let mut msg = String::from_str("no `impl` visible here gives the type the trait `");
+        // Without the declaration `trait_ident` adds.
+        let id = name.as_bytes();
+        let mut plain = 0usize;
+        while plain < id.len() && id[plain] != 64u8
+            decreases id.len() - plain
+        {
+            plain += 1usize;
+        }
+        if let Option::Some(p) = name.get(0usize, plain) { msg.push_str(p); }
+        msg.push_str(why);
+        let shown = self.describe_ty(ty, ext_env);
+        msg.push_str(if shown.is_empty() { "a type parameter or associated type" } else { shown.as_str() });
+        emit_type_diag(code, DiagSeverity::Error, msg.as_str(), Option::Some(span), Option::None);
+    }
+
+    /// Records for the callers of `md` what its written row's associated effects refer to: a
+    /// `P::X` of its type parameter number `k` as `k + 1` `#`s then ` X`, any other as `? X`. The
+    /// first `trait_params` parameters are a trait's, which callers cannot tell. The note also
+    /// holds the parameters' types and the `impl`'s type, to find each `P` and `Self` in a call.
+    fn note_eff_heads(&mut self, md: DefId, f: &FnItem, always: bool, trait_params: usize, self_ty: Option<TyId>, table: &mut TypeTable) with Alloc {
+        let mut heads = EffectRow::empty();
+        let mut assoc = false;
+        let mut effects = 0usize;
+        if let Option::Some(r) = &f.tail.row { effects = r.effects.len(); }
+        for i in 0usize..effects {
+            let Option::Some(r) = &f.tail.row else { break; };
+            let mut one = EffectRow::empty();
+            self.push_effect_ref(&mut one, &r.effects[i]);
+            let (head, x2) = self.assoc_ref(&r.effects[i]);
+            for j in 0usize..one.atoms.len() {
+                let EffectAtom::Written(n) = &one.atoms[j] else { continue; };
+                if !n.starts_with("::") {
+                    continue;
+                }
+                assoc = true;
+                let other = n.starts_with("::~");
+                if !other && !x2.is_empty() {
+                    continue;
+                }
+                let lo = if other { 3usize } else { 2usize };
+                let Option::Some(x) = n.get(lo, n.len()) else { continue; };
+                // Every parameter named `P` is checked: a method's may shadow its `impl`'s.
+                let mut marked = false;
+                for k in trait_params..self.generic_names.len() {
+                    if !head.is_empty() && self.generic_names[k].as_str() == head.as_str() {
+                        let mut mark = String::new();
+                        for _ in 0usize..k + 1usize {
+                            mark.push('#');
+                        }
+                        mark.push(' ');
+                        mark.push_str(x);
+                        heads.push_unique(EffectAtom::Written(mark));
+                        marked = true;
+                    }
+                }
+                if !marked {
+                    let mut mark = String::from_str("? ");
+                    mark.push_str(x);
+                    heads.push_unique(EffectAtom::Written(mark));
+                }
+            }
+        }
+        if !assoc && !always {
+            return;
+        }
+        let mut note = self.empty_note(md);
+        if let Option::Some(sig) = table.fn_sigs.get(&md) {
+            note.param_tys = copy_tys(&sig.param_tys);
+        }
+        note.effect_row = heads;
+        note.has_self_ref = f.params.self_param.is_some();
+        note.self_param_ty = self_ty;
+        TypeChecker::put_trait_note(md, String::from_str("#eff-heads"), note, table);
+    }
+
+    /// The note `note_eff_heads` made for `def`, its types in this arena: (heads, parameter types,
+    /// whether it takes `self`, the `impl`'s type).
+    fn eff_heads_of(&mut self, def: DefId, ext_env: &WorkspaceTypeEnv, table: &TypeTable) -> Option<(Vec<String>, Vec<TyId>, bool, Option<TyId>)> with Alloc {
+        let key = (def, String::from_str("#eff-heads"));
+        let ckey = (ext_env.canonical_def(def), String::from_str("#eff-heads"));
+        let (note, foreign) = match table.trait_methods.get(&key) {
+            Option::Some(n) => (n, false),
+            Option::None => match ext_env.trait_methods.get(&ckey) {
+                Option::Some(n) => (n, true),
+                Option::None => match ext_env.trait_methods.get(&key) {
+                    Option::Some(n) => (n, true),
+                    Option::None => return Option::None,
+                },
+            },
+        };
+        let mut heads: Vec<String> = Vec::new();
+        for i in 0usize..note.effect_row.atoms.len() {
+            if let EffectAtom::Written(n) = &note.effect_row.atoms[i] {
+                heads.push(n.clone());
+            }
+        }
+        let has_self = note.has_self_ref;
+        let written = copy_tys(&note.param_tys);
+        let mut self_ty = note.self_param_ty;
+        let mut params: Vec<TyId> = Vec::with_capacity(written.len());
+        for i in 0usize..written.len() {
+            params.push(if foreign { self.import_ext_ty(written[i], ext_env) } else { written[i] });
+        }
+        if foreign {
+            if let Option::Some(t) = self_ty {
+                self_ty = Option::Some(self.import_ext_ty(t, ext_env));
+            }
+        }
+        Option::Some((heads, params, has_self, self_ty))
+    }
+
+    /// The methods `m` of the traits that `trait_method_row(m, of, ..)` reads.
+    fn trait_method_defs(&self, m: &str, of: &str, ext_env: &WorkspaceTypeEnv, table: &TypeTable) -> Vec<DefId> with Alloc {
+        let mkey = String::from_str(m);
+        let mut cands: Vec<DefId> = Vec::new();
+        if let Option::Some(ds) = self.trait_methods_by_name.get(&mkey) {
+            for i in 0usize..ds.len() {
+                cands.push(ds[i]);
+            }
+        }
+        if let Option::Some(ds) = ext_env.trait_methods_by_name.get(&mkey) {
+            for i in 0usize..ds.len() {
+                cands.push(ds[i]);
+            }
+        }
+        let mut out: Vec<DefId> = Vec::new();
+        for i in 0usize..cands.len() {
+            if !of.is_empty() {
+                let named = match table.def_names.get(&cands[i]) {
+                    Option::Some(n) => n.as_str() == of,
+                    Option::None => match ext_env.def_names.get(&cands[i]) {
+                        Option::Some(n) => n.as_str() == of,
+                        Option::None => false,
+                    },
+                };
+                if !named {
+                    continue;
+                }
+            }
+            let key = (cands[i], String::from_str(m));
+            match table.trait_methods.get(&key) {
+                Option::Some(sig) => out.push(sig.def),
+                Option::None => match ext_env.trait_methods.get(&key) {
+                    Option::Some(sig) => out.push(sig.def),
+                    Option::None => {}
+                },
+            }
+        }
+        out
+    }
+
+    /// What `impl`s of the type named `name` define `x` as, added to `out`; `?` where unknown.
+    /// With `told`, the `x` of the type is already known: a primitive (nothing derives an `impl`
+    /// for one, and with no row for it `x` is empty) or a type `head_effects` could tell.
+    fn add_assoc_defs(&self, name: &str, x: &str, told: bool, out: &mut EffectRow) with Alloc {
+        let mut found = told;
+        for k in 0usize..self.assoc_rows.len() {
+            if told && self.assoc_rows[k].0.as_str() == "!expands" {
+                out.push_unique(EffectAtom::Written(String::from_str("?")));
+            }
+            let by_name = self.assoc_rows[k].0.as_str() == name;
+            if (!by_name && self.assoc_rows[k].0.as_str() != "*") || self.assoc_rows[k].1.as_str() != x {
+                continue;
+            }
+            if by_name {
+                found = true;
+            }
+            match &self.assoc_rows[k].2 {
+                Option::Some(ms) => {
+                    for m in 0usize..ms.len() {
+                        out.push_unique(EffectAtom::Written(ms[m].clone()));
+                    }
+                }
+                Option::None => out.push_unique(EffectAtom::Written(String::from_str("?"))),
+            }
+        }
+        if !found {
+            out.push_unique(EffectAtom::Written(String::from_str("?")));
+        }
+    }
+
+    /// The call at `span` does the `x` of `ty`: for a type parameter here the row of the function
+    /// being checked must name it; any other type's `impl`s add to `out`.
+    fn note_eff_of(&mut self, ty: TyId, x: &str, span: Span, ext_env: &WorkspaceTypeEnv, table: &TypeTable, out: &mut EffectRow) with Diag + Alloc {
+        let mut t = self.resolve_ty(ty);
+        for _ in 0usize..8usize {
+            let inner = match self.arena.tys.get(t) {
+                Option::Some(n) => match &n.kind { TyKind::Ref { inner, .. } => Option::Some(*inner), _ => Option::None },
+                Option::None => Option::None,
+            };
+            let Option::Some(inner) = inner else { break; };
+            t = self.resolve_ty(inner);
+        }
+        let mut param: Option<u32> = Option::None;
+        let mut name = String::new();
+        let mut prim = false;
+        match self.arena.tys.get(t) {
+            Option::Some(n) => match &n.kind {
+                TyKind::Param { index, .. } => param = Option::Some(*index),
+                TyKind::Adt { .. } => name = self.adt_name(t, ext_env),
+                TyKind::Prim(p) => {
+                    name = String::from_str(TypeChecker::prim_name(*p));
+                    prim = true;
+                }
+                _ => {}
+            },
+            Option::None => {}
+        }
+        let Option::Some(p) = param else {
+            if name.is_empty() {
+                out.push_unique(EffectAtom::Written(String::from_str("?")));
+            } else if prim {
+                self.add_assoc_defs(name.as_str(), x, true, out);
+            } else {
+                // A struct or enum: the `E` of its fields if it derives `Clone`, and of its
+                // `impl`s checked so far, then of every written one known by its name.
+                let mut seen: Vec<DefId> = Vec::new();
+                let mut params: Vec<u32> = Vec::new();
+                match self.head_effects(t, x, &mut seen, &mut params, ext_env, table, 16u32) {
+                    Option::Some((atoms, _)) => {
+                        for m in 0usize..atoms.len() {
+                            out.push_unique(clone_effect_atom(&atoms[m], 32u32));
+                        }
+                        for i in 0usize..params.len() {
+                            self.require_eff(params[i], x, span);
+                        }
+                        self.add_assoc_defs(name.as_str(), x, true, out);
+                    }
+                    Option::None => self.add_assoc_defs(name.as_str(), x, false, out),
+                }
+            }
+            return;
+        };
+        self.require_eff(p, x, span);
+    }
+
+    /// Refuses a call that may do `P::x` of type parameter number `p` unless the row of the
+    /// function being checked names it.
+    fn require_eff(&self, p: u32, x: &str, span: Span) with Diag + Alloc {
+        for i in 0usize..self.eff_allowed.len() {
+            if self.eff_allowed[i].0 == p && self.eff_allowed[i].1.as_str() == x {
+                return;
+            }
+        }
+        let mut msg = String::from_str("this call may do `");
+        if (p as usize) < self.generic_names.len() {
+            msg.push_str(self.generic_names[p as usize].as_str());
+        } else {
+            msg.push_str("Self");
+        }
+        msg.push_str("::");
+        msg.push_str(x);
+        msg.push_str("`, which the function's `with` row does not name");
+        emit_type_diag("row-outgrows-boundary", DiagSeverity::Error, msg.as_str(), Option::Some(span), Option::None);
+    }
+
+    /// Tells apart the associated effects the call `eid` may do through the callee's row `row`,
+    /// which `call_rows` holds by name alone: `::E` (`Self::E`) is the `E` of a type in `selfs`, and
+    /// `::~E` (`P::E`) the `E` of the type that gives `P`, which the notes of the callee `defs` and
+    /// `subst` tell, or with `by_path` the arguments' types; `written` are turbofish types that a
+    /// `P` `subst` does not bind may be. See `note_eff_of` for each such type.
+    fn check_eff_identity(
+        &mut self,
+        eid: ExprId,
+        row: &EffectRow,
+        defs: &Vec<DefId>,
+        subst: &HashMap<u32, TyId>,
+        by_path: Option<&[ArgAst]>,
+        written: &Vec<TyId>,
+        selfs: &Vec<TyId>,
+        span: Span,
+        ext_env: &WorkspaceTypeEnv,
+        table: &mut TypeTable,
+    ) with Diag + Alloc {
+        let mut own: Vec<String> = Vec::new();
+        let mut other: Vec<String> = Vec::new();
+        for i in 0usize..row.atoms.len() {
+            let EffectAtom::Written(n) = &row.atoms[i] else { continue; };
+            let (lo, is_other) = if n.starts_with("::~") { (3usize, true) } else { (2usize, false) };
+            if !n.starts_with("::") { continue; }
+            let Option::Some(x) = n.get(lo, n.len()) else { continue; };
+            if is_other { other.push(String::from_str(x)); } else { own.push(String::from_str(x)); }
+        }
+        if own.len() == 0usize && other.len() == 0usize {
+            return;
+        }
+        let mut selves: Vec<TyId> = copy_tys(selfs);
+        // Each (`X`, type) whose `X` the call may do.
+        let mut of: Vec<(String, TyId)> = Vec::new();
+        let mut bound: Vec<String> = Vec::new();
+        let mut unknown = false;
+        for d in 0usize..defs.len() {
+            let Option::Some((heads, params, has_self, self_ty)) = self.eff_heads_of(defs[d], ext_env, table) else {
+                if other.len() > 0usize { unknown = true; }
+                continue;
+            };
+            let mut sub: HashMap<u32, TyId> = HashMap::new();
+            match by_path {
+                Option::Some(args) => {
+                    let skip: usize = if has_self { 1usize } else { 0usize };
+                    let mut consts: HashMap<u32, ConstVal> = HashMap::new();
+                    for k in 0usize..params.len() {
+                        if k + skip < args.len() {
+                            if let Option::Some(at) = table.expr_tys.get(&args[k + skip].expr) {
+                                let a = *at;
+                                let _ = self.match_ty_pattern(params[k], a, &mut sub, &mut consts, 16u32);
+                            }
+                        }
+                    }
+                    if has_self && args.len() > 0usize {
+                        if let Option::Some(at) = table.expr_tys.get(&args[0usize].expr) {
+                            selves.push(*at);
+                        }
+                    }
+                }
+                Option::None => {
+                    subst.for_each(|k, v| { let _ = sub.insert(*k, *v); });
+                    if let Option::Some(st) = self_ty {
+                        if selves.len() == 0usize {
+                            let mut consts: HashMap<u32, ConstVal> = HashMap::new();
+                            let mut all: HashMap<u32, TyId> = HashMap::new();
+                            subst.for_each(|k, v| { let _ = all.insert(*k, *v); });
+                            selves.push(self.instantiate_ty(st, &mut all, &mut consts, 16u32));
+                        }
+                    }
+                }
+            }
+            for h in 0usize..heads.len() {
+                let hb = heads[h].as_bytes();
+                let mut k = 0usize;
+                while k < hb.len() && hb[k] == b'#'
+                    decreases hb.len() - k
+                {
+                    k += 1usize;
+                }
+                let at = if k == 0usize { 2usize } else { k + 1usize };
+                let Option::Some(x) = heads[h].get(at, heads[h].len()) else {
+                    unknown = true;
+                    continue;
+                };
+                bound.push(String::from_str(x));
+                if k == 0usize {
+                    unknown = true;
+                    continue;
+                }
+                let mut given: Option<TyId> = Option::None;
+                if let Option::Some(t) = sub.get(&u32::truncate(k - 1usize)) {
+                    let r = self.resolve_ty(*t);
+                    let open = match self.arena.tys.get(r) {
+                        Option::Some(n) => match &n.kind { TyKind::Infer(_) => true, _ => false },
+                        Option::None => true,
+                    };
+                    if !open { given = Option::Some(r); }
+                }
+                match given {
+                    Option::Some(t) => of.push((String::from_str(x), t)),
+                    Option::None => {
+                        if written.len() == 0usize { unknown = true; }
+                        for w in 0usize..written.len() {
+                            of.push((String::from_str(x), written[w]));
+                        }
+                    }
+                }
+            }
+        }
+        for i in 0usize..other.len() {
+            let mut found = false;
+            for k in 0usize..bound.len() {
+                if bound[k].as_str() == other[i].as_str() { found = true; }
+            }
+            if !found { unknown = true; }
+        }
+        let mut added = EffectRow::empty();
+        for i in 0usize..of.len() {
+            let x = of[i].0.clone();
+            self.note_eff_of(of[i].1, x.as_str(), span, ext_env, table, &mut added);
+        }
+        if own.len() > 0usize && selves.len() == 0usize {
+            unknown = true;
+        }
+        for s in 0usize..selves.len() {
+            for i in 0usize..own.len() {
+                let x = own[i].clone();
+                self.note_eff_of(selves[s], x.as_str(), span, ext_env, table, &mut added);
+            }
+        }
+        if unknown {
+            added.push_unique(EffectAtom::Written(String::from_str("?")));
+        }
+        if added.atoms.len() == 0usize {
+            return;
+        }
+        let mut out = match table.call_rows.get(&eid) {
+            Option::Some(r) => r.clone_row(),
+            Option::None => EffectRow::empty(),
+        };
+        let mut inst = match table.assoc_call_rows.get(&eid) {
+            Option::Some(r) => r.clone_row(),
+            Option::None => EffectRow::empty(),
+        };
+        for i in 0usize..added.atoms.len() {
+            if let EffectAtom::Written(n) = &added.atoms[i] {
+                out.push_unique(EffectAtom::Written(n.clone()));
+                inst.push_unique(EffectAtom::Written(n.clone()));
+            }
+        }
+        let _ = table.call_rows.insert(eid, out);
+        let _ = table.assoc_call_rows.insert(eid, inst);
+    }
+
+    /// A written row as callers in other files see it (`EffectAtom::Written`). `T::Drop` is left
+    /// out: drop effects are not tracked across files.
     fn lower_row(&mut self, row: &RowAst, res_map: &ResolveMap) -> EffectRow with Alloc {
         let _ = res_map;
         let mut out = EffectRow::empty();
@@ -5966,11 +13531,76 @@ impl TypeChecker {
             return out;
         }
         for i in 0usize..row.effects.len() {
-            match &row.effects[i] {
-                EffectRefAst::Path(_) | EffectRefAst::QualPath(_) => {}
+            self.push_effect_ref(&mut out, &row.effects[i]);
+        }
+        out
+    }
+
+    /// The row a `Drop` impl's `effect E` owes wherever a value is dropped, in any file. Releasing
+    /// memory (`Alloc`) is left out: no run observes it.
+    fn drop_row_of(&mut self, effects: &Vec<EffectRefAst>, explicit_empty: bool) -> EffectRow with Alloc {
+        let mut written = EffectRow::empty();
+        if !explicit_empty {
+            for i in 0usize..effects.len() {
+                self.push_effect_ref(&mut written, &effects[i]);
+            }
+        }
+        let mut out = EffectRow::empty();
+        for i in 0usize..written.atoms.len() {
+            let release = match &written.atoms[i] {
+                EffectAtom::Written(n) => n.as_str() == "Alloc",
+                _ => false,
+            };
+            if !release {
+                out.push_unique(clone_effect_atom(&written.atoms[i], 32u32));
             }
         }
         out
+    }
+
+    /// Adds the atom `lower_row` reads `effect` as.
+    fn push_effect_ref(&mut self, out: &mut EffectRow, eref: &EffectRefAst) with Alloc {
+        match eref {
+            EffectRefAst::Path(tp) => {
+                let n = tp.segs.len();
+                if n == 0usize { return; }
+                let PathSegKind::Ident(sp) = tp.segs[n - 1usize].kind else {
+                    out.push_unique(EffectAtom::Written(String::from_str("?")));
+                    return;
+                };
+                let last = self.span_ident(sp);
+                if last.as_str() == "div" {
+                    out.push_unique(EffectAtom::Div);
+                    return;
+                }
+                if last.as_str() == "trap" {
+                    out.push_unique(EffectAtom::Trap);
+                    return;
+                }
+                // `T::E` (`::~E`) or `Self::E` (`::E`): a module path starts in lower case.
+                let assoc = n >= 2usize && match tp.segs[0usize].kind {
+                    PathSegKind::SelfUpper(_) => true,
+                    PathSegKind::Ident(first) => {
+                        let head = self.span_ident(first);
+                        let hb = head.as_bytes();
+                        hb.len() > 0usize && hb[0usize] >= b'A' && hb[0usize] <= b'Z'
+                    }
+                    _ => false,
+                };
+                if !assoc {
+                    out.push_unique(EffectAtom::Written(last));
+                } else if last.as_str() != "Drop" {
+                    let own = match tp.segs[0usize].kind {
+                        PathSegKind::SelfUpper(_) => true,
+                        _ => false,
+                    };
+                    let mut a = String::from_str(if own { "::" } else { "::~" });
+                    a.push_str(last.as_str());
+                    out.push_unique(EffectAtom::Written(a));
+                }
+            }
+            EffectRefAst::QualPath(_) => out.push_unique(EffectAtom::Written(String::from_str("?"))),
+        }
     }
 
     /// Decomposes a `TyId` into `TryShape` if it is `Result<T, E>` or `Option<T>` (expanding aliases).
@@ -6075,6 +13705,9 @@ impl TypeChecker {
 
     /// Bidirectional coercion helper: handles `!` (`Never`), `&mut T -> &T` reborrow downgrade,
     /// ghost `Int`/`Nat`/machine widening, and ghost `Int -> Nat` under `0 <= e` before `unify`.
+    /// In exec code the one unsizing is here: `&[T; N]` used as `&[T]` (and `&mut [T; N]` as
+    /// `&mut [T]` or `&[T]`). The back ends convert a value of such a type where it is stored as a
+    /// slice, and nothing inside another type, so `unify` takes no array for a slice.
     fn coerce_or_unify(
         &mut self,
         found: TyId,
@@ -6083,14 +13716,271 @@ impl TypeChecker {
         expr_id: ExprId,
         span: Span,
     ) with Diag + Alloc {
-        self.coerce_or_unify_bounded(found, expected, is_ghost, expr_id, span, 32u32);
+        self.coerce_or_unify_bounded(found, expected, is_ghost, true, expr_id, span, 32u32);
     }
 
+    /// The element types of `found` and `expected` where `found` is a `&[T; N]` used as `expected`,
+    /// a `&[U]`, or a `&mut [T; N]` used as a `&mut [U]` or `&[U]`.
+    fn array_ref_as_slice_ref(&mut self, found: TyId, expected: TyId) -> Option<(TyId, TyId)> with Alloc {
+        let (f_mut, f_inner) = match self.arena.tys.get(found) {
+            Option::Some(t) => match &t.kind {
+                TyKind::Ref { is_mut, inner, .. } => (*is_mut, *inner),
+                _ => return Option::None,
+            },
+            Option::None => return Option::None,
+        };
+        let (e_mut, e_inner) = match self.arena.tys.get(expected) {
+            Option::Some(t) => match &t.kind {
+                TyKind::Ref { is_mut, inner, .. } => (*is_mut, *inner),
+                _ => return Option::None,
+            },
+            Option::None => return Option::None,
+        };
+        if e_mut && !f_mut {
+            return Option::None;
+        }
+        let array = self.normalize_proj_mut(f_inner, 16u32);
+        let slice = self.normalize_proj_mut(e_inner, 16u32);
+        let elem = match self.arena.tys.get(array) {
+            Option::Some(t) => match &t.kind {
+                TyKind::Array { elem, .. } => *elem,
+                _ => return Option::None,
+            },
+            Option::None => return Option::None,
+        };
+        match self.arena.tys.get(slice) {
+            Option::Some(t) => match &t.kind {
+                TyKind::Slice(e) => Option::Some((elem, *e)),
+                _ => Option::None,
+            },
+            Option::None => Option::None,
+        }
+    }
+
+    /// Whether `ty` holds a `&[T]` or a `&[T; N]` somewhere.
+    fn holds_sequence_ref(&self, ty: TyId, limit: u32) -> bool
+        decreases limit
+    {
+        if limit == 0u32 {
+            return false;
+        }
+        let rty = self.normalize_proj(ty, 16u32);
+        match self.arena.tys.get(rty) {
+            Option::Some(t) => match &t.kind {
+                TyKind::Ref { inner, .. } => {
+                    let ri = self.normalize_proj(*inner, 16u32);
+                    match self.arena.tys.get(ri) {
+                        Option::Some(ti) => match &ti.kind {
+                            TyKind::Slice(_) | TyKind::Array { .. } => true,
+                            _ => self.holds_sequence_ref(ri, limit - 1u32),
+                        },
+                        Option::None => false,
+                    }
+                }
+                TyKind::Slice(e) => self.holds_sequence_ref(*e, limit - 1u32),
+                TyKind::Array { elem, .. } => self.holds_sequence_ref(*elem, limit - 1u32),
+                TyKind::Tuple(ts) => {
+                    let mut found = false;
+                    for i in 0usize..ts.len() {
+                        if self.holds_sequence_ref(ts[i], limit - 1u32) { found = true; }
+                    }
+                    found
+                }
+                TyKind::Adt { args, .. } => {
+                    let mut found = false;
+                    for i in 0usize..args.len() {
+                        if let GenericArgTy::Type(a) = &args[i] {
+                            if self.holds_sequence_ref(*a, limit - 1u32) { found = true; }
+                        }
+                    }
+                    found
+                }
+                _ => false,
+            },
+            Option::None => false,
+        }
+    }
+
+    /// Fixes the open parameters of `built`, the type of a value about to be checked, where
+    /// `expected` holds a reference to a slice or an array: the values that go in are then checked
+    /// against it themselves and converted there, since nothing converts them once they are inside.
+    fn expect_sequences(&mut self, built: TyId, expected: TyId, span: Span, limit: u32) with Alloc
+        decreases limit
+    {
+        if limit == 0u32 || !self.holds_sequence_ref(expected, 16u32) {
+            return;
+        }
+        let rb = self.normalize_proj_mut(built, 16u32);
+        let re = self.normalize_proj_mut(expected, 16u32);
+        let mut open = false;
+        let mut pairs: Vec<(TyId, TyId)> = Vec::new();
+        // Behind a reference the parameter may be the slice itself (`&T` expecting `&[U]`).
+        let mut unsized_pair: Option<(TyId, TyId)> = Option::None;
+        match (self.arena.tys.get(rb), self.arena.tys.get(re)) {
+            (Option::Some(tb), Option::Some(te)) => match (&tb.kind, &te.kind) {
+                (TyKind::Infer(_), _) => { open = true; }
+                (TyKind::Ref { inner: bi, .. }, TyKind::Ref { inner: ei, .. }) => {
+                    unsized_pair = Option::Some((*bi, *ei));
+                }
+                (TyKind::Slice(x), TyKind::Slice(y)) => pairs.push((*x, *y)),
+                (TyKind::Array { elem: x, .. }, TyKind::Array { elem: y, .. }) => pairs.push((*x, *y)),
+                (TyKind::Tuple(xs), TyKind::Tuple(ys)) => {
+                    if xs.len() == ys.len() {
+                        for i in 0usize..xs.len() {
+                            pairs.push((xs[i], ys[i]));
+                        }
+                    }
+                }
+                (TyKind::Adt { def: d1, args: a1 }, TyKind::Adt { def: d2, args: a2 }) => {
+                    if (*d1 == *d2 || self.canon_def(*d1) == self.canon_def(*d2)) && a1.len() == a2.len() {
+                        for i in 0usize..a1.len() {
+                            if let (GenericArgTy::Type(x), GenericArgTy::Type(y)) = (&a1[i], &a2[i]) {
+                                pairs.push((*x, *y));
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+        if let Option::Some((bi, ei)) = unsized_pair {
+            let ri = self.normalize_proj_mut(bi, 16u32);
+            let infer = match self.arena.tys.get(ri) {
+                Option::Some(t) => match &t.kind { TyKind::Infer(_) => true, _ => false },
+                Option::None => false,
+            };
+            if infer {
+                // A `Sized` parameter stays open, and the argument's own type decides it.
+                let _ = self.unify(ei, ri, span);
+            } else {
+                pairs.push((bi, ei));
+            }
+        }
+        if open {
+            let _ = self.unify(re, rb, span);
+        }
+        for i in 0usize..pairs.len() {
+            self.expect_sequences(pairs[i].0, pairs[i].1, span, limit - 1u32);
+        }
+    }
+
+    /// The element type the elements of an array literal are to be, where the `[T; N]` or `[T]`
+    /// expected holds references to slices or arrays in it.
+    fn ref_holding_elem(&self, expected: Option<TyId>) -> Option<TyId> {
+        let Option::Some(e) = expected else { return Option::None; };
+        let re = self.normalize_proj(e, 16u32);
+        let elem = match self.arena.tys.get(re) {
+            Option::Some(t) => match &t.kind {
+                TyKind::Array { elem, .. } => *elem,
+                TyKind::Slice(elem) => *elem,
+                _ => return Option::None,
+            },
+            Option::None => return Option::None,
+        };
+        if self.holds_sequence_ref(elem, 16u32) {
+            Option::Some(elem)
+        } else {
+            Option::None
+        }
+    }
+
+    /// The length of the byte string literal at `sp` where a reference to an array is expected.
+    /// It is elaborated as an array, so it is a `&[u8; N]` there, and a `&[u8]` elsewhere.
+    fn byte_str_array_len(&mut self, expected: Option<TyId>, sp: Span) -> Option<u64> with Alloc {
+        let Option::Some(e) = expected else { return Option::None; };
+        let re = self.normalize_proj_mut(e, 16u32);
+        let inner = match self.arena.tys.get(re) {
+            Option::Some(t) => match &t.kind {
+                TyKind::Ref { inner, .. } => *inner,
+                _ => return Option::None,
+            },
+            Option::None => return Option::None,
+        };
+        let inner = self.normalize_proj_mut(inner, 16u32);
+        match self.arena.tys.get(inner) {
+            Option::Some(t) => match &t.kind {
+                TyKind::Array { .. } => {}
+                _ => return Option::None,
+            },
+            Option::None => return Option::None,
+        }
+        let Option::Some(src) = self.sources.get(&sp.file) else { return Option::None; };
+        match decode_str_literal(src.as_bytes(), sp) {
+            Option::Some(bytes) => Option::Some(bytes.len() as u64),
+            Option::None => Option::None,
+        }
+    }
+
+    /// What the operand of `*` is to be where an array is expected of `*b".."`.
+    fn deref_operand_expectation(&mut self, expected: Option<TyId>, operand: ExprId, ast: &AstArena) -> Option<TyId> with Alloc {
+        let Option::Some(e) = expected else { return Option::None; };
+        let re = self.normalize_proj_mut(e, 16u32);
+        match self.arena.tys.get(re) {
+            Option::Some(t) => match &t.kind {
+                TyKind::Array { .. } => {}
+                _ => return Option::None,
+            },
+            Option::None => return Option::None,
+        }
+        let Option::Some(x) = ast.exprs.get(operand) else { return Option::None; };
+        match &x.kind {
+            ExprKind::Lit(LitAst::ByteStr(_)) => Option::Some(self.alloc_ty(TyKind::Ref {
+                is_mut: false,
+                is_static: true,
+                fallback_lifetime: Option::None,
+                inner: re,
+            })),
+            _ => Option::None,
+        }
+    }
+
+    /// What the operand of `&` is to be, where the reference expected holds references to slices
+    /// or arrays behind it: the value written there is the one the back ends convert.
+    fn ref_operand_expectation(&mut self, expected: Option<TyId>, operand: ExprId, ast: &AstArena) -> Option<TyId> with Alloc {
+        let Option::Some(e) = expected else { return Option::None; };
+        let re = self.normalize_proj_mut(e, 16u32);
+        let inner = match self.arena.tys.get(re) {
+            Option::Some(t) => match &t.kind {
+                TyKind::Ref { inner, .. } => *inner,
+                _ => return Option::None,
+            },
+            Option::None => return Option::None,
+        };
+        let inner = self.normalize_proj_mut(inner, 16u32);
+        let is_sequence = match self.arena.tys.get(inner) {
+            Option::Some(t) => match &t.kind {
+                TyKind::Array { .. } | TyKind::Slice(_) => true,
+                _ => false,
+            },
+            Option::None => false,
+        };
+        let Option::Some(x) = ast.exprs.get(operand) else { return Option::None; };
+        if is_sequence {
+            let Option::Some(elem) = self.ref_holding_elem(Option::Some(inner)) else { return Option::None; };
+            let len = match &x.kind {
+                ExprKind::Array(es) => ConstVal::U64(es.len() as u64),
+                ExprKind::Repeat { .. } => self.fresh_const_var_safe(),
+                _ => return Option::None,
+            };
+            Option::Some(self.alloc_ty(TyKind::Array { elem, len }))
+        } else {
+            match &x.kind {
+                ExprKind::Tuple(_) | ExprKind::StructLit { .. } | ExprKind::Call { .. } if self.holds_sequence_ref(inner, 16u32) => {
+                    Option::Some(inner)
+                }
+                _ => Option::None,
+            }
+        }
+    }
+
+    /// `unsize`: this is the value's own type, not one behind a reference, so `&[T; N]` converts.
     fn coerce_or_unify_bounded(
         &mut self,
         found: TyId,
         expected: TyId,
         is_ghost: bool,
+        unsize: bool,
         expr_id: ExprId,
         span: Span,
         limit: u32,
@@ -6104,6 +13994,12 @@ impl TypeChecker {
         let re = self.normalize_proj(expected, 16u32);
         if rf == re {
             return;
+        }
+        if unsize {
+            if let Option::Some((fe, se)) = self.array_ref_as_slice_ref(rf, re) {
+                self.unify_or_report(se, fe, is_ghost, span);
+                return;
+            }
         }
         // Sound `&mut T -> &T` shared reborrow downgrade (never `&T -> &mut T`).
         let mut ref_downgrade: Option<(TyId, TyId)> = Option::None;
@@ -6123,7 +14019,8 @@ impl TypeChecker {
             _ => {}
         }
         if let Option::Some((fi, ei)) = ref_downgrade {
-            self.coerce_or_unify_bounded(fi, ei, is_ghost, expr_id, span, limit - 1u32);
+            self.downgraded.push(expr_id);
+            self.coerce_or_unify_bounded(fi, ei, is_ghost, false, expr_id, span, limit - 1u32);
             return;
         }
         let fp = match self.arena.tys.get(rf) {
@@ -6170,7 +14067,7 @@ impl TypeChecker {
             }
             if is_ghost_tup {
                 for i in 0usize..ghost_tup_pairs.len() {
-                    self.coerce_or_unify_bounded(ghost_tup_pairs[i].0, ghost_tup_pairs[i].1, true, expr_id, span, limit - 1u32);
+                    self.coerce_or_unify_bounded(ghost_tup_pairs[i].0, ghost_tup_pairs[i].1, true, unsize, expr_id, span, limit - 1u32);
                 }
                 return;
             }
@@ -6204,7 +14101,13 @@ impl TypeChecker {
                 _ => {}
             }
         }
-        match self.unify(re, rf, span) {
+        self.unify_or_report(re, rf, is_ghost, span);
+    }
+
+    /// Unifies the type expected with the type found, reporting why they differ. Ghost code takes
+    /// arrays and slices for one another.
+    fn unify_or_report(&mut self, expected: TyId, found: TyId, is_ghost: bool, span: Span) with Diag + Alloc {
+        match self.unify_bounded(expected, found, is_ghost, span, 64u32) {
             Result::Ok(()) => {}
             Result::Err(UnifyErr::InfiniteType { .. }) => {
                 emit_type_diag(
@@ -6233,6 +14136,7 @@ impl TypeChecker {
                     Option::Some("relax the parameter with `?Discard`"),
                 );
             }
+            Result::Err(UnifyErr::ArraySlice { found: f, .. }) => self.report_array_slice(f, span),
             Result::Err(_) => {
                 emit_type_diag(
                     "type-mismatch",
@@ -6242,6 +14146,30 @@ impl TypeChecker {
                     Option::None,
                 );
             }
+        }
+    }
+
+    fn report_array_slice(&self, found: TyId, span: Span) with Diag + Alloc {
+        let array_found = match self.arena.tys.get(self.resolve_ty(found)) {
+            Option::Some(t) => match &t.kind { TyKind::Array { .. } => true, _ => false },
+            Option::None => false,
+        };
+        if array_found {
+            emit_type_diag(
+                "array-slice-mismatch",
+                DiagSeverity::Error,
+                "an array is not converted to a slice here: only a `&[T; N]` value used as `&[T]` is, not one inside another type",
+                Option::Some(span),
+                Option::Some("write the slice type where the value inside is made, or borrow the array as `&a[..]`"),
+            );
+        } else {
+            emit_type_diag(
+                "array-slice-mismatch",
+                DiagSeverity::Error,
+                "a slice is not an array: its length is not known",
+                Option::Some(span),
+                Option::Some("a byte string is a slice unless an array reference is expected of it: annotate its binding, as in `let x: &[u8; 3] = b\"abc\";`"),
+            );
         }
     }
 
@@ -6271,7 +14199,7 @@ impl TypeChecker {
             Option::Some(pat) => match &pat.kind {
                 PatKind::Wild | PatKind::Error | PatKind::Splice(_) => true,
                 PatKind::Ident { subpat, .. } => {
-                    if is_var_res { return false; }
+                    if is_var_res || pat_names_const(pat_id, res_map) { return false; }
                     match subpat {
                         Option::None => true,
                         Option::Some(sp) => self.pat_is_irrefutable(*sp, ast, res_map, table, limit - 1u32),
@@ -6423,7 +14351,7 @@ impl TypeChecker {
                                 | Option::Some(Resolution::ScrutineeVariantPending(_)) => true,
                                 _ => false,
                             };
-                        if !is_var {
+                        if !is_var && !pat_names_const(pid, res_map) {
                             return true;
                         }
                     }
@@ -6465,7 +14393,7 @@ impl TypeChecker {
             let mut has_f = false;
             for i in 0usize..flat.len() {
                 if let Option::Some(pat) = ast.pats.get(flat[i]) {
-                    if let PatKind::Lit(LitAst::Bool(b, _)) = &pat.kind {
+                    if let PatKind::Lit(LitAst::Bool(b)) = &pat.kind {
                         if *b { has_t = true; } else { has_f = true; }
                     }
                 }
@@ -6678,6 +14606,1739 @@ impl TypeChecker {
         true
     }
 
+    // ---- Names and arity -------------------------------------------------------------------------
+
+    /// Whether every value of the machine integer `found` is a value of `expected`: the only
+    /// implicit conversion the back ends perform without changing it.
+    fn widens_losslessly(&self, found: TyId, expected: TyId) -> bool {
+        let f = match self.arena.tys.get(self.resolve_ty(found)) {
+            Option::Some(t) => match &t.kind {
+                TyKind::Prim(p) => match p {
+                    PrimTy::Int(i) => Option::Some(*i),
+                    _ => Option::None,
+                },
+                _ => Option::None,
+            },
+            Option::None => Option::None,
+        };
+        let e = match self.arena.tys.get(self.resolve_ty(expected)) {
+            Option::Some(t) => match &t.kind {
+                TyKind::Prim(p) => match p {
+                    PrimTy::Int(i) => Option::Some(*i),
+                    _ => Option::None,
+                },
+                _ => Option::None,
+            },
+            Option::None => Option::None,
+        };
+        match (f, e) {
+            (Option::Some(a), Option::Some(b)) => match (a, b) {
+                (IntTy::U8, IntTy::U16 | IntTy::U32 | IntTy::U64 | IntTy::Usize) => true,
+                (IntTy::U16, IntTy::U32 | IntTy::U64 | IntTy::Usize) => true,
+                (IntTy::U32, IntTy::U64 | IntTy::Usize) => true,
+                (IntTy::U64, IntTy::Usize) | (IntTy::Usize, IntTy::U64) => true,
+                (IntTy::I64, IntTy::Isize) | (IntTy::Isize, IntTy::I64) => true,
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    fn report_arity(&self, expected: usize, found: usize, span: Span) with Diag + Alloc {
+        let mut msg = String::from_str("wrong number of arguments: expected ");
+        TypeChecker::push_count(&mut msg, expected);
+        msg.push_str(", found ");
+        TypeChecker::push_count(&mut msg, found);
+        emit_type_diag("wrong-arity", DiagSeverity::Error, msg.as_str(), Option::Some(span), Option::None);
+    }
+
+    fn push_count(out: &mut String, n: usize) with Alloc
+        decreases n
+    {
+        if n >= 10usize {
+            TypeChecker::push_count(out, n / 10usize);
+        }
+        let digits = "0123456789";
+        let d = n % 10usize;
+        if let Option::Some(s) = digits.get(d, d + 1usize) {
+            out.push_str(s);
+        }
+    }
+
+    /// `ty` without its references.
+    fn peel_refs(&self, ty: TyId) -> TyId {
+        let mut cur = self.resolve_ty(ty);
+        for _ in 0u32..8u32 {
+            match self.arena.tys.get(cur) {
+                Option::Some(t) => match &t.kind {
+                    TyKind::Ref { inner, .. } => { cur = self.resolve_ty(*inner); }
+                    _ => break,
+                },
+                Option::None => break,
+            }
+        }
+        cur
+    }
+
+    /// Whether a method call on `recv` that names nothing is an error: the methods of primitives
+    /// and of types declared in the unit are all known (to `lang`, `std` and the unit).
+    fn has_known_methods(&self, recv: TyId) -> bool {
+        match self.arena.tys.get(self.peel_refs(recv)) {
+            Option::Some(t) => match &t.kind {
+                TyKind::Prim(p) => match p {
+                    PrimTy::Never => false,
+                    _ => true,
+                },
+                TyKind::IntInfer { .. } | TyKind::Slice(_) | TyKind::Array { .. } | TyKind::RawPtr { .. } => true,
+                TyKind::Adt { def, .. } => self.local_adts.contains_key(def),
+                _ => false,
+            },
+            Option::None => false,
+        }
+    }
+
+    /// The signature of a method the back ends implement directly on a primitive (`None` as the
+    /// result type: left to inference).
+    fn builtin_method_sig(&mut self, recv: TyId, name: &str, ext_env: &WorkspaceTypeEnv) -> Option<(Vec<TyId>, Option<TyId>)> with Alloc {
+        let t = self.peel_refs(recv);
+        let mut int_ty: Option<IntTy> = Option::None;
+        let mut class: u8 = 0u8;
+        match self.arena.tys.get(t) {
+            Option::Some(tk) => match &tk.kind {
+                TyKind::Prim(p) => match p {
+                    PrimTy::Int(i) => { int_ty = Option::Some(*i); class = 1u8; }
+                    PrimTy::Bool | PrimTy::Char => { class = 2u8; }
+                    PrimTy::Str => { class = 3u8; }
+                    _ => {}
+                },
+                TyKind::IntInfer { .. } => { class = 1u8; }
+                TyKind::Slice(_) | TyKind::Array { .. } => { class = 4u8; }
+                _ => {}
+            },
+            Option::None => {}
+        }
+        if (class == 1u8 || class == 2u8) && (name == "eq" || name == "ne") {
+            let r = self.alloc_ty(TyKind::Ref { is_mut: false, is_static: false, fallback_lifetime: Option::None, inner: t });
+            let b = self.alloc_prim(PrimTy::Bool);
+            return Option::Some((Vec::from([r]), Option::Some(b)));
+        }
+        if (class == 1u8 || class == 2u8) && (name == "copy" || name == "clone") {
+            return Option::Some((Vec::new(), Option::Some(t)));
+        }
+        if class == 1u8 {
+            if name == "wrapping_add" || name == "wrapping_sub" || name == "wrapping_mul" || name == "wrapping_div"
+                || name == "wrapping_rem" || name == "saturating_add" || name == "saturating_sub"
+            {
+                return Option::Some((Vec::from([t]), Option::Some(t)));
+            }
+            if name == "wrapping_shl" || name == "wrapping_shr" {
+                let amt = self.alloc_prim(PrimTy::Int(IntTy::U32));
+                return Option::Some((Vec::from([amt]), Option::Some(t)));
+            }
+            if name == "wrapping_neg" {
+                return Option::Some((Vec::new(), Option::Some(t)));
+            }
+            let mut kind: Option<(IntTy, IntTy)> = Option::None;
+            if let Option::Some(i) = int_ty {
+                let other = match i {
+                    IntTy::U8 => IntTy::I8,
+                    IntTy::U16 => IntTy::I16,
+                    IntTy::U32 => IntTy::I32,
+                    IntTy::U64 => IntTy::I64,
+                    IntTy::Usize => IntTy::Isize,
+                    IntTy::I8 => IntTy::U8,
+                    IntTy::I16 => IntTy::U16,
+                    IntTy::I32 => IntTy::U32,
+                    IntTy::I64 => IntTy::U64,
+                    IntTy::Isize => IntTy::Usize,
+                };
+                if (name == "cast_signed" && !i.is_signed()) || (name == "cast_unsigned" && i.is_signed()) {
+                    let o = self.alloc_prim(PrimTy::Int(other));
+                    return Option::Some((Vec::new(), Option::Some(o)));
+                }
+                kind = Option::Some((i, other));
+            }
+            // The rest are `std`'s. With `lang` loaded, a method that was not found does not exist.
+            let lang_u64 = (DefId::new(CrateId::LANG, 0x7000_0000u32 + 4u32), String::from_str("wrapping_add"));
+            if ext_env.inherent_methods.contains_key(&lang_u64) {
+                return Option::None;
+            }
+            return self.library_int_method_sig(t, kind, name);
+        }
+        if class == 3u8 || class == 4u8 {
+            if name == "len" {
+                let u = self.alloc_prim(PrimTy::Int(IntTy::Usize));
+                return Option::Some((Vec::new(), Option::Some(u)));
+            }
+            if name == "is_empty" {
+                let b = self.alloc_prim(PrimTy::Bool);
+                return Option::Some((Vec::new(), Option::Some(b)));
+            }
+            if class == 4u8 && name == "as_slice" {
+                return Option::Some((Vec::new(), Option::None));
+            }
+        }
+        Option::None
+    }
+
+    /// The declared signatures of the other integer methods of `std` (`std/num.tl`), which a
+    /// single-file check does not load. `t` is the receiver's type; `kind` is its width and the
+    /// type of the other signedness, `None` for a receiver that is not yet any particular integer.
+    /// A method this does not list has no known type.
+    fn library_int_method_sig(&mut self, t: TyId, kind: Option<(IntTy, IntTy)>, name: &str) -> Option<(Vec<TyId>, Option<TyId>)> with Alloc {
+        let mut signed = false;
+        let mut unsigned = false;
+        let mut wide = false;
+        if let Option::Some((i, _)) = kind {
+            signed = i.is_signed();
+            unsigned = !signed;
+            wide = match i { IntTy::U8 | IntTy::I8 => false, _ => true };
+        }
+        // Parameters: 0 none, 1 `Self`, 2 `u32`, 3 `Self, bool`. Result: 0 `Self`, 1 `Option<Self>`,
+        // 2 `u32`, 3 `Option<u32>`, 4 `(Self, bool)`, 5 `(Self, Self)`, 6 `bool`, 7 the unsigned type.
+        let mut p: u8 = 0u8;
+        let mut r: u8 = 0u8;
+        if name == "saturating_mul" || name == "div_euclid" || name == "rem_euclid" || name == "midpoint" { p = 1u8; }
+        else if name == "checked_add" || name == "checked_sub" || name == "checked_mul" || name == "checked_div"
+            || name == "checked_rem" || name == "checked_div_euclid" || name == "checked_rem_euclid" { p = 1u8; r = 1u8; }
+        else if name == "checked_shl" || name == "checked_shr" { p = 2u8; r = 1u8; }
+        else if name == "checked_neg" || (signed && name == "checked_abs") { r = 1u8; }
+        else if name == "overflowing_add" || name == "overflowing_sub" || name == "overflowing_mul"
+            || name == "overflowing_div" || name == "overflowing_rem" { p = 1u8; r = 4u8; }
+        else if name == "overflowing_shl" || name == "overflowing_shr" { p = 2u8; r = 4u8; }
+        else if name == "overflowing_neg" || (signed && name == "overflowing_abs") { r = 4u8; }
+        else if name == "leading_zeros" || name == "trailing_zeros" || name == "leading_ones"
+            || name == "trailing_ones" || name == "count_ones" || name == "count_zeros" { r = 2u8; }
+        else if name == "rotate_left" || name == "rotate_right" { p = 2u8; }
+        else if name == "reverse_bits" || (wide && name == "swap_bytes") {}
+        else if signed && (name == "saturating_neg" || name == "saturating_abs" || name == "abs") {}
+        else if signed && name == "unsigned_abs" { r = 7u8; }
+        else if signed && name == "abs_diff" { p = 1u8; r = 7u8; }
+        else if unsigned && (name == "carrying_add" || name == "borrowing_sub") { p = 3u8; r = 4u8; }
+        else if unsigned && name == "widening_mul" { p = 1u8; r = 5u8; }
+        else if unsigned && name == "ilog2" { r = 2u8; }
+        else if unsigned && name == "checked_ilog2" { r = 3u8; }
+        else if unsigned && name == "next_power_of_two" {}
+        else if unsigned && name == "checked_next_power_of_two" { r = 1u8; }
+        else if unsigned && (name == "align_up" || name == "abs_diff") { p = 1u8; }
+        else if unsigned && name == "checked_align_up" { p = 1u8; r = 1u8; }
+        else if unsigned && name == "is_multiple_of" { p = 1u8; r = 6u8; }
+        else { return Option::None; }
+        let params: Vec<TyId> = if p == 1u8 {
+            Vec::from([t])
+        } else if p == 2u8 {
+            let amt = self.alloc_prim(PrimTy::Int(IntTy::U32));
+            Vec::from([amt])
+        } else if p == 3u8 {
+            let flag = self.alloc_prim(PrimTy::Bool);
+            Vec::from([t, flag])
+        } else {
+            Vec::new()
+        };
+        let ret: TyId = if r == 1u8 || r == 3u8 {
+            let declared = match self.imported_option_def { Option::Some(d) => Option::Some(d), Option::None => self.option_def };
+            let Option::Some(od) = declared else { return Option::None; };
+            let of = if r == 1u8 { t } else { self.alloc_prim(PrimTy::Int(IntTy::U32)) };
+            self.alloc_ty(TyKind::Adt { def: od, args: Vec::from([GenericArgTy::Type(of)]) })
+        } else if r == 2u8 {
+            self.alloc_prim(PrimTy::Int(IntTy::U32))
+        } else if r == 4u8 {
+            let flag = self.alloc_prim(PrimTy::Bool);
+            self.alloc_ty(TyKind::Tuple(Vec::from([t, flag])))
+        } else if r == 5u8 {
+            self.alloc_ty(TyKind::Tuple(Vec::from([t, t])))
+        } else if r == 6u8 {
+            self.alloc_prim(PrimTy::Bool)
+        } else if r == 7u8 {
+            let Option::Some((_, other)) = kind else { return Option::None; };
+            self.alloc_prim(PrimTy::Int(other))
+        } else {
+            t
+        };
+        Option::Some((params, Option::Some(ret)))
+    }
+
+    /// The type of `u8::MAX`, `i32::MIN`, `u64::BITS`, `char::MAX`, ..., which no file declares when
+    /// `lang` is not loaded.
+    fn builtin_prim_const_ty(&mut self, tp: &TypePathAst) -> Option<TyId> with Alloc {
+        if !self.is_builtin_prim_path(tp) {
+            return Option::None;
+        }
+        let owner = match tp.segs[0usize].kind {
+            PathSegKind::Ident(sp) => self.span_ident(sp),
+            _ => String::new(),
+        };
+        let member = match tp.segs[1usize].kind {
+            PathSegKind::Ident(sp) => self.span_ident(sp),
+            _ => String::new(),
+        };
+        if member.as_str() == "BITS" {
+            return Option::Some(self.alloc_prim(PrimTy::Int(IntTy::U32)));
+        }
+        match TypeChecker::prim_by_name(owner.as_str()) {
+            Option::Some(p) => Option::Some(self.alloc_prim(p)),
+            Option::None => Option::None,
+        }
+    }
+
+    /// A method call that names nothing is an error when `lang` is loaded; otherwise the driver
+    /// looks the name up in the library sources.
+    /// `ty` without its references, as a phrase for diagnostics.
+    fn describe_ty(&self, ty: TyId, ext_env: &WorkspaceTypeEnv) -> String with Alloc {
+        let mut desc = String::new();
+        match self.arena.tys.get(self.peel_refs(ty)) {
+            Option::Some(tk) => match &tk.kind {
+                TyKind::Prim(p) => {
+                    desc.push_str(match p {
+                        PrimTy::Int(i) => match i {
+                            IntTy::U8 => "u8",
+                            IntTy::U16 => "u16",
+                            IntTy::U32 => "u32",
+                            IntTy::U64 => "u64",
+                            IntTy::Usize => "usize",
+                            IntTy::I8 => "i8",
+                            IntTy::I16 => "i16",
+                            IntTy::I32 => "i32",
+                            IntTy::I64 => "i64",
+                            IntTy::Isize => "isize",
+                        },
+                        PrimTy::Bool => "bool",
+                        PrimTy::Char => "char",
+                        PrimTy::Str => "str",
+                        PrimTy::Nat => "Nat",
+                        PrimTy::GhostInt => "Int",
+                        PrimTy::Prop => "Prop",
+                        PrimTy::Never => "!",
+                    });
+                }
+                TyKind::IntInfer { .. } => desc.push_str("an integer"),
+                TyKind::Slice(_) | TyKind::Array { .. } | TyKind::RawPtr { .. } => {
+                    desc.push_str("a slice, array or pointer");
+                }
+                TyKind::Tuple(_) => desc.push_str("a tuple"),
+                TyKind::Param { .. } => desc.push_str("a type parameter"),
+                TyKind::AssocProj { .. } => desc.push_str("an associated type"),
+                TyKind::Closure { .. } | TyKind::GhostFn { .. } => desc.push_str("a function value"),
+                TyKind::Proof { .. } => desc.push_str("a proof"),
+                TyKind::ImplTrait { .. } => desc.push_str("an opaque type"),
+                TyKind::Adt { def, .. } => {
+                    if let Option::Some(n) = self.lookup_def_name(*def, ext_env) {
+                        desc.push_str(n.as_str());
+                    }
+                }
+                _ => {}
+            },
+            Option::None => {}
+        }
+        desc
+    }
+
+    /// Whether an `impl` of a type of the receiver's name declares `name`. The workspace check types
+    /// the file groups of a crate in order, so a method of a later group is not recorded yet.
+    fn declared_in_crate(&self, recv: TyId, name: &str, ext_env: &WorkspaceTypeEnv) -> bool with Alloc {
+        match self.arena.tys.get(self.peel_refs(recv)) {
+            Option::Some(tk) => match &tk.kind {
+                TyKind::Adt { def, .. } => match self.lookup_def_name(*def, ext_env) {
+                    Option::Some(owner) => self.name_index.members.contains_key(&NameIndex::member_key(owner.as_str(), name)),
+                    Option::None => false,
+                },
+                _ => false,
+            },
+            Option::None => false,
+        }
+    }
+
+    fn note_missing_method(
+        &mut self,
+        recv: TyId,
+        name: &str,
+        argc: usize,
+        span: Span,
+        ext_env: &WorkspaceTypeEnv,
+    ) with Diag + Alloc {
+        if self.declared_in_crate(recv, name, ext_env) {
+            return;
+        }
+        let t = self.peel_refs(recv);
+        let mut self_key: Option<DefId> = Option::None;
+        match self.arena.tys.get(t) {
+            Option::Some(tk) => match &tk.kind {
+                TyKind::Prim(_) | TyKind::Slice(_) | TyKind::Array { .. } | TyKind::RawPtr { .. } => {
+                    self_key = TypeChecker::builtin_self_key(&tk.kind);
+                }
+                TyKind::IntInfer { .. } => {
+                    self_key = Option::Some(DefId::new(CrateId::LANG, 0x7000_0000u32 + 8u32));
+                }
+                _ => {}
+            },
+            Option::None => {}
+        }
+        let desc = self.describe_ty(t, ext_env);
+        let lang_u64 = (DefId::new(CrateId::LANG, 0x7000_0000u32 + 4u32), String::from_str("wrapping_add"));
+        if ext_env.inherent_methods.contains_key(&lang_u64) {
+            TypeChecker::report_no_method(name, desc.as_str(), span);
+        } else {
+            self.unchecked_methods.push(UncheckedMethodCall { self_key, name: String::from_str(name), argc, recv: desc, span, path: false });
+        }
+    }
+
+    /// Report a `.name` that `base` has no field for. Types whose fields are not all known
+    /// (type parameters, unresolved variables, opaque external types) are left alone.
+    /// Notes a field, element or pointee of a value whose type is not known yet, which could
+    /// not be checked.
+    fn note_unknown_base(&mut self, base: TyId, is_ghost: bool, span: Span) with Alloc {
+        if is_ghost {
+            return;
+        }
+        if let Option::Some(t) = self.arena.tys.get(self.peel_refs(base)) {
+            if let TyKind::Infer(_) = &t.kind {
+                self.unknown_uses.push(UnknownUse { ty: base, span, method: Option::None, in_closure: false });
+            }
+        }
+    }
+
+    /// Reports each value used while its type was not known, if the type is known by now: the
+    /// use was not checked against it. One whose type stays unknown is refused only for a method
+    /// that takes its receiver by value or `&mut`, which the move checks take to borrow it (where
+    /// some of the crate's files are checked later, only in a closure).
+    fn check_unknown_uses(&mut self, ext_env: &WorkspaceTypeEnv, table: &TypeTable) with Diag + Alloc {
+        let uses = replace(&mut self.unknown_uses, Vec::new());
+        if self.unknowns_checked_elsewhere { return; }
+        for i in 0usize..uses.len() {
+            let t = self.peel_refs(self.normalize_proj(uses[i].ty, 16u32));
+            let known = match self.arena.tys.get(t) {
+                Option::Some(tk) => match &tk.kind {
+                    TyKind::Infer(_) | TyKind::Error => false,
+                    _ => true,
+                },
+                Option::None => false,
+            };
+            let taking = match &uses[i].method {
+                Option::Some(m) => uses[i].in_closure
+                    && TypeChecker::has_trait_note(TypeChecker::blanket_key(), TypeChecker::taking_key(m.as_str()), ext_env, table),
+                Option::None => false,
+            };
+            if known || taking {
+                let mut msg = String::from_str("the type of this value is not known where it is used: annotate it");
+                if known {
+                    msg.push_str(" (it is ");
+                    let desc = self.quoted_ty(t, ext_env);
+                    msg.push_str(desc.as_str());
+                    msg.push_str(")");
+                }
+                emit_type_diag("unknown-receiver", DiagSeverity::Error, msg.as_str(), Option::Some(uses[i].span), Option::None);
+            }
+        }
+    }
+
+    /// The type of `*x`, for `x` of type `ot`: what a reference, a pointer or a `Deref` type
+    /// points to. A binding through a reference is typed as the value it names, so `*x` of a
+    /// value that points to nothing is that value; only a `Deref` target not known here is open.
+    fn check_deref(&mut self, ot: TyId, is_ghost: bool, span: Span, ext_env: &WorkspaceTypeEnv, table: &TypeTable) -> TyId with Diag + Alloc {
+        let t = self.normalize_proj(ot, 16u32);
+        let mut adt: Option<(DefId, Vec<GenericArgTy>)> = Option::None;
+        let mut param = false;
+        match self.arena.tys.get(t) {
+            Option::Some(tk) => match &tk.kind {
+                TyKind::Ref { inner, .. } | TyKind::RawPtr { inner, .. } => return *inner,
+                TyKind::Adt { def, args } => {
+                    let mut ca: Vec<GenericArgTy> = Vec::with_capacity(args.len());
+                    for ai in 0usize..args.len() {
+                        ca.push(clone_generic_arg(&args[ai], 16u32));
+                    }
+                    adt = Option::Some((*def, ca));
+                }
+                TyKind::Param { .. } => { param = true; }
+                TyKind::Infer(_) => {
+                    self.note_unknown_base(t, is_ghost, span);
+                    return self.fresh_ty_var_safe();
+                }
+                TyKind::Error | TyKind::AssocProj { .. } | TyKind::Prim(PrimTy::Never) => {
+                    return self.fresh_ty_var_safe();
+                }
+                _ => return t,
+            },
+            Option::None => return self.fresh_ty_var_safe(),
+        }
+        if param {
+            return if self.bound_trait_for(t, "deref", ext_env, table).is_some() {
+                self.fresh_ty_var_safe()
+            } else {
+                t
+            };
+        }
+        if let Option::Some((def, args)) = adt {
+            if let Option::Some(dt) = self.lookup_deref_target(def, ext_env) {
+                let target = self.subst_ty(dt, args.as_slice());
+                return self.normalize_proj(target, 16u32);
+            }
+            // A struct of this crate with no `deref` points to nothing.
+            if self.local_adts.contains_key(&def) && !self.declared_in_crate(t, "deref", ext_env) {
+                return t;
+            }
+        }
+        self.fresh_ty_var_safe()
+    }
+
+    fn check_field_exists(&mut self, base: TyId, name: &str, span: Span, ext_env: &WorkspaceTypeEnv) with Diag + Alloc {
+        let t = self.peel_refs(base);
+        let mut adt: Option<DefId> = Option::None;
+        let mut fieldless = false;
+        match self.arena.tys.get(t) {
+            Option::Some(tk) => match &tk.kind {
+                TyKind::Prim(p) => match p {
+                    PrimTy::Never => {}
+                    _ => { fieldless = true; }
+                },
+                TyKind::IntInfer { .. } | TyKind::Slice(_) | TyKind::Array { .. } | TyKind::RawPtr { .. } | TyKind::Tuple(_)
+                | TyKind::Param { .. } | TyKind::Closure { .. } | TyKind::GhostFn { .. } | TyKind::Proof { .. }
+                | TyKind::ImplTrait { .. } => {
+                    fieldless = true;
+                }
+                TyKind::Adt { def, .. } => { adt = Option::Some(*def); }
+                _ => {}
+            },
+            Option::None => {}
+        }
+        if let Option::Some(def) = adt {
+            let cd = ext_env.canonical_def(def);
+            self.import_struct_field_order(def, cd, ext_env);
+            fieldless = match self.struct_field_order.get(&def) {
+                Option::Some(order) => {
+                    let mut listed = false;
+                    for i in 0usize..order.len() {
+                        if order[i].as_str() == name { listed = true; }
+                    }
+                    !listed
+                }
+                // A local tuple or unit struct, or a local enum, has no named fields.
+                Option::None => self.local_adts.contains_key(&def),
+            };
+        }
+        if fieldless {
+            self.report_no_field(name, t, span, ext_env);
+        }
+    }
+
+    /// Report a `.index` past the fields of `base`, or on a type that has no numbered fields.
+    fn check_tuple_index(&mut self, base: TyId, index: u32, span: Span, ext_env: &WorkspaceTypeEnv) with Diag + Alloc {
+        let t = self.peel_refs(base);
+        let mut adt: Option<DefId> = Option::None;
+        let mut bad = false;
+        match self.arena.tys.get(t) {
+            Option::Some(tk) => match &tk.kind {
+                TyKind::Prim(p) => match p {
+                    PrimTy::Never => {}
+                    _ => { bad = true; }
+                },
+                TyKind::IntInfer { .. } | TyKind::Slice(_) | TyKind::Array { .. } | TyKind::RawPtr { .. }
+                | TyKind::Param { .. } | TyKind::Closure { .. } | TyKind::GhostFn { .. } | TyKind::Proof { .. }
+                | TyKind::ImplTrait { .. } => {
+                    bad = true;
+                }
+                TyKind::Tuple(ts) => { bad = (index as usize) >= ts.len(); }
+                TyKind::Adt { def, .. } => { adt = Option::Some(*def); }
+                _ => {}
+            },
+            Option::None => {}
+        }
+        if let Option::Some(def) = adt {
+            let cd = ext_env.canonical_def(def);
+            self.import_struct_field_order(def, cd, ext_env);
+            bad = match self.lookup_tuple_fields(def, false, ext_env) {
+                Option::Some(fs) => (index as usize) >= fs.len(),
+                // A struct with named fields is not indexed by position; neither is an enum.
+                Option::None => self.local_adts.contains_key(&def) || self.struct_field_order.contains_key(&def),
+            };
+        }
+        if bad {
+            let mut name = String::new();
+            TypeChecker::push_count(&mut name, index as usize);
+            self.report_no_field(name.as_str(), t, span, ext_env);
+        }
+    }
+
+    /// `ty` as a diagnostic names it: its name in backticks, or a phrase for its kind.
+    fn quoted_ty(&self, ty: TyId, ext_env: &WorkspaceTypeEnv) -> String with Alloc {
+        let desc = self.describe_ty(ty, ext_env);
+        let phrase = match self.arena.tys.get(self.peel_refs(ty)) {
+            Option::Some(tk) => match &tk.kind {
+                TyKind::Prim(_) | TyKind::Adt { .. } => false,
+                _ => true,
+            },
+            Option::None => false,
+        };
+        if phrase {
+            return desc;
+        }
+        let mut s = String::from_str("`");
+        s.push_str(desc.as_str());
+        s.push_str("`");
+        s
+    }
+
+    fn report_no_field(&self, name: &str, base: TyId, span: Span, ext_env: &WorkspaceTypeEnv) with Diag + Alloc {
+        let mut msg = String::from_str("no field `");
+        msg.push_str(name);
+        msg.push_str("` on ");
+        let desc = self.quoted_ty(base, ext_env);
+        msg.push_str(desc.as_str());
+        emit_type_diag("unknown-name", DiagSeverity::Error, msg.as_str(), Option::Some(span), Option::None);
+    }
+
+    /// A call whose path resolved to nothing must still name something: otherwise it is lowered as
+    /// a call of an undefined symbol.  Checks calls of names that nothing declares, and of members
+    /// that a primitive type or a type, trait or inline module of the unit does not have; for a
+    /// primitive method called by path, returns its parameters in `params` and `ret`.
+    fn check_unresolved_callee(
+        &mut self,
+        callee: ExprId,
+        tp: &TypePathAst,
+        argc: usize,
+        span: Span,
+        res_map: &ResolveMap,
+        ext_env: &WorkspaceTypeEnv,
+        params: &mut Vec<TyId>,
+        arity: &mut Option<usize>,
+        ret: &mut Option<TyId>,
+    ) with Diag + Alloc {
+        // Names that expansion may generate are rejected, when they stay unresolved, by lowering.
+        if res_map.unknown_roots.contains_key(&callee) && tp.segs.len() > 0usize && !self.has_expansions {
+            let first = match tp.segs[0usize].kind {
+                PathSegKind::Ident(sp) => self.span_ident(sp),
+                _ => return,
+            };
+            // A declaration elsewhere in the crate or its libraries is found by name later, `todo`
+            // is a builtin (lowering rejects calls of it), and variants of `lang` enums are bare.
+            if !self.name_index.item_names.contains_key(&first) && !self.name_index.owners.contains_key(&first)
+                && !self.name_index.variants.contains_key(&first)
+                && first.as_str() != "Some" && first.as_str() != "Ok" && first.as_str() != "Err" && first.as_str() != "todo"
+            {
+                let name = self.path_display(tp);
+                TypeChecker::report_no_function(name.as_str(), span);
+                return;
+            }
+        }
+        if tp.segs.len() != 2usize {
+            return;
+        }
+        let owner = match tp.segs[0usize].kind {
+            PathSegKind::Ident(sp) => self.span_ident(sp),
+            PathSegKind::SelfUpper(_) => self.current_self_name(ext_env),
+            _ => return,
+        };
+        let member = match tp.segs[1usize].kind {
+            PathSegKind::Ident(sp) => self.span_ident(sp),
+            _ => return,
+        };
+        if owner.is_empty() || member.is_empty() {
+            return;
+        }
+        let key = NameIndex::member_key(owner.as_str(), member.as_str());
+        if let Option::Some(prim) = TypeChecker::prim_by_name(owner.as_str()) {
+            let is_bool_or_str = match prim {
+                PrimTy::Bool | PrimTy::Str => true,
+                _ => false,
+            };
+            // `T::narrow(x)` and `T::truncate(x)` are conversions: the result is a `T`.
+            if !is_bool_or_str && (member.as_str() == "narrow" || member.as_str() == "truncate")
+                && !self.name_index.members.contains_key(&key)
+            {
+                *ret = Option::Some(self.alloc_prim(prim));
+                return;
+            }
+            if self.name_index.members.contains_key(&key)
+                || self.name_index.any_owner.contains_key(&member)
+            {
+                return;
+            }
+            let self_ty = self.alloc_prim(prim);
+            match self.builtin_method_sig(self_ty, member.as_str(), ext_env) {
+                Option::Some((ps, rt)) => {
+                    let receiver = if member.as_str() == "eq" || member.as_str() == "ne"
+                        || member.as_str() == "copy" || member.as_str() == "clone"
+                    {
+                        self.alloc_ty(TyKind::Ref { is_mut: false, is_static: false, fallback_lifetime: Option::None, inner: self_ty })
+                    } else {
+                        self_ty
+                    };
+                    let mut all: Vec<TyId> = Vec::with_capacity(ps.len() + 1usize);
+                    all.push(receiver);
+                    for i in 0usize..ps.len() {
+                        all.push(ps[i]);
+                    }
+                    *arity = Option::Some(all.len());
+                    *params = all;
+                    *ret = rt;
+                }
+                Option::None => {
+                    let lang_u64 = (DefId::new(CrateId::LANG, 0x7000_0000u32 + 4u32), String::from_str("wrapping_add"));
+                    if ext_env.inherent_methods.contains_key(&lang_u64) {
+                        TypeChecker::report_no_function(key.as_str(), span);
+                        return;
+                    }
+                    let self_key = match self.arena.tys.get(self_ty) {
+                        Option::Some(t) => TypeChecker::builtin_self_key(&t.kind),
+                        Option::None => Option::None,
+                    };
+                    self.unchecked_methods.push(UncheckedMethodCall {
+                        self_key, name: member, argc, recv: owner, span, path: true,
+                    });
+                }
+            }
+            return;
+        }
+        if self.local_owners.contains_key(&owner) {
+            // Unknown variants and associated constants are reported where the path is typed.
+            if TypeChecker::starts_upper(member.as_str())
+                || self.name_index.members.contains_key(&key)
+                || self.name_index.any_owner.contains_key(&member)
+                || self.derived_owners.contains_key(&owner) || self.has_expansions
+            {
+                return;
+            }
+            TypeChecker::report_no_function(key.as_str(), span);
+        } else if self.local_mods.contains_key(&owner) && !self.local_mod_members.contains_key(&key) && !self.has_expansions {
+            TypeChecker::report_no_function(key.as_str(), span);
+        }
+    }
+
+    /// Method names `core_build` lowers as operations when no method resolves.
+    fn is_lowered_by_name(name: &str) -> bool {
+        name == "len" || name == "is_empty" || name == "as_slice" || name == "wrapping_add" || name == "wrapping_sub"
+            || name == "wrapping_mul" || name == "saturating_add" || name == "saturating_sub" || name == "cast_signed"
+            || name == "cast_unsigned"
+    }
+
+    fn prim_by_name(name: &str) -> Option<PrimTy> {
+        if name == "u8" { Option::Some(PrimTy::Int(IntTy::U8)) }
+        else if name == "u16" { Option::Some(PrimTy::Int(IntTy::U16)) }
+        else if name == "u32" { Option::Some(PrimTy::Int(IntTy::U32)) }
+        else if name == "u64" { Option::Some(PrimTy::Int(IntTy::U64)) }
+        else if name == "usize" { Option::Some(PrimTy::Int(IntTy::Usize)) }
+        else if name == "i8" { Option::Some(PrimTy::Int(IntTy::I8)) }
+        else if name == "i16" { Option::Some(PrimTy::Int(IntTy::I16)) }
+        else if name == "i32" { Option::Some(PrimTy::Int(IntTy::I32)) }
+        else if name == "i64" { Option::Some(PrimTy::Int(IntTy::I64)) }
+        else if name == "isize" { Option::Some(PrimTy::Int(IntTy::Isize)) }
+        else if name == "bool" { Option::Some(PrimTy::Bool) }
+        else if name == "char" { Option::Some(PrimTy::Char) }
+        else if name == "str" { Option::Some(PrimTy::Str) }
+        else { Option::None }
+    }
+
+    fn report_no_function(name: &str, span: Span) with Diag + Alloc {
+        let mut msg = String::from_str("no function named `");
+        msg.push_str(name);
+        msg.push_str("`");
+        emit_type_diag("unknown-name", DiagSeverity::Error, msg.as_str(), Option::Some(span), Option::None);
+    }
+
+    fn report_no_method(name: &str, recv: &str, span: Span) with Diag + Alloc {
+        let mut msg = String::from_str("no method named `");
+        msg.push_str(name);
+        msg.push_str("` on `");
+        msg.push_str(recv);
+        msg.push_str("`");
+        emit_type_diag("unknown-name", DiagSeverity::Error, msg.as_str(), Option::Some(span), Option::None);
+    }
+
+    /// `u8::MAX`, `i32::MIN`, `u64::BITS`, `char::MAX`, ...: constants of the primitive types.
+    fn is_builtin_prim_path(&self, tp: &TypePathAst) -> bool with Alloc {
+        if tp.segs.len() != 2usize {
+            return false;
+        }
+        let ty = match tp.segs[0usize].kind {
+            PathSegKind::Ident(sp) => self.span_ident(sp),
+            _ => String::new(),
+        };
+        let name = match tp.segs[1usize].kind {
+            PathSegKind::Ident(sp) => self.span_ident(sp),
+            _ => String::new(),
+        };
+        let n = name.as_str();
+        let t = ty.as_str();
+        if t == "char" {
+            return n == "MAX" || n == "REPLACEMENT_CHARACTER";
+        }
+        let is_int = t == "u8" || t == "u16" || t == "u32" || t == "u64" || t == "usize"
+            || t == "i8" || t == "i16" || t == "i32" || t == "i64" || t == "isize";
+        is_int && (n == "MIN" || n == "MAX" || n == "BITS")
+    }
+
+    fn path_display(&self, tp: &TypePathAst) -> String with Alloc {
+        let mut out = String::new();
+        for i in 0usize..tp.segs.len() {
+            if i > 0usize { out.push_str("::"); }
+            match tp.segs[i].kind {
+                PathSegKind::Ident(sp) => {
+                    let s = self.span_ident(sp);
+                    out.push_str(s.as_str());
+                }
+                _ => out.push_str("_"),
+            }
+        }
+        out
+    }
+
+    /// Adds the declarations of every item of `ast` whose source is registered to the name index.
+    pub fn index_names(&mut self, ast: &AstArena) with Alloc {
+        let items = ast.items.as_slice();
+        for i in 0usize..items.len() {
+            match &items[i].kind {
+                ItemKind::Struct(s) => { self.index_item(s.name, true); }
+                ItemKind::Enum(e) => {
+                    let owner = self.decl_ident_name(e.name);
+                    if !owner.is_empty() {
+                        for v in 0usize..e.variants.len() {
+                            let vn = self.decl_ident_name(e.variants[v].name);
+                            let _ = self.name_index.members.insert(NameIndex::member_key(owner.as_str(), vn.as_str()), true);
+                            let _ = self.name_index.variants.insert(vn.clone(), true);
+                        }
+                        self.index_item(e.name, true);
+                    }
+                }
+                ItemKind::Trait(t) => {
+                    self.index_item(t.name, true);
+                    for mi in 0usize..t.members.len() {
+                        if let TraitMemberKind::Fn(f) = &t.members[mi].kind {
+                            self.index_mut_self(f);
+                        }
+                        let mn = match &t.members[mi].kind {
+                            TraitMemberKind::Fn(f) => self.decl_ident_name(f.name),
+                            TraitMemberKind::Law(l) => self.decl_ident_name(l.name),
+                            TraitMemberKind::AssocType { name, .. } => self.decl_ident_name(*name),
+                            TraitMemberKind::AssocConst { name, .. } => self.decl_ident_name(*name),
+                            TraitMemberKind::AssocEffect { name } => self.decl_ident_name(*name),
+                        };
+                        let _ = self.name_index.any_owner.insert(mn, true);
+                    }
+                }
+                ItemKind::Impl(im) => { self.index_impl(im, ast); }
+                ItemKind::TypeAlias(t) => {
+                    match t.aliased {
+                        Option::Some(_) => {
+                            let n = self.decl_ident_name(t.name);
+                            let _ = self.name_index.aliases.insert(n, true);
+                        }
+                        Option::None => { self.index_item(t.name, true); }
+                    }
+                }
+                ItemKind::Const(c) => { self.index_item(c.name, false); }
+                ItemKind::Fn(f) => { self.index_item(f.name, false); }
+                _ => {}
+            }
+        }
+    }
+
+    /// Whether `it` carries `#[derive(..)]`.
+    fn has_derive(&self, it: &Item, ast: &AstArena) -> bool with Alloc {
+        for ai in 0u32..it.meta.attrs.len() {
+            let Option::Some(a) = ast.attrs.get(it.meta.attrs.at(ai)) else {
+                continue;
+            };
+            if self.is_derive_attr(a) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn is_derive_attr(&self, a: &AttrAst) -> bool with Alloc {
+        let n = a.path.segs.len();
+        if n == 0usize {
+            return false;
+        }
+        let PathSegKind::Ident(sp) = a.path.segs[n - 1usize] else { return false; };
+        self.span_ident(sp).as_str() == "derive"
+    }
+
+    /// Records `(def, trait)` for each trait the `#[derive(..)]` attributes of `it` name, and
+    /// notes whether the type derives `Clone`, which gives it an associated effect.
+    fn note_derived_pairs(&mut self, it: &Item, def: DefId, ast: &AstArena, res_map: &ResolveMap, ext_env: &WorkspaceTypeEnv, table: &mut TypeTable) with Alloc {
+        let mut clones = false;
+        let mut derived: Vec<String> = Vec::new();
+        // Each derived trait's `trait_ident`, or its name where it resolves to nothing.
+        let mut idents: Vec<String> = Vec::new();
+        for ai in 0u32..it.meta.attrs.len() {
+            let Option::Some(a) = ast.attrs.get(it.meta.attrs.at(ai)) else {
+                continue;
+            };
+            let n = a.path.segs.len();
+            if n == 0usize { continue; }
+            let PathSegKind::Ident(sp) = a.path.segs[n - 1usize] else { continue; };
+            if self.span_ident(sp).as_str() != "derive" { continue; }
+            let Option::Some(args) = &a.args else { continue; };
+            for gi in 0usize..args.len() {
+                let AttrArgAst::Pos(eid) = &args[gi] else { continue; };
+                if let Option::Some(ae) = ast.exprs.get(*eid) {
+                    if let ExprKind::Path(tp) = &ae.kind {
+                        let m = tp.segs.len();
+                        if m > 0usize {
+                            if let PathSegKind::Ident(last) = tp.segs[m - 1usize].kind {
+                                if self.span_ident(last).as_str() == "Clone" { clones = true; }
+                                derived.push(self.span_ident(last));
+                                let mut id = match res_map.expr_res.get(eid) {
+                                    Option::Some(Resolution::Def(_, d)) => self.trait_ident(*d, self.span_ident(last), ext_env),
+                                    _ => String::new(),
+                                };
+                                if id.is_empty() { id = self.span_ident(last); }
+                                idents.push(id);
+                            }
+                        }
+                    }
+                }
+                let Option::Some(Resolution::Def(_, d)) = res_map.expr_res.get(eid) else { continue; };
+                let pair = (def, ext_env.canonical_def(*d));
+                if !self.trait_impl_pairs.contains_key(&pair) {
+                    self.trait_impl_pair_keys.push(pair);
+                    let _ = self.trait_impl_pairs.insert(pair, true);
+                }
+            }
+        }
+        let shape = String::from_str(if clones { "#derived-clone" } else { "#no-derived-effect" });
+        let nd = self.note_def(def, ext_env);
+        let note = self.empty_note(nd);
+        TypeChecker::put_trait_note(nd, shape, note, table);
+        // A derived `impl` asks the trait of every type argument, and gives the type its methods.
+        let arity = self.lookup_adt_arity(def, ext_env);
+        for k in 0usize..derived.len() {
+            let dname = derived[k].clone();
+            let ident = idents[k].clone();
+            let mut conds: Vec<(u32, String)> = Vec::new();
+            for i in 0usize..arity { conds.push((u32::truncate(i), ident.clone())); }
+            let none: Vec<(TyId, String)> = Vec::new();
+            let targs: Option<Vec<TyId>> = Option::Some(Vec::new());
+            let _ = self.note_impl(nd, ident.as_str(), Option::None, &conds, &none, &targs, ext_env, table);
+            let method = if dname.as_str() == "Eq" {
+                "eq"
+            } else if dname.as_str() == "Ord" {
+                "cmp"
+            } else if dname.as_str() == "Clone" {
+                "clone"
+            } else if dname.as_str() == "Copy" {
+                "copy"
+            } else if dname.as_str() == "Hash" {
+                "hash"
+            } else {
+                ""
+            };
+            if !method.is_empty() { self.put_mark(nd, "#timpl ", method, table); }
+        }
+    }
+
+    /// The definition the `#effect` and `#derive` notes of `def` are kept under, in this crate and
+    /// for those after it: the same for every name the type is imported by.
+    fn note_def(&self, def: DefId, ext_env: &WorkspaceTypeEnv) -> DefId {
+        ext_env.canonical_def(self.canon_def(def))
+    }
+
+    /// The type whose associated effects an `impl` for `self_ty` adds to: `head_effects` looks
+    /// behind references and aliases. The flag says that `T::a` in a member of the `impl` does
+    /// not mean the `a` of that type's one argument.
+    fn effect_self(&self, im: &ImplItem, self_ty: TyId, ast: &AstArena, res_map: &ResolveMap) -> Option<(DefId, bool)> {
+        let mut t = self.resolve_ty(self_ty);
+        for _ in 0u32..4u32 {
+            let inner = match self.arena.tys.get(t) {
+                Option::Some(x) => match &x.kind { TyKind::Ref { inner, .. } => Option::Some(*inner), _ => Option::None },
+                Option::None => Option::None,
+            };
+            let Option::Some(inner) = inner else { break; };
+            t = self.resolve_ty(inner);
+        }
+        let Option::Some(x) = self.arena.tys.get(t) else { return Option::None; };
+        let TyKind::Adt { def, args } = &x.kind else { return Option::None; };
+        let mut types = 0usize;
+        let mut bare = true;
+        for i in 0usize..args.len() {
+            if let GenericArgTy::Type(a) = &args[i] {
+                types += 1usize;
+                match self.arena.tys.get(self.resolve_ty(*a)) {
+                    Option::Some(y) => if let TyKind::Param { .. } = &y.kind {} else { bare = false; },
+                    Option::None => bare = false,
+                }
+            }
+        }
+        let mut params = 0usize;
+        for g in 0usize..im.generics.len() {
+            if let GenericParamAst::Type { .. } = &im.generics[g] { params += 1usize; }
+        }
+        let same = types == 1usize && bare && params == 1usize
+            && !crate::loans::impl_self_fixes_args(im.self_ty, ast, res_map);
+        Option::Some((*def, !same))
+    }
+
+    /// The names of the written atoms of `row`.
+    fn written_names(row: &EffectRow) -> Vec<String> with Alloc {
+        let mut out: Vec<String> = Vec::new();
+        for i in 0usize..row.atoms.len() {
+            if let EffectAtom::Written(n) = &row.atoms[i] { out.push(n.clone()); }
+        }
+        out
+    }
+
+    /// Adds what a written `impl` for `def` defines the associated effect `a` as to that of the
+    /// other `impl`s of `def` that define one of that name.
+    fn note_written_effect(&mut self, def: DefId, a: &str, effects: &Vec<EffectRefAst>, explicit_empty: bool, fixes: bool, ext_env: &WorkspaceTypeEnv, table: &mut TypeTable) with Alloc {
+        if a.len() == 0usize {
+            return;
+        }
+        let mut key = String::from_str("#effect ");
+        key.push_str(a);
+        let mut row = EffectRow::empty();
+        let nd = self.note_def(def, ext_env);
+        let had = match table.trait_methods.get(&(nd, key.clone())) {
+            Option::Some(n) => Option::Some(n),
+            Option::None => ext_env.trait_methods.get(&(nd, key.clone())),
+        };
+        if let Option::Some(n) = had {
+            for i in 0usize..n.effect_row.atoms.len() {
+                row.push_unique(clone_effect_atom(&n.effect_row.atoms[i], 32u32));
+            }
+        }
+        if !explicit_empty {
+            for i in 0usize..effects.len() {
+                let mut one = EffectRow::empty();
+                self.push_effect_ref(&mut one, &effects[i]);
+                for j in 0usize..one.atoms.len() {
+                    // Parameters of an `impl` for some arguments are not those of the type.
+                    let unsure = match &one.atoms[j] {
+                        EffectAtom::Written(n) => fixes && n.starts_with("::"),
+                        _ => false,
+                    };
+                    if unsure {
+                        row.push_unique(EffectAtom::Written(String::from_str("?")));
+                    } else {
+                        row.push_unique(clone_effect_atom(&one.atoms[j], 32u32));
+                    }
+                }
+            }
+        }
+        let mut note = self.empty_note(nd);
+        note.effect_row = row;
+        TypeChecker::put_trait_note(nd, key, note, table);
+    }
+
+    /// Records a struct, enum or trait of the unit, or the items of one of its inline modules.
+    fn index_local_owner(&mut self, it: &Item, ast: &AstArena) with Alloc {
+        match &it.kind {
+            ItemKind::Struct(s) => {
+                let n = self.decl_ident_name(s.name);
+                if self.has_derive(it, ast) {
+                    let _ = self.derived_owners.insert(n.clone(), true);
+                }
+                let _ = self.local_owners.insert(n, true);
+            }
+            ItemKind::Enum(e) => {
+                let n = self.decl_ident_name(e.name);
+                if self.has_derive(it, ast) {
+                    let _ = self.derived_owners.insert(n.clone(), true);
+                }
+                let _ = self.local_owners.insert(n, true);
+            }
+            ItemKind::Comptime(_) | ItemKind::Splice(_) => {
+                self.has_expansions = true;
+            }
+            ItemKind::Trait(t) => {
+                let n = self.decl_ident_name(t.name);
+                let _ = self.local_owners.insert(n, true);
+            }
+            ItemKind::Mod(m) => {
+                let Option::Some(ib) = &m.inline_body else { return; };
+                let owner = self.decl_ident_name(m.name);
+                let mut names: Vec<String> = Vec::new();
+                for i in 0u32..ib.items.len() {
+                    let Option::Some(sub) = ast.items.get(ib.items.at(i)) else { continue; };
+                    let n = match &sub.kind {
+                        ItemKind::Fn(f) => self.decl_ident_name(f.name),
+                        ItemKind::Law(l) => self.decl_ident_name(l.name),
+                        ItemKind::Struct(s) => self.decl_ident_name(s.name),
+                        ItemKind::Enum(e) => self.decl_ident_name(e.name),
+                        ItemKind::Const(c) => self.decl_ident_name(c.name),
+                        ItemKind::Trait(_) | ItemKind::Impl(_) | ItemKind::Effect(_) | ItemKind::EffectAlias(_)
+                        | ItemKind::TypeAlias(_) | ItemKind::Mod(_) => String::new(),
+                        // Imports, expansions and assembly add names this does not see.
+                        ItemKind::Use(_) | ItemKind::AsmFn(_) | ItemKind::Comptime(_) | ItemKind::Splice(_)
+                        | ItemKind::Error => return,
+                    };
+                    if !n.is_empty() {
+                        names.push(n);
+                    }
+                }
+                for i in 0usize..names.len() {
+                    let _ = self.local_mod_members.insert(NameIndex::member_key(owner.as_str(), names[i].as_str()), true);
+                }
+                let _ = self.local_mods.insert(owner, true);
+            }
+            _ => {}
+        }
+    }
+
+    fn index_item(&mut self, name: DeclIdent, is_owner: bool) with Alloc {
+        let n = self.decl_ident_name(name);
+        if n.is_empty() {
+            return;
+        }
+        if is_owner {
+            let _ = self.name_index.owners.insert(n.clone(), true);
+        }
+        let _ = self.name_index.item_names.insert(n, true);
+    }
+
+    fn index_impl(&mut self, im: &ImplItem, ast: &AstArena) with Alloc {
+        // The self type's name, unless it is a generic parameter of the `impl` or not a path.
+        let mut owner = String::new();
+        if let Option::Some(t) = ast.types.get(im.self_ty) {
+            if let TypeKind::Path { path, .. } = &t.kind {
+                let n = path.segs.len();
+                if n > 0usize {
+                    if let PathSegKind::Ident(sp) = path.segs[n - 1usize].kind {
+                        owner = self.span_ident(sp);
+                    }
+                }
+            }
+        }
+        for gi in 0usize..im.generics.len() {
+            if let GenericParamAst::Type { name, .. } = &im.generics[gi] {
+                if self.span_ident(*name) == owner {
+                    owner = String::new();
+                }
+            }
+        }
+        for mi in 0usize..im.members.len() {
+            let mn = match &im.members[mi].kind {
+                ImplMemberKind::Fn(f) => {
+                    self.index_mut_self(f);
+                    self.decl_ident_name(f.name)
+                }
+                ImplMemberKind::Law(l) => self.decl_ident_name(l.name),
+                ImplMemberKind::AssocTyDef { name, .. } => self.decl_ident_name(*name),
+                ImplMemberKind::AssocConstDef { name, .. } => self.decl_ident_name(*name),
+                ImplMemberKind::AssocEffDef { name, .. } => self.decl_ident_name(*name),
+            };
+            if owner.is_empty() {
+                let _ = self.name_index.any_owner.insert(mn, true);
+            } else {
+                let _ = self.name_index.members.insert(NameIndex::member_key(owner.as_str(), mn.as_str()), true);
+            }
+        }
+    }
+
+    /// Notes the name of a method taking `&mut self`.
+    fn index_mut_self(&mut self, f: &FnItem) with Alloc {
+        if let Option::Some(sp) = f.params.self_param {
+            if sp.is_ref && sp.is_mut {
+                let name = self.decl_ident_name(f.name);
+                let _ = self.name_index.mut_self.insert(name, true);
+            }
+        }
+    }
+
+    /// Exchanges the name index with `other` (the workspace driver carries one across file groups).
+    pub fn swap_name_index(&mut self, other: &mut NameIndex) {
+        swap(&mut self.name_index, other);
+    }
+
+    fn starts_upper(s: &str) -> bool {
+        let b = s.as_bytes();
+        b.len() > 0usize && b[0usize] >= b'A' && b[0usize] <= b'Z'
+    }
+
+    /// `Owner::Member` (a variant or associated constant) that no type called `Owner` declares.
+    fn check_member_path(&self, tp: &TypePathAst, span: Span, ext_env: &WorkspaceTypeEnv) with Diag + Alloc {
+        let n = tp.segs.len();
+        if n < 2usize {
+            return;
+        }
+        let member = match tp.segs[n - 1usize].kind {
+            PathSegKind::Ident(sp) => self.span_ident(sp),
+            _ => String::new(),
+        };
+        if !TypeChecker::starts_upper(member.as_str()) || self.is_builtin_prim_path(tp) {
+            return;
+        }
+        let owner = match tp.segs[n - 2usize].kind {
+            PathSegKind::Ident(sp) => self.span_ident(sp),
+            PathSegKind::SelfUpper(_) => self.current_self_name(ext_env),
+            _ => String::new(),
+        };
+        if !self.name_index.owners.contains_key(&owner)
+            || self.name_index.aliases.contains_key(&owner)
+            || self.name_index.any_owner.contains_key(&member)
+        {
+            return;
+        }
+        // A primitive type's name can also name a module (`u64::LIMIT`).
+        if !TypeChecker::starts_upper(owner.as_str()) && self.name_index.item_names.contains_key(&member) {
+            return;
+        }
+        let key = NameIndex::member_key(owner.as_str(), member.as_str());
+        if self.name_index.members.contains_key(&key) {
+            return;
+        }
+        let mut msg = String::from_str("no variant or associated item `");
+        msg.push_str(member.as_str());
+        msg.push_str("` in `");
+        msg.push_str(owner.as_str());
+        msg.push_str("`");
+        emit_type_diag("unknown-name", DiagSeverity::Error, msg.as_str(), Option::Some(span), Option::None);
+    }
+
+    fn current_self_name(&self, ext_env: &WorkspaceTypeEnv) -> String with Alloc {
+        if let Option::Some(st) = self.current_self_ty {
+            if let Option::Some(t) = self.arena.tys.get(st) {
+                if let TyKind::Adt { def, .. } = &t.kind {
+                    if let Option::Some(nm) = self.lookup_def_name(*def, ext_env) {
+                        return nm;
+                    }
+                }
+            }
+        }
+        String::new()
+    }
+
+    /// Name of the ADT `ty` (or `&ty`), if any.
+    fn adt_name(&self, ty: TyId, ext_env: &WorkspaceTypeEnv) -> String with Alloc {
+        if let Option::Some(t) = self.arena.tys.get(ty) {
+            let inner = match &t.kind {
+                TyKind::Ref { inner, .. } => self.arena.tys.get(*inner),
+                _ => Option::Some(t),
+            };
+            if let Option::Some(it) = inner {
+                if let TyKind::Adt { def, .. } = &it.kind {
+                    if let Option::Some(nm) = self.lookup_def_name(*def, ext_env) {
+                        return nm;
+                    }
+                }
+            }
+        }
+        String::new()
+    }
+
+    /// Variants of the enum `ty` (or `&ty`), when all of them are known by name.
+    fn known_variant_names(&self, ty: TyId, ext_env: &WorkspaceTypeEnv) -> Vec<String> with Alloc {
+        let mut names: Vec<String> = Vec::new();
+        let mut def: Option<DefId> = Option::None;
+        let (core, _) = self.peel_pat_refs(ty);
+        if let Option::Some(t) = self.arena.tys.get(core) {
+            if let TyKind::Adt { def: d, .. } = &t.kind { def = Option::Some(*d); }
+        }
+        let Option::Some(ed) = def else { return names; };
+        let mut cands: Vec<DefId> = Vec::new();
+        match self.enum_variants.get(&ed) {
+            Option::Some(vs) => {
+                for vi in 0usize..vs.len() { cands.push(vs[vi]); }
+            }
+            Option::None => {
+                let ced = ext_env.canonical_def(ed);
+                if let Option::Some(vs) = ext_env.enum_variants.get(&ced) {
+                    for vi in 0usize..vs.len() { cands.push(vs[vi]); }
+                }
+            }
+        }
+        for vi in 0usize..cands.len() {
+            match self.lookup_def_name(cands[vi], ext_env) {
+                Option::Some(nm) => names.push(nm),
+                Option::None => {
+                    return Vec::new();
+                }
+            }
+        }
+        names
+    }
+
+    /// What a pattern that takes a value apart matches under the references of `ty`, and how it
+    /// binds through them: by `&` if any is `&`, else by `&mut`, else by value.
+    fn peel_pat_refs(&self, ty: TyId) -> (TyId, Option<bool>) {
+        let mut core = self.normalize_proj(ty, 16u32);
+        let mut wrap: Option<bool> = Option::None;
+        for _ in 0u32..64u32 {
+            let Option::Some(t) = self.arena.tys.get(self.resolve_ty(core)) else { break; };
+            let TyKind::Ref { is_mut, inner, .. } = &t.kind else { break; };
+            wrap = match wrap {
+                Option::Some(false) => Option::Some(false),
+                _ => Option::Some(*is_mut),
+            };
+            core = self.normalize_proj(*inner, 16u32);
+        }
+        (core, wrap)
+    }
+
+    /// Rejects a constructor pattern that names no variant of the scrutinee's enum.
+    fn check_pat_ctor(
+        &self,
+        pat_id: PatId,
+        exp: TyId,
+        ast: &AstArena,
+        res_map: &ResolveMap,
+        ext_env: &WorkspaceTypeEnv,
+    ) with Diag + Alloc {
+        let res = match res_map.pat_res.get(&pat_id) {
+            Option::Some(r) => *r,
+            Option::None => return,
+        };
+        match res {
+            Resolution::Def(DefKind::Const | DefKind::AssocConst, _) | Resolution::Local(_) => return,
+            _ => {}
+        }
+        let Option::Some(pat) = ast.pats.get(pat_id) else { return; };
+        let mut name = String::new();
+        let mut qualified: Option<&TypePathAst> = Option::None;
+        match &pat.kind {
+            PatKind::Ident { name: sp, .. } => { name = self.span_ident(*sp); }
+            PatKind::Path(pq) => {
+                if let ExprPathOrQual::Path(tp) = pq { qualified = Option::Some(tp); }
+            }
+            PatKind::TupleStruct { path, .. } => {
+                if let ExprPathOrQual::Path(tp) = path { qualified = Option::Some(tp); }
+            }
+            PatKind::Struct { path, .. } => {
+                if let ExprPathOrQual::Path(tp) = path { qualified = Option::Some(tp); }
+            }
+            _ => return,
+        }
+        if let Option::Some(tp) = qualified {
+            if tp.segs.len() == 0usize || self.is_builtin_prim_path(tp) {
+                return;
+            }
+            if let PathSegKind::Ident(sp) = tp.segs[tp.segs.len() - 1usize].kind {
+                name = self.span_ident(sp);
+            }
+        }
+        if name.is_empty() {
+            return;
+        }
+        let variants = self.known_variant_names(exp, ext_env);
+        if variants.len() > 0usize {
+            for i in 0usize..variants.len() {
+                if variants[i] == name {
+                    return;
+                }
+            }
+            // A constant the resolver did not reach is not a variant either.
+            if res == Resolution::Err && self.name_index.item_names.contains_key(&name) {
+                return;
+            }
+            // Two types may share a name and the file-group view pick the other one: accept
+            // `E::v` when some `E` declares `v` (the back ends match it against the real type).
+            if let Option::Some(tp) = qualified {
+                let n = tp.segs.len();
+                if n >= 2usize {
+                    if let PathSegKind::Ident(sp) = tp.segs[n - 2usize].kind {
+                        let owner = self.span_ident(sp);
+                        if owner == self.adt_name(exp, ext_env)
+                            && self.name_index.members.contains_key(&NameIndex::member_key(owner.as_str(), name.as_str()))
+                        {
+                            return;
+                        }
+                    }
+                }
+            }
+            self.report_unknown_variant(pat_id, ast);
+            return;
+        }
+        // The scrutinee's enum is not known: fall back to what the path itself says.
+        match res {
+            Resolution::Err => {
+                if let Option::Some(tp) = qualified {
+                    self.check_member_path(tp, pat.span, ext_env);
+                }
+            }
+            Resolution::ScrutineeVariantPending(_) => {
+                if self.is_concrete_non_adt(exp) && !self.name_index.item_names.contains_key(&name) {
+                    self.report_unknown_variant(pat_id, ast);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn ty_shape(&self, ty: TyId) -> TyShape {
+        match self.arena.tys.get(ty) {
+            Option::Some(t) => match &t.kind {
+                TyKind::Infer(_) => TyShape::Unknown,
+                TyKind::Adt { def, .. } => TyShape::Adt(*def),
+                TyKind::Tuple(_) => TyShape::Tuple,
+                TyKind::Slice(_) | TyKind::Array { .. } => TyShape::Seq,
+                TyKind::Ref { .. } => TyShape::Ref,
+                TyKind::Prim(PrimTy::Never) | TyKind::Error => TyShape::Any,
+                TyKind::Prim(p) => TyShape::Prim(*p),
+                TyKind::IntInfer { .. } => TyShape::IntVar,
+                TyKind::AssocProj { .. } => TyShape::Proj,
+                _ => TyShape::Other,
+            },
+            Option::None => TyShape::Any,
+        }
+    }
+
+    /// Reports a pattern whose shape is not that of the value it takes apart, and settles a type
+    /// still unknown by that shape. A pattern of another shape would read parts the value does
+    /// not have: a `u64` taken apart as a tuple of references.
+    fn check_pat_shape(
+        &mut self,
+        pat_id: PatId,
+        exp: TyId,
+        is_ghost: bool,
+        ast: &AstArena,
+        res_map: &ResolveMap,
+        ext_env: &WorkspaceTypeEnv,
+    ) with Diag + Alloc {
+        let Option::Some(pat) = ast.pats.get(pat_id) else { return; };
+        let span = pat.span;
+        let (core, _) = self.peel_pat_refs(exp);
+        let shape = self.ty_shape(core);
+        if let TyShape::Any = shape { return; }
+        match &pat.kind {
+            PatKind::Wild | PatKind::Or(_) | PatKind::Splice(_) | PatKind::Error => {}
+            PatKind::Lit(lit) => self.check_lit_pat_ty(lit, core, is_ghost, span, ext_env),
+            PatKind::Range { lo, hi, .. } => {
+                if self.check_range_end_ty(lo, core, is_ghost, span, ext_env)
+                    && self.check_range_end_ty(hi, core, is_ghost, span, ext_env)
+                {
+                    // A range between constants still orders the value.
+                    match self.ty_shape(core) {
+                        TyShape::Prim(PrimTy::Int(_) | PrimTy::Nat | PrimTy::GhostInt | PrimTy::Char) => {}
+                        TyShape::IntVar | TyShape::Unknown | TyShape::Any => {}
+                        _ => self.report_pat_shape(exp, span, ext_env),
+                    }
+                }
+            }
+            PatKind::Ref { is_mut, .. } => match self.ty_shape(exp) {
+                TyShape::Ref | TyShape::Any => {}
+                TyShape::Unknown => {
+                    let inner = self.fresh_ty_var_safe();
+                    let r = self.alloc_ty(TyKind::Ref { is_mut: *is_mut, is_static: false, fallback_lifetime: Option::None, inner });
+                    let _ = self.pat_unify(exp, r, span, ext_env);
+                }
+                _ => self.report_pat_shape(exp, span, ext_env),
+            },
+            PatKind::Tuple(elems) => {
+                let mut exec_count = 0usize;
+                let mut has_ghost = false;
+                let mut has_rest = false;
+                for i in 0usize..elems.len() {
+                    match &elems[i] {
+                        PatElem::Pat { is_ghost: eg, .. } => {
+                            if *eg { has_ghost = true; } else { exec_count += 1usize; }
+                        }
+                        PatElem::Rest { .. } => { has_rest = true; }
+                    }
+                }
+                match shape {
+                    TyShape::Tuple => {}
+                    TyShape::Unknown => if !has_ghost && !has_rest {
+                        let mut parts: Vec<TyId> = Vec::with_capacity(elems.len());
+                        for _ in 0usize..elems.len() { parts.push(self.fresh_ty_var_safe()); }
+                        let t = self.alloc_ty(TyKind::Tuple(parts));
+                        let _ = self.pat_unify(core, t, span, ext_env);
+                    } else {
+                        self.note_unknown_base(core, is_ghost, span);
+                    },
+                    // `let (x, ghost t) = f()` binds the one value `f` returns. A call's type leaves
+                    // out its `ghost` results, which ghost code takes apart as a tuple with them.
+                    _ => if !is_ghost && !(has_ghost && exec_count <= 1usize) {
+                        self.report_pat_shape(exp, span, ext_env);
+                    },
+                }
+            }
+            PatKind::Slice(_) => match shape {
+                TyShape::Seq => {}
+                TyShape::Unknown => self.note_unknown_base(core, is_ghost, span),
+                TyShape::Adt(d) => if !(is_ghost && self.is_lang_def("seq", d, ext_env)) {
+                    self.report_pat_shape(exp, span, ext_env);
+                },
+                _ => self.report_pat_shape(exp, span, ext_env),
+            },
+            PatKind::Struct { .. } | PatKind::TupleStruct { .. } | PatKind::Path(_) | PatKind::Ident { .. } => {
+                let is_path = match &pat.kind {
+                    PatKind::Ident { .. } | PatKind::Path(_) => true,
+                    _ => false,
+                };
+                self.check_ctor_shape(pat_id, is_path, core, is_ghost, span, res_map, ext_env);
+            }
+        }
+    }
+
+    /// A literal pattern matches values of its own type only.
+    fn check_lit_pat_ty(&mut self, lit: &LitAst, core: TyId, is_ghost: bool, span: Span, ext_env: &WorkspaceTypeEnv)
+        with Diag + Alloc
+    {
+        match lit {
+            LitAst::Int { data, .. } => {
+                let _ = self.check_int_pat_ty(int_suffix_to_ty(data.suffix), core, is_ghost, span, ext_env);
+                return;
+            }
+            LitAst::Byte(_) => {
+                let _ = self.check_int_pat_ty(Option::Some(IntTy::U8), core, is_ghost, span, ext_env);
+                return;
+            }
+            _ => {}
+        }
+        let shape = self.ty_shape(core);
+        let unknown = match shape {
+            TyShape::Unknown => true,
+            _ => false,
+        };
+        let fits = match lit {
+            LitAst::Char(_) => match shape {
+                TyShape::Prim(PrimTy::Char) => true,
+                _ => unknown,
+            },
+            LitAst::Bool(_) => match shape {
+                TyShape::Prim(PrimTy::Bool) => true,
+                TyShape::Prim(PrimTy::Prop) => is_ghost,
+                _ => unknown,
+            },
+            LitAst::Str(_) | LitAst::RawStr { .. } => match shape {
+                TyShape::Prim(PrimTy::Str) => true,
+                _ => unknown,
+            },
+            LitAst::ByteStr(_) => match shape {
+                TyShape::Seq => true,
+                _ => unknown,
+            },
+            _ => true,
+        };
+        if !fits {
+            self.report_pat_shape(core, span, ext_env);
+            return;
+        }
+        if !unknown { return; }
+        let settled = match lit {
+            LitAst::Char(_) => Option::Some(self.alloc_prim(PrimTy::Char)),
+            LitAst::Bool(_) => Option::Some(self.alloc_prim(PrimTy::Bool)),
+            _ => Option::None,
+        };
+        if let Option::Some(t) = settled { let _ = self.pat_unify(core, t, span, ext_env); }
+    }
+
+    /// An integer literal pattern matches integers of its suffix's type, or of any integer type.
+    fn check_int_pat_ty(&mut self, suffix: Option<IntTy>, core: TyId, is_ghost: bool, span: Span, ext_env: &WorkspaceTypeEnv)
+        -> bool with Diag + Alloc
+    {
+        match self.ty_shape(core) {
+            TyShape::Prim(PrimTy::Nat | PrimTy::GhostInt) | TyShape::Any => return true,
+            TyShape::Prim(PrimTy::Int(_)) | TyShape::IntVar => {
+                let Option::Some(it) = suffix else { return true; };
+                let t = self.alloc_prim(PrimTy::Int(it));
+                return self.pat_unify(core, t, span, ext_env);
+            }
+            TyShape::Unknown => {
+                let t = match suffix {
+                    Option::Some(it) => self.alloc_prim(PrimTy::Int(it)),
+                    Option::None => self.fresh_int_var(false, is_ghost, span),
+                };
+                return self.pat_unify(core, t, span, ext_env);
+            }
+            _ => {}
+        }
+        self.report_pat_shape(core, span, ext_env);
+        false
+    }
+
+    /// A literal bound of a range pattern has the type of the value it orders.
+    fn check_range_end_ty(&mut self, end: &Option<RangeEndAst>, core: TyId, is_ghost: bool, span: Span, ext_env: &WorkspaceTypeEnv)
+        -> bool with Diag + Alloc
+    {
+        match end {
+            Option::Some(RangeEndAst::Int { lit, .. }) => {
+                self.check_int_pat_ty(int_suffix_to_ty(lit.suffix), core, is_ghost, span, ext_env)
+            }
+            Option::Some(RangeEndAst::Byte(..)) => {
+                self.check_int_pat_ty(Option::Some(IntTy::U8), core, is_ghost, span, ext_env)
+            }
+            Option::Some(RangeEndAst::Char(..)) => match self.ty_shape(core) {
+                TyShape::Prim(PrimTy::Char) | TyShape::Any => true,
+                TyShape::Unknown => {
+                    let t = self.alloc_prim(PrimTy::Char);
+                    self.pat_unify(core, t, span, ext_env)
+                }
+                _ => {
+                    self.report_pat_shape(core, span, ext_env);
+                    false
+                }
+            },
+            _ => true,
+        }
+    }
+
+    /// A struct or variant pattern takes apart a value of its own type only.
+    fn check_ctor_shape(
+        &mut self,
+        pat_id: PatId,
+        is_path: bool,
+        core: TyId,
+        is_ghost: bool,
+        span: Span,
+        res_map: &ResolveMap,
+        ext_env: &WorkspaceTypeEnv,
+    ) with Diag + Alloc {
+        let res = match res_map.pat_res.get(&pat_id) {
+            Option::Some(r) => *r,
+            Option::None => return,
+        };
+        let (owner, want_enum): (Option<DefId>, Option<bool>) = match res {
+            Resolution::Def(DefKind::Variant, v) => {
+                (self.lookup_variant_parent(ext_env.canonical_def(v), ext_env), Option::Some(true))
+            }
+            Resolution::Def(DefKind::Struct, s) => (Option::Some(ext_env.canonical_def(s)), Option::Some(false)),
+            Resolution::ScrutineeVariantPending(_) => (Option::None, Option::Some(true)),
+            Resolution::Def(DefKind::Const | DefKind::AssocConst, c) => {
+                // A constant in a pattern is compared with the value, so it is of its type.
+                if let Option::Some(ct) = self.lookup_const_ty(c, ext_env) {
+                    let (ct, _) = self.peel_pat_refs(ct);
+                    let _ = self.pat_unify(core, ct, span, ext_env);
+                }
+                return;
+            }
+            Resolution::Local(_) => return,
+            _ => {
+                if is_path { return; }
+                (Option::None, Option::None)
+            }
+        };
+        match self.ty_shape(core) {
+            TyShape::Any => {}
+            TyShape::Adt(sd) => {
+                if let Option::Some(want) = want_enum {
+                    if let Option::Some(is_enum) = self.adt_is_enum(sd, ext_env) {
+                        if want != is_enum {
+                            self.report_pat_shape(core, span, ext_env);
+                            return;
+                        }
+                    }
+                }
+                if let Option::Some(o) = owner {
+                    if !self.same_named_def(o, sd, ext_env) { self.report_pat_shape(core, span, ext_env); }
+                }
+            }
+            TyShape::Unknown | TyShape::Proj => match owner {
+                Option::Some(o) => {
+                    let t = self.alloc_fresh_adt(o, ext_env);
+                    let _ = self.pat_unify(core, t, span, ext_env);
+                }
+                Option::None => self.note_unknown_base(core, is_ghost, span),
+            },
+            _ => self.report_pat_shape(core, span, ext_env),
+        }
+    }
+
+    /// Whether `def` is known to be an enum (`false`: a struct).
+    fn adt_is_enum(&self, def: DefId, ext_env: &WorkspaceTypeEnv) -> Option<bool> {
+        let cd = ext_env.canonical_def(def);
+        let ld = self.canon_def(def);
+        if self.enum_variants.contains_key(&def) || self.enum_variants.contains_key(&ld)
+            || ext_env.enum_variants.contains_key(&cd) || ext_env.enum_variants.contains_key(&def)
+        {
+            return Option::Some(true);
+        }
+        if self.adt_fields.contains_key(&def) || self.adt_fields.contains_key(&ld)
+            || ext_env.adt_fields.contains_key(&cd) || ext_env.adt_fields.contains_key(&def)
+        {
+            return Option::Some(false);
+        }
+        Option::None
+    }
+
+    /// Whether `a` and `b` are one type, or two of one name (a path in one group of files may
+    /// resolve to the other).
+    fn same_named_def(&self, a: DefId, b: DefId, ext_env: &WorkspaceTypeEnv) -> bool with Alloc {
+        if ext_env.canonical_def(self.canon_def(a)) == ext_env.canonical_def(self.canon_def(b)) { return true; }
+        match self.lookup_def_name(a, ext_env) {
+            Option::Some(na) => match self.lookup_def_name(b, ext_env) {
+                Option::Some(nb) => na.as_str() == nb.as_str(),
+                Option::None => false,
+            },
+            Option::None => false,
+        }
+    }
+
+    /// The struct whose fields a struct pattern of `path_def` reads from a value of `scrutinee`.
+    fn pat_struct_def(&self, path_def: DefId, scrutinee: Option<DefId>, ext_env: &WorkspaceTypeEnv) -> DefId {
+        match scrutinee {
+            Option::Some(sd) => if ext_env.canonical_def(self.canon_def(sd)) == ext_env.canonical_def(self.canon_def(path_def)) {
+                path_def
+            } else {
+                sd
+            },
+            Option::None => path_def,
+        }
+    }
+
+    /// The variant of the scrutinee's enum named as `vdef` is, when `vdef` is of another enum.
+    fn scrutinee_variant(&self, exp: TyId, vdef: DefId, ext_env: &WorkspaceTypeEnv) -> Option<DefId> with Alloc {
+        let (core, _) = self.peel_pat_refs(exp);
+        let sd = match self.ty_shape(core) {
+            TyShape::Adt(d) => d,
+            _ => return Option::None,
+        };
+        let parent = self.lookup_variant_parent(vdef, ext_env)?;
+        if ext_env.canonical_def(self.canon_def(parent)) == ext_env.canonical_def(self.canon_def(sd)) {
+            return Option::None;
+        }
+        let name = self.lookup_def_name(vdef, ext_env)?;
+        let vs = match self.enum_variants.get(&sd) {
+            Option::Some(vs) => vs,
+            Option::None => match ext_env.enum_variants.get(&ext_env.canonical_def(sd)) {
+                Option::Some(vs) => vs,
+                Option::None => return Option::None,
+            },
+        };
+        for i in 0usize..vs.len() {
+            if let Option::Some(n) = self.lookup_def_name(vs[i], ext_env) {
+                if n.as_str() == name.as_str() { return Option::Some(vs[i]); }
+            }
+        }
+        Option::None
+    }
+
+    fn pat_unify(&mut self, found: TyId, shape: TyId, span: Span, ext_env: &WorkspaceTypeEnv) -> bool with Diag + Alloc {
+        match self.unify(found, shape, span) {
+            Result::Ok(()) => true,
+            Result::Err(_) => {
+                self.report_pat_shape(found, span, ext_env);
+                false
+            }
+        }
+    }
+
+    fn report_pat_shape(&mut self, ty: TyId, span: Span, ext_env: &WorkspaceTypeEnv) with Diag + Alloc {
+        let t = self.normalize_proj(ty, 16u32);
+        let mut msg = String::from_str("this pattern does not fit a value of type ");
+        let desc = self.quoted_ty(t, ext_env);
+        msg.push_str(desc.as_str());
+        emit_type_diag("type-mismatch", DiagSeverity::Error, msg.as_str(), Option::Some(span), Option::None);
+    }
+
+    fn report_unknown_variant(&self, pat_id: PatId, ast: &AstArena) with Diag + Alloc {
+        if let Option::Some(p) = ast.pats.get(pat_id) {
+            emit_type_diag(
+                "unknown-variant",
+                DiagSeverity::Error,
+                "pattern names no variant, struct, or constant of the scrutinee type",
+                Option::Some(p.span),
+                Option::None,
+            );
+        }
+    }
+
+    fn is_concrete_non_adt(&self, ty: TyId) -> bool {
+        match self.arena.tys.get(ty) {
+            Option::Some(t) => match &t.kind {
+                TyKind::Ref { inner, .. } => match self.arena.tys.get(*inner) {
+                    Option::Some(it) => match &it.kind {
+                        TyKind::Prim(_) | TyKind::IntInfer { .. } | TyKind::Tuple(_) | TyKind::Array { .. } | TyKind::Slice(_) => true,
+                        _ => false,
+                    },
+                    Option::None => false,
+                },
+                TyKind::Prim(_) | TyKind::IntInfer { .. } | TyKind::Tuple(_) | TyKind::Array { .. } | TyKind::Slice(_) => true,
+                _ => false,
+            },
+            Option::None => false,
+        }
+    }
+
     fn check_match_enum_exhaustiveness(
         &mut self,
         scrut_ty: TyId,
@@ -6738,6 +16399,91 @@ impl TypeChecker {
         }
     }
 
+    /// Fixed-width integer type behind `ty` (through references), if any.
+    fn exec_int_ty(&self, ty: TyId) -> Option<IntTy> {
+        let mut cur = ty;
+        for _hop in 0u32..4u32 {
+            let Option::Some(t) = self.arena.tys.get(cur) else {
+                return Option::None;
+            };
+            match &t.kind {
+                TyKind::Ref { inner, .. } => cur = *inner,
+                TyKind::Prim(PrimTy::Int(it)) => return Option::Some(*it),
+                _ => return Option::None,
+            }
+        }
+        Option::None
+    }
+
+    /// Slice patterns are `[a, b]` or `[a, b, ..]` (the back ends support no other form), and
+    /// their length must fit a fixed array length.
+    fn check_slice_pat_shape(&mut self, elems: &Vec<PatElem>, ty: TyId, span: Span) with Diag + Alloc {
+        let mut fixed: u64 = 0u64;
+        let mut has_rest = false;
+        let mut bad_form = false;
+        for i in 0usize..elems.len() {
+            match &elems[i] {
+                PatElem::Pat { .. } => {
+                    if has_rest { bad_form = true; }
+                    fixed = fixed.wrapping_add(1u64);
+                }
+                PatElem::Rest { binding, .. } => {
+                    if binding.is_some() || has_rest { bad_form = true; }
+                    has_rest = true;
+                }
+            }
+        }
+        if bad_form {
+            emit_type_diag(
+                "unsupported-slice-pattern",
+                DiagSeverity::Error,
+                "only `[a, b]` and `[a, b, ..]` slice patterns are supported",
+                Option::Some(span),
+                Option::None,
+            );
+        }
+        let (cur, _) = self.peel_pat_refs(ty);
+        let mut len: Option<u64> = Option::None;
+        if let Option::Some(t) = self.arena.tys.get(cur) {
+            if let TyKind::Array { len: l, .. } = &t.kind {
+                if let ConstVal::U64(n) = l {
+                    len = Option::Some(*n);
+                }
+            }
+        }
+        if let Option::Some(n) = len {
+            let fits = if has_rest { fixed <= n } else { fixed == n };
+            if !fits {
+                emit_type_diag(
+                    "slice-pattern-length",
+                    DiagSeverity::Error,
+                    "the slice pattern does not fit the array length",
+                    Option::Some(span),
+                    Option::None,
+                );
+            }
+        }
+    }
+
+    fn report_lit_range(&mut self, span: Span) with Diag + Alloc {
+        emit_type_diag(
+            "literal-out-of-range",
+            DiagSeverity::Error,
+            "integer literal or constant does not fit its type",
+            Option::Some(span),
+            Option::Some("use a wider type or a value in range"),
+        );
+    }
+
+    fn check_lit_pat_range(&mut self, ty: TyId, neg: bool, value: Option<u64>, span: Span) with Diag + Alloc {
+        let nty = self.normalize_proj(ty, 16u32);
+        if let Option::Some(it) = self.exec_int_ty(nty) {
+            if !int_value_fits(it, neg, value) {
+                self.report_lit_range(span);
+            }
+        }
+    }
+
     fn check_pat(
         &mut self,
         pat_id: PatId,
@@ -6752,25 +16498,24 @@ impl TypeChecker {
         decreases limit
     {
         if limit == 0u32 {
+            if let Option::Some(p) = ast.pats.get(pat_id) {
+                self.depth_exceeded = Option::Some(p.span);
+            }
             return;
         }
         let exp = self.normalize_proj(expected_ty, 16u32);
+        self.check_pat_shape(pat_id, exp, is_ghost, ast, res_map, ext_env);
+        let exp = self.normalize_proj(exp, 16u32);
         let _ = table.pat_tys.insert(pat_id, exp);
 
         // Scrutinee-enum fallback for `Resolution::ScrutineeVariantPending`.
         match res_map.pat_res.get(&pat_id) {
             Option::Some(Resolution::ScrutineeVariantPending(vspan)) => {
                 let vname = self.span_ident(*vspan);
-                let enum_def = match self.arena.tys.get(exp) {
+                let (core, _) = self.peel_pat_refs(exp);
+                let enum_def = match self.arena.tys.get(core) {
                     Option::Some(t) => match &t.kind {
                         TyKind::Adt { def, .. } => Option::Some(*def),
-                        TyKind::Ref { inner, .. } => match self.arena.tys.get(self.normalize_proj(*inner, 16u32)) {
-                            Option::Some(it) => match &it.kind {
-                                TyKind::Adt { def, .. } => Option::Some(*def),
-                                _ => Option::None,
-                            },
-                            Option::None => Option::None,
-                        },
                         _ => Option::None,
                     },
                     Option::None => Option::None,
@@ -6790,18 +16535,17 @@ impl TypeChecker {
                             }
                         }
                         if cands.len() > 0usize {
-                            let mut chosen = cands[0usize];
+                            // A name that matches no variant is reported by `check_pat_ctor`.
                             if !vname.is_empty() {
                                 for vi in 0usize..cands.len() {
                                     if let Option::Some(nm) = self.lookup_def_name(cands[vi], ext_env) {
                                         if nm.as_str() == vname.as_str() {
-                                            chosen = cands[vi];
+                                            let _ = table.resolved_pat_variants.insert(pat_id, cands[vi]);
                                             break;
                                         }
                                     }
                                 }
                             }
-                            let _ = table.resolved_pat_variants.insert(pat_id, chosen);
                         }
                     }
                     Option::None => {}
@@ -6810,14 +16554,42 @@ impl TypeChecker {
             Option::Some(Resolution::Local(lid)) => {
                 let _ = table.local_tys.insert(*lid, exp);
             }
+            Option::Some(Resolution::Def(DefKind::Variant, vdef)) => {
+                // The path may have resolved to another enum of the same name.
+                if let Option::Some(vd) = self.scrutinee_variant(exp, ext_env.canonical_def(*vdef), ext_env) {
+                    let _ = table.resolved_pat_variants.insert(pat_id, vd);
+                }
+            }
+            Option::Some(Resolution::Def(DefKind::Const | DefKind::AssocConst, did)) => {
+                if let Option::Some(cv) = self.lookup_const_val(*did, ext_env) {
+                    let _ = table.pat_const_vals.insert(pat_id, cv);
+                }
+            }
             _ => {}
         }
+        self.check_pat_ctor(pat_id, exp, ast, res_map, ext_env);
 
         match ast.pats.get(pat_id) {
             Option::None => {}
             Option::Some(pat) => match &pat.kind {
-                PatKind::Wild | PatKind::Lit(_) | PatKind::Range { .. } | PatKind::Path(_) | PatKind::Splice(_) | PatKind::Error => {}
-                PatKind::Ident { name, subpat, .. } => {
+                PatKind::Lit(lit) => {
+                    if let LitAst::Int { neg, data } = lit {
+                        self.check_lit_pat_range(exp, *neg, data.value_u64, pat.span);
+                    }
+                }
+                PatKind::Range { lo, hi, .. } => {
+                    if let Option::Some(RangeEndAst::Int { neg, lit, span }) = lo {
+                        self.check_lit_pat_range(exp, *neg, lit.value_u64, *span);
+                    }
+                    if let Option::Some(RangeEndAst::Int { neg, lit, span }) = hi {
+                        self.check_lit_pat_range(exp, *neg, lit.value_u64, *span);
+                    }
+                }
+                PatKind::Wild | PatKind::Path(_) | PatKind::Splice(_) | PatKind::Error => {}
+                PatKind::Ident { is_mut, name, subpat } => {
+                    if is_ghost && *is_mut {
+                        self.refuse_ghost_mut(exp, pat.span, ext_env, table);
+                    }
                     if let Option::Some(Resolution::Local(lid)) = res_map.pat_res.get(&pat_id) {
                         let nm = self.span_ident(*name);
                         if !nm.is_empty() {
@@ -6835,25 +16607,19 @@ impl TypeChecker {
                     }
                 }
                 PatKind::Ref { inner, .. } => {
-                    let inner_ty = match self.arena.tys.get(exp) {
+                    let pointee = match self.arena.tys.get(exp) {
                         Option::Some(t) => match &t.kind {
-                            TyKind::Ref { inner: it, .. } => *it,
-                            _ => self.fresh_ty_var_safe(),
+                            TyKind::Ref { inner: it, .. } => Option::Some(*it),
+                            _ => Option::None,
                         },
-                        Option::None => self.fresh_ty_var_safe(),
+                        Option::None => Option::None,
                     };
+                    let inner_ty = self.found_or_fresh(pointee);
                     self.check_pat(*inner, inner_ty, is_ghost, ast, res_map, ext_env, table, limit - 1u32);
                 }
                 PatKind::Tuple(elems) => {
                     // Unwrap match-ergonomics `&(...)` / `&mut (...)` if present.
-                    let mut ref_wrap: Option<bool> = Option::None;
-                    let mut core_exp = exp;
-                    if let Option::Some(t) = self.arena.tys.get(exp) {
-                        if let TyKind::Ref { is_mut, inner, .. } = &t.kind {
-                            ref_wrap = Option::Some(*is_mut);
-                            core_exp = self.normalize_proj(*inner, 16u32);
-                        }
-                    }
+                    let (core_exp, ref_wrap) = self.peel_pat_refs(exp);
                     let mut elem_tys: Vec<TyId> = Vec::new();
                     match self.arena.tys.get(core_exp) {
                         Option::Some(t) => match &t.kind {
@@ -6869,12 +16635,18 @@ impl TypeChecker {
                     // Mixed exec+ghost tuple pattern binding single exec result (`let (ptr, ghost tok) = ..`).
                     let mut exec_count = 0usize;
                     let mut has_ghost_elem = false;
+                    let mut has_rest_elem = false;
                     for i in 0usize..elems.len() {
                         match &elems[i] {
                             PatElem::Pat { is_ghost: eg, .. } => {
                                 if *eg { has_ghost_elem = true; } else { exec_count += 1usize; }
                             }
-                            PatElem::Rest { .. } => {}
+                            PatElem::Rest { .. } => { has_rest_elem = true; }
+                        }
+                    }
+                    if elem_tys.len() > 0usize && !has_ghost_elem {
+                        if exec_count > elem_tys.len() || (!has_rest_elem && exec_count != elem_tys.len()) {
+                            self.report_arity(elem_tys.len(), exec_count, pat.span);
                         }
                     }
                     let mut exec_idx = 0usize;
@@ -6919,38 +16691,40 @@ impl TypeChecker {
                     }
                 }
                 PatKind::Slice(elems) => {
-                    let elem_ty = match self.arena.tys.get(exp) {
+                    let (core_exp, ref_wrap) = self.peel_pat_refs(exp);
+                    let found = match self.arena.tys.get(core_exp) {
                         Option::Some(t) => match &t.kind {
-                            TyKind::Slice(e) | TyKind::Array { elem: e, .. } => *e,
-                            TyKind::Ref { inner, .. } => match self.arena.tys.get(self.normalize_proj(*inner, 16u32)) {
-                                Option::Some(it) => match &it.kind {
-                                    TyKind::Slice(e) | TyKind::Array { elem: e, .. } => *e,
-                                    _ => self.fresh_ty_var_safe(),
-                                },
-                                Option::None => self.fresh_ty_var_safe(),
-                            },
-                            _ => self.fresh_ty_var_safe(),
+                            TyKind::Slice(e) | TyKind::Array { elem: e, .. } => Option::Some(*e),
+                            _ => Option::None,
                         },
-                        Option::None => self.fresh_ty_var_safe(),
+                        Option::None => Option::None,
                     };
+                    let elem_ty = self.found_or_fresh(found);
+                    self.check_slice_pat_shape(elems, exp, pat.span);
                     for i in 0usize..elems.len() {
                         match &elems[i] {
                             PatElem::Pat { is_ghost: eg, pat: ep } => {
-                                self.check_pat(*ep, elem_ty, is_ghost || *eg, ast, res_map, ext_env, table, limit - 1u32);
+                                let et = match ref_wrap {
+                                    Option::Some(rm) => if *eg {
+                                        elem_ty
+                                    } else {
+                                        self.alloc_ty(TyKind::Ref {
+                                            is_mut: rm,
+                                            is_static: false,
+                                            fallback_lifetime: Option::None,
+                                            inner: elem_ty,
+                                        })
+                                    },
+                                    Option::None => elem_ty,
+                                };
+                                self.check_pat(*ep, et, is_ghost || *eg, ast, res_map, ext_env, table, limit - 1u32);
                             }
                             PatElem::Rest { .. } => {}
                         }
                     }
                 }
                 PatKind::Struct { fields, .. } => {
-                    let mut ref_wrap: Option<bool> = Option::None;
-                    let mut core_exp = exp;
-                    if let Option::Some(t) = self.arena.tys.get(exp) {
-                        if let TyKind::Ref { is_mut, inner, .. } = &t.kind {
-                            ref_wrap = Option::Some(*is_mut);
-                            core_exp = self.normalize_proj(*inner, 16u32);
-                        }
-                    }
+                    let (core_exp, ref_wrap) = self.peel_pat_refs(exp);
                     let mut has_concrete_adt = false;
                     let mut adt_def_opt: Option<DefId> = Option::None;
                     let mut adt_args: Vec<GenericArgTy> = Vec::new();
@@ -6966,18 +16740,26 @@ impl TypeChecker {
                     let owner_def = match table.resolved_pat_variants.get(&pat_id) {
                         Option::Some(vd) => Option::Some(*vd),
                         Option::None => match res_map.pat_res.get(&pat_id) {
-                            Option::Some(Resolution::Def(DefKind::Variant | DefKind::Struct, d)) => {
+                            Option::Some(Resolution::Def(DefKind::Variant, d)) => {
                                 Option::Some(ext_env.canonical_def(*d))
+                            }
+                            Option::Some(Resolution::Def(DefKind::Struct, d)) => {
+                                Option::Some(self.pat_struct_def(ext_env.canonical_def(*d), adt_def_opt, ext_env))
                             }
                             _ => adt_def_opt,
                         },
                     };
                     let mut pat_subst: HashMap<u32, TyId> = HashMap::new();
                     let mut pat_const_subst: HashMap<u32, ConstVal> = HashMap::new();
+                    let mut named: HashMap<String, bool> = HashMap::new();
+                    let mut named_list: Vec<String> = Vec::new();
+                    let mut takes_linear = false;
                     for i in 0usize..fields.len() {
                         match &fields[i] {
-                            FieldPatAst::Field { is_ghost: fg, field_name, pat: fp, .. } => {
+                            FieldPatAst::Field { is_ghost: fg, is_mut: fm, field_name, pat: fp, .. } => {
                                 let fname = self.span_ident(*field_name);
+                                TypeChecker::note_field_once(&mut named, &fname, pat.span);
+                                if !fname.is_empty() { named_list.push(fname.clone()); }
                                 let raw_fty = match owner_def {
                                     Option::Some(od) => {
                                         if !fname.is_empty() {
@@ -7008,11 +16790,21 @@ impl TypeChecker {
                                     },
                                     Option::None => raw_fty,
                                 };
+                                if fp.is_none() && (is_ghost || *fg) && *fm {
+                                    self.refuse_ghost_mut(fty, *field_name, ext_env, table);
+                                }
+                                if binds_value(fp, ast) && self.holds_linear(raw_fty, ext_env, 16u32) { takes_linear = true; }
                                 match fp {
                                     Option::Some(fpat) => {
                                         self.check_pat(*fpat, fty, is_ghost || *fg, ast, res_map, ext_env, table, limit - 1u32);
                                     }
                                     Option::None => {
+                                        // Typed here, not only where it is read: one never read is
+                                        // dropped, which a linear value may not be.
+                                        let key = (field_name.file.index(), field_name.lo, field_name.hi);
+                                        if let Option::Some(lid) = res_map.shorthand_res.get(&key) {
+                                            let _ = table.local_tys.insert(*lid, fty);
+                                        }
                                         if !fname.is_empty() {
                                             let _ = self.shorthand_field_tys.insert(fname, fty);
                                         }
@@ -7022,22 +16814,20 @@ impl TypeChecker {
                             FieldPatAst::Splice(_) => {}
                         }
                     }
+                    if ref_wrap.is_none() {
+                        self.check_taken_parts(owner_def, core_exp, &named_list, takes_linear, is_ghost, pat.span, ext_env, table);
+                    }
                 }
                 PatKind::TupleStruct { elems, .. } => {
                     // Unwrap match-ergonomics `&Adt` / `&mut Adt` and substitute scrutinee generic args.
-                    let mut ref_wrap: Option<bool> = Option::None;
-                    let mut core_exp = exp;
-                    if let Option::Some(t) = self.arena.tys.get(exp) {
-                        if let TyKind::Ref { is_mut, inner, .. } = &t.kind {
-                            ref_wrap = Option::Some(*is_mut);
-                            core_exp = self.normalize_proj(*inner, 16u32);
-                        }
-                    }
+                    let (core_exp, ref_wrap) = self.peel_pat_refs(exp);
                     let mut has_concrete_adt = false;
+                    let mut adt_def_opt: Option<DefId> = Option::None;
                     let mut adt_args: Vec<GenericArgTy> = Vec::new();
                     if let Option::Some(t) = self.arena.tys.get(core_exp) {
-                        if let TyKind::Adt { args, .. } = &t.kind {
+                        if let TyKind::Adt { def, args } = &t.kind {
                             has_concrete_adt = true;
+                            adt_def_opt = Option::Some(*def);
                             for ai in 0usize..args.len() {
                                 adt_args.push(clone_generic_arg(&args[ai], 16u32));
                             }
@@ -7046,6 +16836,8 @@ impl TypeChecker {
                     let mut pat_subst: HashMap<u32, TyId> = HashMap::new();
                     let mut pat_const_subst: HashMap<u32, ConstVal> = HashMap::new();
                     let mut payload_tys: Vec<TyId> = Vec::new();
+                    // Number of positional fields, when the variant or tuple struct is known.
+                    let mut pat_arity: Option<usize> = Option::None;
                     let resolved_var_opt = match table.resolved_pat_variants.get(&pat_id) {
                         Option::Some(vd) => Option::Some(*vd),
                         Option::None => match res_map.pat_res.get(&pat_id) {
@@ -7058,6 +16850,7 @@ impl TypeChecker {
                     match resolved_var_opt {
                         Option::Some(cv) => {
                             if let Option::Some(fs) = self.lookup_tuple_fields(cv, true, ext_env) {
+                                pat_arity = Option::Some(fs.len());
                                 for fi in 0usize..fs.len() {
                                     let ft = if has_concrete_adt {
                                         self.subst_ty(fs[fi], adt_args.as_slice())
@@ -7066,12 +16859,15 @@ impl TypeChecker {
                                     };
                                     payload_tys.push(ft);
                                 }
+                            } else if self.variant_parent.contains_key(&cv) {
+                                pat_arity = Option::Some(0usize);
                             }
                         }
                         Option::None => match res_map.pat_res.get(&pat_id) {
                             Option::Some(Resolution::Def(DefKind::Struct, sdef)) => {
-                                let cs = ext_env.canonical_def(*sdef);
+                                let cs = self.pat_struct_def(ext_env.canonical_def(*sdef), adt_def_opt, ext_env);
                                 if let Option::Some(fs) = self.lookup_tuple_fields(cs, false, ext_env) {
+                                    pat_arity = Option::Some(fs.len());
                                     for fi in 0usize..fs.len() {
                                         let ft = if has_concrete_adt {
                                             self.subst_ty(fs[fi], adt_args.as_slice())
@@ -7085,6 +16881,20 @@ impl TypeChecker {
                             _ => {}
                         },
                     }
+                    if let Option::Some(n) = pat_arity {
+                        let mut n_pats: usize = 0usize;
+                        let mut has_rest = false;
+                        for i in 0usize..elems.len() {
+                            match &elems[i] {
+                                PatElem::Pat { .. } => { n_pats += 1usize; }
+                                PatElem::Rest { .. } => { has_rest = true; }
+                            }
+                        }
+                        if n_pats > n || (!has_rest && n_pats != n) {
+                            self.report_arity(n, n_pats, pat.span);
+                        }
+                    }
+                    let mut takes_linear = false;
                     for i in 0usize..elems.len() {
                         match &elems[i] {
                             PatElem::Pat { is_ghost: eg, pat: ep } => {
@@ -7106,10 +16916,15 @@ impl TypeChecker {
                                     },
                                     Option::None => base_et,
                                 };
+                                if binds_value(&Option::Some(*ep), ast) && self.holds_linear(base_et, ext_env, 16u32) { takes_linear = true; }
                                 self.check_pat(*ep, et, is_ghost || *eg, ast, res_map, ext_env, table, limit - 1u32);
                             }
                             PatElem::Rest { .. } => {}
                         }
+                    }
+                    if ref_wrap.is_none() {
+                        let none: Vec<String> = Vec::new();
+                        self.check_taken_parts(Option::None, core_exp, &none, takes_linear, is_ghost, pat.span, ext_env, table);
                     }
                 }
                 PatKind::Or(alts) => {
@@ -7180,6 +16995,8 @@ impl TypeChecker {
                     limit - 1u32,
                 );
                 if is_ghost {
+                    self.note_condition(lt, lhs, ast);
+                    self.note_condition(rt, rhs, ast);
                     let lp = self.prim_of(lt);
                     let rp = self.prim_of(rt);
                     if lp == Option::Some(PrimTy::Prop) || rp == Option::Some(PrimTy::Prop) {
@@ -7217,6 +17034,8 @@ impl TypeChecker {
                     table,
                     limit - 1u32,
                 );
+                self.note_condition(lt, lhs, ast);
+                self.note_condition(rt, rhs, ast);
                 let lp = self.prim_of(lt);
                 let rp = self.prim_of(rt);
                 if lp == Option::Some(PrimTy::Prop) || rp == Option::Some(PrimTy::Prop) {
@@ -7385,6 +17204,8 @@ impl TypeChecker {
                         _ => {}
                     }
                     self.coerce_or_unify(rt, lt, true, rhs, span);
+                } else if self.type_mentions(lt, false) {
+                    self.compares_param = true;
                 }
                 return self.alloc_prim(PrimTy::Bool);
             }
@@ -7427,6 +17248,8 @@ impl TypeChecker {
                         _ => {}
                     }
                     self.coerce_or_unify(rt, lt, true, rhs, span);
+                } else if self.type_mentions(lt, false) {
+                    self.compares_param = true;
                 }
                 return self.alloc_prim(PrimTy::Bool);
             }
@@ -7506,6 +17329,16 @@ impl TypeChecker {
         }
     }
 
+    fn is_ref(&self, ty: TyId) -> bool {
+        match self.arena.tys.get(self.normalize_proj(ty, 16u32)) {
+            Option::Some(t) => match &t.kind {
+                TyKind::Ref { .. } => true,
+                _ => false,
+            },
+            Option::None => false,
+        }
+    }
+
     fn check_block(
         &mut self,
         bid: BlockId,
@@ -7523,6 +17356,9 @@ impl TypeChecker {
         decreases limit
     {
         if limit == 0u32 {
+            if let Option::Some(blk) = ast.blocks.get(bid) {
+                self.depth_exceeded = Option::Some(blk.span);
+            }
             return self.alloc_ty(TyKind::Error);
         }
         match ast.blocks.get(bid) {
@@ -7578,6 +17414,84 @@ impl TypeChecker {
         }
     }
 
+    /// The parameter and result types of the declared signature of `did`.
+    fn declared_sig(
+        &mut self,
+        did: DefId,
+        ext_env: &WorkspaceTypeEnv,
+        table: &TypeTable,
+    ) -> Option<(Vec<TyId>, TyId)> with Alloc {
+        let cd = ext_env.canonical_def(did);
+        if let Option::Some(sig) = table.fn_sigs.get(&cd) {
+            return Option::Some((copy_tys(&sig.param_tys), sig.exec_ret_ty));
+        }
+        if let Option::Some(sig) = table.fn_sigs.get(&did) {
+            return Option::Some((copy_tys(&sig.param_tys), sig.exec_ret_ty));
+        }
+        if !self.ensure_ext_fn_sig(cd, ext_env) {
+            return Option::None;
+        }
+        if let Option::Some(sig) = self.ext_fn_sig_cache.get(&cd) {
+            return Option::Some((copy_tys(&sig.param_tys), sig.exec_ret_ty));
+        }
+        match self.imported_fn_sigs.get(&cd) {
+            Option::Some(sig) => Option::Some((copy_tys(&sig.param_tys), sig.exec_ret_ty)),
+            Option::None => Option::None,
+        }
+    }
+
+    /// The frame a jump leaves or continues: the one `want` names, else the innermost loop.
+    fn find_frame(&self, want: Option<ExprId>, only_loop: bool) -> (out: Option<usize>) {
+        let mut i = self.break_frames.len();
+        while i > 0usize
+            invariant i <= self.break_frames.len()
+            decreases i
+        {
+            i -= 1usize;
+            let f = &self.break_frames[i];
+            let hit = match want {
+                Option::Some(l) => match f.label {
+                    Option::Some(fl) => fl.index() == l.index() && (f.is_loop || !only_loop),
+                    Option::None => false,
+                },
+                Option::None => f.is_loop,
+            };
+            if hit {
+                return Option::Some(i);
+            }
+        }
+        Option::None
+    }
+
+    /// The type of the loop or labeled block the `break` at `eid` leaves, which is marked left.
+    fn leave_frame(&mut self, eid: ExprId, labeled: bool, res_map: &ResolveMap) -> Option<TyId> {
+        let want: Option<ExprId> = if labeled {
+            match res_map.label_targets.get(&eid) {
+                Option::Some(l) => Option::Some(*l),
+                Option::None => return Option::None,
+            }
+        } else {
+            Option::None
+        };
+        let Option::Some(i) = self.find_frame(want, false) else {
+            return Option::None;
+        };
+        if i >= self.break_frames.len() {
+            return Option::None;
+        }
+        let ty = self.break_frames[i].ty;
+        self.break_frames.update(i, |f| { f.left = true; });
+        Option::Some(ty)
+    }
+
+    /// Ends the innermost frame: whether some `break` leaves it.
+    fn pop_frame(&mut self) -> bool {
+        match self.break_frames.pop() {
+            Option::Some(f) => f.left,
+            Option::None => false,
+        }
+    }
+
     fn check_stmt(
         &mut self,
         sid: StmtId,
@@ -7594,6 +17508,9 @@ impl TypeChecker {
         decreases limit
     {
         if limit == 0u32 {
+            if let Option::Some(st) = ast.stmts.get(sid) {
+                self.depth_exceeded = Option::Some(st.span);
+            }
             return false;
         }
         match ast.stmts.get(sid) {
@@ -7601,14 +17518,16 @@ impl TypeChecker {
             Option::Some(st) => match &st.kind {
                 StmtKind::Empty => false,
                 StmtKind::LocalItem(iid) => {
+                    let saved_frames = replace(&mut self.break_frames, Vec::new());
                     self.check_item_body(*iid, ast, res_map, ext_env, table, limit - 1u32);
+                    self.break_frames = saved_frames;
                     false
                 }
                 StmtKind::Let { is_ghost: lg, pat, ty, init, else_block } => {
                     let mode_g = is_ghost || *lg;
                     let ascribed = match ty {
                         Option::Some(tid) => {
-                            let lt = self.lower_type(*tid, ast, res_map, param_index_map, const_param_map, ext_env, limit - 1u32);
+                            let lt = self.lower_type(*tid, ast, res_map, param_index_map, const_param_map, ext_env, 64u32);
                             if !mode_g {
                                 self.require_sized(lt, st.span);
                             }
@@ -7689,7 +17608,7 @@ impl TypeChecker {
                         limit - 1u32,
                     );
                     let is_shift = *op == AssignOp::ShlAssign || *op == AssignOp::ShrAssign;
-                    let _ = self.check_expr(
+                    let rt = self.check_expr(
                         *rhs,
                         if is_shift { Option::None } else { Option::Some(lt) },
                         true,
@@ -7703,6 +17622,8 @@ impl TypeChecker {
                         table,
                         limit - 1u32,
                     );
+                    // A compound assignment takes its right operand by value.
+                    if *op != AssignOp::Assign && self.spec_depth == 0u32 { self.note_ghost_consume(rt, Option::None, st.span); }
                     false
                 }
                 StmtKind::Assign { lhs, op, rhs } => {
@@ -7721,7 +17642,7 @@ impl TypeChecker {
                         limit - 1u32,
                     );
                     let is_shift = *op == AssignOp::ShlAssign || *op == AssignOp::ShrAssign;
-                    let _ = self.check_expr(
+                    let rt = self.check_expr(
                         *rhs,
                         if is_shift { Option::None } else { Option::Some(lt) },
                         is_ghost,
@@ -7735,6 +17656,8 @@ impl TypeChecker {
                         table,
                         limit - 1u32,
                     );
+                    // A compound assignment takes its right operand by value.
+                    if is_ghost && *op != AssignOp::Assign && self.spec_depth == 0u32 { self.note_ghost_consume(rt, Option::None, st.span); }
                     false
                 }
                 StmtKind::GhostExpr { expr, .. } => {
@@ -7755,7 +17678,8 @@ impl TypeChecker {
                     false
                 }
                 StmtKind::Assert { pred, .. } => {
-                    let _ = self.check_expr(
+                    self.spec_depth = self.spec_depth.wrapping_add(1u32);
+                    let t = self.check_expr(
                         *pred,
                         Option::None,
                         true,
@@ -7769,6 +17693,8 @@ impl TypeChecker {
                         table,
                         limit - 1u32,
                     );
+                    self.spec_depth = self.spec_depth.wrapping_sub(1u32);
+                    self.note_condition(t, *pred, ast);
                     false
                 }
                 StmtKind::Defer(bid) => {
@@ -7827,7 +17753,13 @@ impl TypeChecker {
         decreases limit
     {
         if limit == 0u32 {
+            if let Option::Some(e) = ast.exprs.get(eid) {
+                self.depth_exceeded = Option::Some(e.span);
+            }
             return self.alloc_ty(TyKind::Error);
+        }
+        if !is_ghost {
+            self.note_fn_ref_row(eid, ast, res_map, ext_env, table);
         }
         let synth = match ast.exprs.get(eid) {
             Option::None => self.alloc_ty(TyKind::Error),
@@ -7846,21 +17778,43 @@ impl TypeChecker {
                             inner: s,
                         })
                     }
-                    LitAst::ByteStr(_) => {
+                    LitAst::ByteStr(sp) => {
                         let b = self.alloc_prim(PrimTy::Int(IntTy::U8));
-                        let sl = self.alloc_ty(TyKind::Slice(b));
+                        let pointee = match self.byte_str_array_len(expected, *sp) {
+                            Option::Some(n) => self.alloc_ty(TyKind::Array { elem: b, len: ConstVal::U64(n) }),
+                            Option::None => self.alloc_ty(TyKind::Slice(b)),
+                        };
                         self.alloc_ty(TyKind::Ref {
                             is_mut: false,
                             is_static: true,
                             fallback_lifetime: Option::None,
-                            inner: sl,
+                            inner: pointee,
                         })
                     }
                     LitAst::FStr(_) => self.fresh_ty_var_safe(),
-                    LitAst::Int { data, .. } => match int_suffix_to_ty(data.suffix) {
-                        Option::Some(it) => self.alloc_prim(PrimTy::Int(it)),
-                        Option::None => self.fresh_int_var(is_shift_rhs, is_ghost, expr.span),
-                    },
+                    LitAst::Int { data, .. } => {
+                        // No machine integer is wider than 64 bits; codegen and the exec model would
+                        // otherwise silently use 0.
+                        if !is_ghost && data.value_u64.is_none() {
+                            emit_type_diag(
+                                "int-lit-overflow",
+                                DiagSeverity::Error,
+                                "integer literal is too large for any machine integer type",
+                                Option::Some(expr.span),
+                                Option::None,
+                            );
+                        }
+                        let lit_ty = match int_suffix_to_ty(data.suffix) {
+                            Option::Some(it) => self.alloc_prim(PrimTy::Int(it)),
+                            Option::None => self.fresh_int_var(is_shift_rhs, is_ghost, expr.span),
+                        };
+                        if !is_ghost {
+                            if let Option::Some(value) = data.value_u64 {
+                                self.int_lit_sites.push(IntLitSite { expr: eid, ty: lit_ty, value, negated: false, span: expr.span });
+                            }
+                        }
+                        lit_ty
+                    }
                 },
                 ExprKind::Path(tp) => {
                     let is_self_lower = tp.segs.len() == 1usize
@@ -7908,8 +17862,11 @@ impl TypeChecker {
                                     Option::None => self.alloc_prim(PrimTy::Int(IntTy::Usize)),
                                 }
                             }
-                            Option::Some(Resolution::Def(DefKind::Const, did)) => {
+                            Option::Some(Resolution::Def(DefKind::Const | DefKind::AssocConst, did)) => {
                                 let cd = ext_env.canonical_def(*did);
+                                if let Option::Some(cv) = self.lookup_const_val(*did, ext_env) {
+                                    let _ = table.expr_const_vals.insert(eid, cv);
+                                }
                                 match self.lookup_const_ty(cd, ext_env) {
                                     Option::Some(ct) => ct,
                                     Option::None => self.fresh_ty_var_safe(),
@@ -8016,6 +17973,7 @@ impl TypeChecker {
                                                                 inst_ps.push(self.instantiate_ty(f_params[pi], &mut sub, &mut csub, 16u32));
                                                             }
                                                             let inst_r = self.instantiate_ty(fr, &mut sub, &mut csub, 16u32);
+                                                            if self.spec_depth == 0u32 { self.note_ghost_fn_value(*did, &inst_ps, expr.span, ext_env, table); }
                                                             self.alloc_ty(TyKind::GhostFn { params: inst_ps, ret: inst_r })
                                                         }
                                                         Option::None => self.fresh_ty_var_safe(),
@@ -8031,7 +17989,16 @@ impl TypeChecker {
                                     }
                                 }
                             }
-                            _ => self.fresh_ty_var_safe(),
+                            _ => {
+                                if let Option::Some(Resolution::Err) = res_map.expr_res.get(&eid) {
+                                    self.check_member_path(tp, expr.span, ext_env);
+                                }
+                                let known = if is_ghost { Option::None } else { self.builtin_prim_const_ty(tp) };
+                                match known {
+                                    Option::Some(ct) => ct,
+                                    Option::None => self.fresh_ty_var_safe(),
+                                }
+                            }
                         }
                     }
                 }
@@ -8044,8 +18011,11 @@ impl TypeChecker {
                             tv
                         }
                     },
-                    Option::Some(Resolution::Def(DefKind::Const, did)) => {
+                    Option::Some(Resolution::Def(DefKind::Const | DefKind::AssocConst, did)) => {
                         let cd = ext_env.canonical_def(*did);
+                        if let Option::Some(cv) = self.lookup_const_val(*did, ext_env) {
+                            let _ = table.expr_const_vals.insert(eid, cv);
+                        }
                         match self.lookup_const_ty(cd, ext_env) {
                             Option::Some(ct) => ct,
                             Option::None => self.fresh_ty_var_safe(),
@@ -8124,9 +18094,16 @@ impl TypeChecker {
                             table,
                             limit - 1u32,
                         );
-                        out.push(at);
+                        // An element converted to a slice where it stands is one in the tuple.
+                        let mut elem = at;
+                        if !is_ghost && !args[i].is_ghost {
+                            if let Option::Some(e) = e_exp {
+                                if self.holds_sequence_ref(e, 16u32) { elem = e; }
+                            }
+                        }
+                        out.push(elem);
                         if !args[i].is_ghost {
-                            exec_out.push(at);
+                            exec_out.push(elem);
                             exec_idx += 1usize;
                         }
                     }
@@ -8143,7 +18120,11 @@ impl TypeChecker {
                     }
                 }
                 ExprKind::Array(es) => {
-                    let elem_ty = self.fresh_ty_var_safe();
+                    let hint = if is_ghost { Option::None } else { self.ref_holding_elem(expected) };
+                    let elem_ty = match hint {
+                        Option::Some(h) => h,
+                        Option::None => self.fresh_ty_var_safe(),
+                    };
                     for i in 0usize..es.len() {
                         let _ = self.check_expr(
                             es[i],
@@ -8166,9 +18147,10 @@ impl TypeChecker {
                     self.alloc_ty(TyKind::Array { elem: elem_ty, len: ConstVal::U64(es.len() as u64) })
                 }
                 ExprKind::Repeat { elem, count } => {
+                    let hint = if is_ghost { Option::None } else { self.ref_holding_elem(expected) };
                     let et = self.check_expr(
                         *elem,
-                        Option::None,
+                        hint,
                         is_ghost,
                         false,
                         enclosing,
@@ -8198,49 +18180,160 @@ impl TypeChecker {
                     if !is_ghost {
                         self.require_sized(et, expr.span);
                     }
-                    let len = self.eval_const_expr(*count, ast, res_map, const_param_map, ext_env);
-                    self.alloc_ty(TyKind::Array { elem: et, len })
+                    let len = self.eval_const_expr(*count, Option::Some(IntTy::Usize), ast, res_map, const_param_map, ext_env);
+                    self.record_array_len(*count, len);
+                    let elem = match hint {
+                        Option::Some(h) => h,
+                        Option::None => et,
+                    };
+                    self.alloc_ty(TyKind::Array { elem, len })
                 }
-                ExprKind::StructLit { fields, base, .. } => {
+                ExprKind::StructLit { path, fields, base } => {
+                    // The constructed type comes first: each field value is checked against the
+                    // field's type, since the machine converts what is stored to that type.
+                    let mut owner: Option<DefId> = Option::None;
+                    let lit_ty = match res_map.expr_res.get(&eid) {
+                        Option::Some(Resolution::SelfType(_)) => match self.current_self_ty {
+                            Option::Some(st) => st,
+                            Option::None => self.fresh_ty_var_safe(),
+                        },
+                        Option::Some(Resolution::Def(_, did)) => {
+                            let cd = ext_env.canonical_def(*did);
+                            let adt_def = match self.lookup_variant_parent(cd, ext_env) {
+                                Option::Some(ed) => {
+                                    owner = Option::Some(cd);
+                                    ext_env.canonical_def(ed)
+                                }
+                                Option::None => cd,
+                            };
+                            self.import_struct_field_order(*did, adt_def, ext_env);
+                            match self.lookup_type_alias(adt_def, ext_env) {
+                                Option::Some(ta) => {
+                                    let mut sub: HashMap<u32, TyId> = HashMap::new();
+                                    let mut csub: HashMap<u32, ConstVal> = HashMap::new();
+                                    self.instantiate_ty(ta.aliased, &mut sub, &mut csub, 16u32)
+                                }
+                                Option::None => self.alloc_fresh_adt(adt_def, ext_env),
+                            }
+                        }
+                        _ => self.fresh_ty_var_safe(),
+                    };
+                    if !is_ghost {
+                        if let Option::Some(exp) = expected {
+                            self.expect_sequences(lit_ty, exp, expr.span, 16u32);
+                        }
+                    }
+                    let mut lit_args: Vec<GenericArgTy> = Vec::new();
+                    let rlit = self.normalize_proj(lit_ty, 16u32);
+                    if let Option::Some(t) = self.arena.tys.get(rlit) {
+                        if let TyKind::Adt { def, args } = &t.kind {
+                            if owner.is_none() { owner = Option::Some(*def); }
+                            for ai in 0usize..args.len() {
+                                lit_args.push(clone_generic_arg(&args[ai], 16u32));
+                            }
+                        }
+                    }
+                    if let Option::Some(Resolution::Err) = res_map.expr_res.get(&eid) {
+                        self.check_member_path(path, expr.span, ext_env);
+                    }
+                    if is_ghost {
+                        if let Option::Some(od) = owner {
+                            self.check_ghost_construction(od, rlit, expr.span, ext_env, table);
+                        }
+                    }
+                    let mut named: HashMap<String, bool> = HashMap::new();
+                    let mut written: Vec<String> = Vec::new();
                     for i in 0usize..fields.len() {
                         match &fields[i] {
-                            FieldInitAst::Field { is_ghost: fg, name, value, .. } => match value {
-                                Option::Some(ve) => {
-                                    let _ = self.check_expr(
-                                        *ve,
-                                        Option::None,
-                                        is_ghost || *fg,
-                                        false,
-                                        enclosing,
-                                        ast,
-                                        res_map,
-                                        param_index_map,
-                                        const_param_map,
-                                        ext_env,
-                                        table,
-                                        limit - 1u32,
-                                    );
-                                }
-                                Option::None => {
-                                    let nm = self.span_ident(*name);
-                                    if !nm.is_empty() {
-                                        if let Option::Some(lid) = self.active_local_by_name.get(&nm) {
-                                            let _ = table.shorthand_field_locals.insert(
-                                                (name.file.index(), name.lo, name.hi),
-                                                *lid,
-                                            );
+                            FieldInitAst::Field { is_ghost: fg, name, value, .. } => {
+                                let given = self.span_ident(*name);
+                                TypeChecker::note_field_once(&mut named, &given, expr.span);
+                                written.push(given.clone());
+                                let mut fexp: Option<TyId> = Option::None;
+                                let mut gexp: Option<TyId> = Option::None;
+                                if let Option::Some(od) = owner {
+                                    let fname = self.span_ident(*name);
+                                    if let Option::Some(ft) = self.lookup_named_field(od, fname.as_str(), ext_env) {
+                                        let t = self.subst_ty(ft, lit_args.as_slice());
+                                        // A ghost value is typed on its own, but still settles the literal's
+                                        // type arguments, and a function field its closure's parameters.
+                                        let mut settles = !(is_ghost || *fg);
+                                        for k in 0usize..lit_args.len() {
+                                            if self.mentions_param(ft, u32::truncate(k), 32u32) { settles = true; }
+                                        }
+                                        if settles {
+                                            fexp = Option::Some(t);
+                                        } else {
+                                            gexp = Option::Some(t);
+                                            if let Option::Some(ve) = value {
+                                                if TypeChecker::is_closure_expr(*ve, ast) { self.closure_params = self.ghost_fn_params(t); }
+                                            }
                                         }
                                     }
                                 }
-                            },
+                                match value {
+                                    Option::Some(ve) => {
+                                        let vt = self.check_expr(
+                                            *ve,
+                                            fexp,
+                                            is_ghost || *fg,
+                                            false,
+                                            enclosing,
+                                            ast,
+                                            res_map,
+                                            param_index_map,
+                                            const_param_map,
+                                            ext_env,
+                                            table,
+                                            limit - 1u32,
+                                        );
+                                        if let Option::Some(want) = gexp { self.note_ghost_value(vt, want, *ve, ast); }
+                                    }
+                                    Option::None => {
+                                        let nm = self.span_ident(*name);
+                                        if !nm.is_empty() {
+                                            let key = (name.file.index(), name.lo, name.hi);
+                                            if let Option::Some(lid) = self.active_local_by_name.get(&nm) {
+                                                let _ = table.shorthand_field_locals.insert(key, *lid);
+                                            }
+                                            if let Option::Some(lid) = res_map.shorthand_res.get(&key) {
+                                                let lid = *lid;
+                                                let lt = match table.local_tys.get(&lid) {
+                                                    Option::Some(t) => Option::Some(*t),
+                                                    Option::None => match self.shorthand_field_tys.get(&nm) {
+                                                        Option::Some(t) => Option::Some(*t),
+                                                        Option::None => Option::None,
+                                                    },
+                                                };
+                                                if let Option::Some(lt) = lt {
+                                                    if let Option::Some(fe) = fexp {
+                                                        self.coerce_or_unify(lt, fe, is_ghost || *fg, eid, *name);
+                                                    }
+                                                    if let Option::Some(want) = gexp {
+                                                        self.ghost_values.push((lt, want, *name));
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                             FieldInitAst::Splice(_) => {}
                         }
                     }
                     match base {
                         Option::Some(be) => {
+                            self.note_full_base(eid, owner, &written, ext_env, table);
+                            // `..base` fills the other fields: it must be of the struct built, not
+                            // of an enum variant, whose layout the base may not have.
+                            if let Option::Some(od) = owner {
+                                if self.lookup_variant_parent(od, ext_env).is_some() {
+                                    emit_type_diag("type-mismatch", DiagSeverity::Error, "`..` takes the other fields of a struct, not of an enum variant", Option::Some(expr.span), Option::None);
+                                }
+                            }
                             let _ = self.check_expr(
                                 *be,
-                                expected,
+                                Option::Some(lit_ty),
                                 is_ghost,
                                 false,
                                 enclosing,
@@ -8255,28 +18348,7 @@ impl TypeChecker {
                         }
                         Option::None => {}
                     }
-                    match res_map.expr_res.get(&eid) {
-                        Option::Some(Resolution::SelfType(_)) => match self.current_self_ty {
-                            Option::Some(st) => st,
-                            Option::None => self.fresh_ty_var_safe(),
-                        },
-                        Option::Some(Resolution::Def(_, did)) => {
-                            let cd = ext_env.canonical_def(*did);
-                            let adt_def = match self.lookup_variant_parent(cd, ext_env) {
-                                Option::Some(ed) => ext_env.canonical_def(ed),
-                                Option::None => cd,
-                            };
-                            match self.lookup_type_alias(adt_def, ext_env) {
-                                Option::Some(ta) => {
-                                    let mut sub: HashMap<u32, TyId> = HashMap::new();
-                                    let mut csub: HashMap<u32, ConstVal> = HashMap::new();
-                                    self.instantiate_ty(ta.aliased, &mut sub, &mut csub, 16u32)
-                                }
-                                Option::None => self.alloc_fresh_adt(adt_def, ext_env),
-                            }
-                        }
-                        _ => self.fresh_ty_var_safe(),
-                    }
+                    lit_ty
                 }
                 ExprKind::Field { base, member, .. } => {
                     let bt = self.check_expr(
@@ -8293,24 +18365,12 @@ impl TypeChecker {
                         table,
                         limit - 1u32,
                     );
+                    self.note_unknown_base(bt, is_ghost, expr.span);
                     let fname = self.span_ident(*member);
                     if fname.is_empty() {
                         self.fresh_ty_var_safe()
                     } else {
-                        let mut cur = self.normalize_proj(bt, 16u32);
-                        for _ in 0u32..4u32 {
-                            let next_ref = match self.arena.tys.get(cur) {
-                                Option::Some(t) => match &t.kind {
-                                    TyKind::Ref { inner, .. } => Option::Some(*inner),
-                                    _ => Option::None,
-                                },
-                                Option::None => Option::None,
-                            };
-                            match next_ref {
-                                Option::Some(inn) => { cur = self.normalize_proj(inn, 16u32); }
-                                Option::None => break,
-                            }
-                        }
+                        let (mut cur, mut path) = self.path_peel_refs(bt);
                         let mut found_ty: Option<TyId> = Option::None;
                         for hop in 0u32..3u32 {
                             let mut adt_proj: Option<(DefId, Vec<GenericArgTy>)> = Option::None;
@@ -8326,13 +18386,22 @@ impl TypeChecker {
                             match adt_proj {
                                 Option::Some((def, args)) => {
                                     if let Option::Some(ft) = self.lookup_named_field(def, fname.as_str(), ext_env) {
+                                        // Through a `Deref` the same data has a second spelling.
+                                        if hop == 0u32 {
+                                            let _ = table.field_ids.insert(eid, field_name_id(fname.as_str()));
+                                        }
                                         found_ty = Option::Some(self.subst_ty(ft, args.as_slice()));
+                                        let cd = ext_env.canonical_def(def);
+                                        self.import_struct_field_order(def, cd, ext_env);
                                         break;
                                     }
                                     if hop < 2u32 {
                                         if let Option::Some(dt) = self.lookup_deref_target(def, ext_env) {
-                                            cur = self.subst_ty(dt, args.as_slice());
-                                            cur = self.normalize_proj(cur, 16u32);
+                                            path = path | self.path_step(cur, "DerefMut", ext_env, table);
+                                            let target = self.subst_ty(dt, args.as_slice());
+                                            let (peeled, bits) = self.path_peel_refs(target);
+                                            path = path | bits;
+                                            cur = peeled;
                                             continue;
                                         }
                                     }
@@ -8341,9 +18410,16 @@ impl TypeChecker {
                                 Option::None => break,
                             }
                         }
+                        if found_ty.is_none() {
+                            path = path | PATH_UNKNOWN;
+                        }
+                        let _ = table.place_paths.insert(eid, path);
                         match found_ty {
                             Option::Some(ft) => ft,
-                            Option::None => self.fresh_ty_var_safe(),
+                            Option::None => {
+                                self.check_field_exists(cur, fname.as_str(), expr.span, ext_env);
+                                self.fresh_ty_var_safe()
+                            }
                         }
                     }
                 }
@@ -8362,21 +18438,37 @@ impl TypeChecker {
                         table,
                         limit - 1u32,
                     );
-                    let mut rbt = self.normalize_proj(bt, 16u32);
-                    // Auto-deref `&T` / `&mut T` for tuple and tuple-struct field projections (`self.0`).
-                    for _ in 0u32..4u32 {
-                        let next_ref = match self.arena.tys.get(rbt) {
-                            Option::Some(t) => match &t.kind {
-                                TyKind::Ref { inner, .. } => Option::Some(*inner),
-                                _ => Option::None,
-                            },
-                            Option::None => Option::None,
-                        };
-                        match next_ref {
-                            Option::Some(inn) => { rbt = self.normalize_proj(inn, 16u32); }
-                            Option::None => break,
+                    // Auto-deref `&T` / `&mut T` for tuple and tuple-struct field projections (`self.0`),
+                    // and a `Deref` of a type with no fields of its own.
+                    let (mut rbt, mut path) = self.path_peel_refs(bt);
+                    for _ in 0u32..2u32 {
+                        let mut def: Option<DefId> = Option::None;
+                        let mut args: Vec<GenericArgTy> = Vec::new();
+                        if let Option::Some(t) = self.arena.tys.get(rbt) {
+                            if let TyKind::Adt { def: d, args: xs } = &t.kind {
+                                def = Option::Some(*d);
+                                for i in 0usize..xs.len() { args.push(clone_generic_arg(&xs[i], 16u32)); }
+                            }
                         }
+                        let Option::Some(d) = def else { break; };
+                        if self.lookup_tuple_fields(d, false, ext_env).is_some() { break; }
+                        let Option::Some(dt) = self.lookup_deref_target(d, ext_env) else { break; };
+                        path = path | self.path_step(rbt, "DerefMut", ext_env, table);
+                        let target = self.subst_ty(dt, args.as_slice());
+                        let (peeled, bits) = self.path_peel_refs(target);
+                        path = path | bits;
+                        rbt = peeled;
                     }
+                    let known = match self.arena.tys.get(self.resolve_ty(rbt)) {
+                        Option::Some(t) => match &t.kind {
+                            TyKind::Tuple(_) | TyKind::Adt { .. } => true,
+                            _ => false,
+                        },
+                        Option::None => false,
+                    };
+                    let _ = table.place_paths.insert(eid, if known { path } else { path | PATH_UNKNOWN });
+                    self.note_unknown_base(rbt, is_ghost, expr.span);
+                    self.check_tuple_index(rbt, *index, expr.span, ext_env);
                     let mut tuple_res: Option<TyId> = Option::None;
                     let mut adt_proj: Option<(DefId, Vec<GenericArgTy>)> = Option::None;
                     match self.arena.tys.get(rbt) {
@@ -8424,8 +18516,24 @@ impl TypeChecker {
                     let mut raw_params: Vec<TyId> = Vec::new();
                     let mut raw_ret: Option<TyId> = Option::None;
                     let mut sig_self_param: Option<TyId> = Option::None;
-                    match res_map.expr_res.get(callee) {
+                    // Number of arguments the callee takes, when its signature is known.
+                    let mut callee_arity: Option<usize> = Option::None;
+                    let mut callee_row: Option<EffectRow> = Option::None;
+                    // A constructor, whose payload cannot hold a `&mut`.
+                    let mut ctor = false;
+                    // The callee's item, which for a member of a later `impl` the resolver
+                    // settles late.
+                    let callee_res: Option<Resolution> = match res_map.expr_res.get(callee) {
+                        Option::Some(Resolution::Def(k, d)) => Option::Some(Resolution::Def(*k, *d)),
+                        _ => match res_map.late_fn_res.get(callee) {
+                            Option::Some(Resolution::Def(k, d)) => Option::Some(Resolution::Def(*k, *d)),
+                            _ => Option::None,
+                        },
+                    };
+                    match &callee_res {
                         Option::Some(Resolution::Def(DefKind::Variant, did)) => {
+                            callee_row = Option::Some(EffectRow::empty());
+                            ctor = true;
                             let cd = ext_env.canonical_def(*did);
                             if let Option::Some(ed) = self.lookup_variant_parent(cd, ext_env) {
                                 let ced = ext_env.canonical_def(ed);
@@ -8438,14 +18546,24 @@ impl TypeChecker {
                                     })));
                                 }
                                 raw_ret = Option::Some(self.alloc_ty(TyKind::Adt { def: ced, args: adt_args }));
+                                if is_ghost {
+                                    if let Option::Some(rr) = raw_ret {
+                                        self.check_ghost_construction(cd, rr, expr.span, ext_env, table);
+                                    }
+                                }
                                 if let Option::Some(fs) = self.lookup_tuple_fields(cd, true, ext_env) {
+                                    callee_arity = Option::Some(fs.len());
                                     for fi in 0usize..fs.len() {
                                         raw_params.push(fs[fi]);
                                     }
+                                } else if self.variant_parent.contains_key(&cd) || self.variant_parent.contains_key(did) {
+                                    callee_arity = Option::Some(0usize);
                                 }
                             }
                         }
                         Option::Some(Resolution::Def(DefKind::Struct, did)) => {
+                            callee_row = Option::Some(EffectRow::empty());
+                            ctor = true;
                             let cd = ext_env.canonical_def(*did);
                             let arity = self.lookup_adt_arity(cd, ext_env);
                             let mut adt_args: Vec<GenericArgTy> = Vec::with_capacity(arity);
@@ -8456,7 +18574,13 @@ impl TypeChecker {
                                 })));
                             }
                             raw_ret = Option::Some(self.alloc_ty(TyKind::Adt { def: cd, args: adt_args }));
+                            if is_ghost {
+                                if let Option::Some(rr) = raw_ret {
+                                    self.check_ghost_construction(cd, rr, expr.span, ext_env, table);
+                                }
+                            }
                             if let Option::Some(fs) = self.lookup_tuple_fields(cd, false, ext_env) {
+                                callee_arity = Option::Some(fs.len());
                                 for fi in 0usize..fs.len() {
                                     raw_params.push(fs[fi]);
                                 }
@@ -8464,9 +18588,11 @@ impl TypeChecker {
                         }
                         Option::Some(Resolution::Def(_, did)) => {
                             let cd = ext_env.canonical_def(*did);
+                            let _ = table.callee_defs.insert(eid, cd);
                             let mut found_sig = false;
                             if let Option::Some(sig) = table.fn_sigs.get(&cd) {
                                 found_sig = true;
+                                callee_row = Option::Some(sig.effect_row.clone_row());
                                 sig_self_param = sig.self_param_ty;
                                 for i in 0usize..sig.param_tys.len() {
                                     raw_params.push(sig.param_tys[i]);
@@ -8474,6 +18600,7 @@ impl TypeChecker {
                                 raw_ret = Option::Some(sig.exec_ret_ty);
                             } else if let Option::Some(sig) = table.fn_sigs.get(did) {
                                 found_sig = true;
+                                callee_row = Option::Some(sig.effect_row.clone_row());
                                 sig_self_param = sig.self_param_ty;
                                 for i in 0usize..sig.param_tys.len() {
                                     raw_params.push(sig.param_tys[i]);
@@ -8482,6 +18609,7 @@ impl TypeChecker {
                             } else if self.ensure_ext_fn_sig(cd, ext_env) {
                                 if let Option::Some(sig) = self.ext_fn_sig_cache.get(&cd) {
                                     found_sig = true;
+                                    callee_row = Option::Some(sig.effect_row.clone_row());
                                     sig_self_param = sig.self_param_ty;
                                     for i in 0usize..sig.param_tys.len() {
                                         raw_params.push(sig.param_tys[i]);
@@ -8489,12 +18617,17 @@ impl TypeChecker {
                                     raw_ret = Option::Some(sig.exec_ret_ty);
                                 } else if let Option::Some(sig) = self.imported_fn_sigs.get(&cd) {
                                     found_sig = true;
+                                    callee_row = Option::Some(sig.effect_row.clone_row());
                                     sig_self_param = sig.self_param_ty;
                                     for i in 0usize..sig.param_tys.len() {
                                         raw_params.push(sig.param_tys[i]);
                                     }
                                     raw_ret = Option::Some(sig.exec_ret_ty);
                                 }
+                            }
+                            if found_sig {
+                                let selves: usize = if sig_self_param.is_some() { 1usize } else { 0usize };
+                                callee_arity = Option::Some(raw_params.len() + selves);
                             }
                             if !found_sig {
                                 // Fallback: check if `cd` is a tuple variant or tuple struct resolved via re-export.
@@ -8509,17 +18642,72 @@ impl TypeChecker {
                                         })));
                                     }
                                     raw_ret = Option::Some(self.alloc_ty(TyKind::Adt { def: ced, args: adt_args }));
+                                    if is_ghost {
+                                        if let Option::Some(rr) = raw_ret {
+                                            self.check_ghost_construction(cd, rr, expr.span, ext_env, table);
+                                        }
+                                    }
+                                    callee_row = Option::Some(EffectRow::empty());
+                                    ctor = true;
                                     if let Option::Some(fs) = self.lookup_tuple_fields(cd, true, ext_env) {
+                                        callee_arity = Option::Some(fs.len());
                                         for fi in 0usize..fs.len() {
                                             raw_params.push(fs[fi]);
                                         }
                                     }
+                                } else if self.lookup_tuple_fields(cd, false, ext_env).is_some() {
+                                    ctor = true;
                                 }
                             }
                         }
                         _ => {}
                     }
-                    // Fallback for associated trait calls on generic type params (e.g. `K::quote_ty(b)`):
+                    // `P::m` and `Self::m`: `Self` of the method's signature is the type before
+                    // `m`, and without an item the method is a bound's.
+                    let head = self.path_call_head(*callee, ast, res_map, param_index_map, const_param_map, ext_env);
+                    // The trait whose parameters the bounds of the head give.
+                    let mut head_trait = String::new();
+                    let mut head_def: Option<DefId> = Option::None;
+                    if let Option::Some((_, traits, exact)) = &head {
+                        let mname = self.callee_name(*callee, ast);
+                        if raw_ret.is_none() {
+                            self.method_span = expr.span;
+                            let mut tr = self.trait_with_method(traits, mname.as_str(), ext_env, table);
+                            if tr.is_none() && !*exact { tr = self.only_trait_with(mname.as_str(), ext_env); }
+                            let parts = match tr {
+                                Option::Some(t) => {
+                                    head_trait = self.trait_ident(t, String::new(), ext_env);
+                                    head_def = Option::Some(t);
+                                    self.trait_method_parts(t, mname.as_str(), ext_env, table)
+                                }
+                                Option::None => Option::None,
+                            };
+                            match parts {
+                                Option::Some((sp, ps, rt)) => {
+                                    sig_self_param = sp;
+                                    let selves: usize = if sp.is_some() { 1usize } else { 0usize };
+                                    callee_arity = Option::Some(ps.len() + selves);
+                                    for i in 0usize..ps.len() { raw_params.push(ps[i]); }
+                                    raw_ret = Option::Some(rt);
+                                }
+                                Option::None => if !mname.is_empty() && !self.trait_law_of(traits, mname.as_str(), ext_env, table)
+                                    && self.knows_traits(traits, ext_env) {
+                                    let mut msg = String::from_str("no bound of the type this path starts at gives a method `");
+                                    msg.push_str(mname.as_str());
+                                    msg.push('`');
+                                    emit_type_diag("unknown-method", DiagSeverity::Error, msg.as_str(), Option::Some(expr.span), Option::None);
+                                },
+                            }
+                        } else if !self.current_trait_name.is_empty() {
+                            let mkey = String::from_str(mname.as_str());
+                            if let Option::Some(ds) = self.trait_methods_by_name.get(&mkey) {
+                                for i in 0usize..ds.len() {
+                                    let own = self.trait_ident(ds[i], String::new(), ext_env);
+                                    if own.as_str() == self.current_trait_name.as_str() { head_trait = own; }
+                                }
+                            }
+                        }
+                    }
                     // when `res_map.expr_res` had no Def for the callee path, look up a unique trait method by name.
                     if raw_ret.is_none() {
                         let assoc_name = match ast.exprs.get(*callee) {
@@ -8545,9 +18733,10 @@ impl TypeChecker {
                             Option::None => String::new(),
                         };
                         if !assoc_name.is_empty() {
-                            if let Option::Some((tr_ret, _, _)) = self.lookup_trait_method_sig(
+                            if let Option::Some((tr_ret, _, _, _)) = self.lookup_trait_method_sig(
                                 Option::None,
                                 assoc_name.as_str(),
+                                Option::None,
                                 ext_env,
                                 table,
                             ) {
@@ -8567,7 +18756,7 @@ impl TypeChecker {
                     }
                     let mut call_subst: HashMap<u32, TyId> = HashMap::new();
                     let mut call_const_subst: HashMap<u32, ConstVal> = HashMap::new();
-                    let callee_param_kinds: Option<Vec<u8>> = match res_map.expr_res.get(callee) {
+                    let callee_param_kinds: Option<Vec<u8>> = match &callee_res {
                         Option::Some(Resolution::Def(_, did)) => self.lookup_fn_param_kinds(*did, ext_env),
                         _ => Option::None,
                     };
@@ -8581,8 +18770,11 @@ impl TypeChecker {
                                 let mut c_idx: u32 = 0u32;
                                 for si in 0usize..tp.segs.len() {
                                     if let Option::Some(gargs) = &tp.segs[si].args {
-                                        let is_method_seg = si > 0usize && tp.segs[0usize].args.is_none();
                                         let is_last_seg = si + 1usize == tp.segs.len();
+                                        // A method's turbofish follows its `impl`'s parameters; a
+                                        // function named through modules has none before it.
+                                        let is_method_seg = si > 0usize && tp.segs[0usize].args.is_none()
+                                            && !(is_last_seg && self.seg_names_module(&tp.segs[si - 1usize]));
                                         if !is_method_seg {
                                             for gi in 0usize..gargs.len() {
                                                 let pk_opt: Option<u8> = if is_last_seg {
@@ -8653,19 +18845,32 @@ impl TypeChecker {
                                                             }
                                                         };
                                                         if !is_non_type {
-                                                            let lt = self.lower_type(
-                                                                its[0usize],
-                                                                ast,
-                                                                res_map,
-                                                                param_index_map,
-                                                                const_param_map,
-                                                                ext_env,
-                                                                limit - 1u32,
-                                                            );
+                                                            let lt = if pk_opt.is_none() && self.is_non_type_path(its[0usize], ast, res_map, ext_env) {
+                                                                self.alloc_ty(TyKind::Error)
+                                                            } else {
+                                                                self.lower_type(its[0usize], ast, res_map, param_index_map, const_param_map, ext_env, limit - 1u32)
+                                                            };
                                                             let _ = call_subst.insert(t_idx, lt);
                                                             t_idx = t_idx.wrapping_add(1u32);
                                                         }
                                                     }
+                                                }
+                                            }
+                                        } else {
+                                            // A method's own parameters follow its `impl`'s, whose
+                                            // number is not at hand: these types say only which
+                                            // `impl`s give `T::E`, under keys no parameter has.
+                                            for gi in 0usize..gargs.len() {
+                                                let pk_opt: Option<u8> = match &callee_param_kinds {
+                                                    Option::Some(ks) => if si + 1usize == tp.segs.len() && gi < ks.len() {
+                                                        Option::Some(ks[gi])
+                                                    } else {
+                                                        Option::None
+                                                    },
+                                                    Option::None => Option::None,
+                                                };
+                                                if let Option::Some(lt) = self.turbofish_type(&gargs[gi], pk_opt, ast, res_map, param_index_map, const_param_map, ext_env) {
+                                                    let _ = call_subst.insert(u32::MAX - 1u32 - u32::truncate(gi), lt);
                                                 }
                                             }
                                         }
@@ -8727,15 +18932,11 @@ impl TypeChecker {
                                                         }
                                                     };
                                                     if !is_non_type {
-                                                        let lt = self.lower_type(
-                                                            its[0usize],
-                                                            ast,
-                                                            res_map,
-                                                            param_index_map,
-                                                            const_param_map,
-                                                            ext_env,
-                                                            limit - 1u32,
-                                                        );
+                                                        let lt = if pk_opt.is_none() && self.is_non_type_path(its[0usize], ast, res_map, ext_env) {
+                                                            self.alloc_ty(TyKind::Error)
+                                                        } else {
+                                                            self.lower_type(its[0usize], ast, res_map, param_index_map, const_param_map, ext_env, limit - 1u32)
+                                                        };
                                                         let _ = call_subst.insert(t_idx, lt);
                                                         t_idx = t_idx.wrapping_add(1u32);
                                                     }
@@ -8748,11 +18949,181 @@ impl TypeChecker {
                             _ => {}
                         }
                     }
+                    if let Option::Some((self_ty, _, _)) = &head {
+                        if !call_subst.contains_key(&u32::MAX) {
+                            let _ = call_subst.insert(u32::MAX, *self_ty);
+                        }
+                        if !head_trait.is_empty() {
+                            self.seed_bound_args(*self_ty, head_trait.as_str(), head_def, &mut call_subst, ext_env, table);
+                        }
+                    }
                     for i in 0usize..all_raw_params.len() {
                         callee_param_tys.push(self.instantiate_ty(all_raw_params[i], &mut call_subst, &mut call_const_subst, 16u32));
                     }
+                    // For closure arguments, whose parameters the callee's `Fn*` bounds give.
+                    let call_def = match res_map.expr_res.get(callee) {
+                        Option::Some(Resolution::Def(_, d)) => Option::Some(*d),
+                        _ => match res_map.late_fn_res.get(callee) {
+                            Option::Some(Resolution::Def(_, d)) => Option::Some(*d),
+                            _ => Option::None,
+                        },
+                    };
+                    let call_raw = copy_tys(&all_raw_params);
+                    let mut hint_subst: HashMap<u32, TyId> = HashMap::new();
+                    call_subst.for_each(|k, v| { let _ = hint_subst.insert(*k, *v); });
                     if let Option::Some(rr) = raw_ret {
                         callee_ret = Option::Some(self.instantiate_ty(rr, &mut call_subst, &mut call_const_subst, 16u32));
+                    }
+                    note_call_insts(table, eid, &call_subst);
+                    // As for a method call: the turbofish of the last segment decides the
+                    // parameters it names, before the arguments convert to them.
+                    if let Option::Some(ce) = ast.exprs.get(*callee) {
+                        let gargs: Option<&Vec<GenericArgAst>> = match &ce.kind {
+                            ExprKind::Path(tp) => if tp.segs.len() > 0usize {
+                                match &tp.segs[tp.segs.len() - 1usize].args {
+                                    Option::Some(g) => Option::Some(g),
+                                    Option::None => Option::None,
+                                }
+                            } else {
+                                Option::None
+                            },
+                            ExprKind::QualPath(qp) => if qp.segs.len() > 0usize {
+                                match &qp.segs[qp.segs.len() - 1usize].args {
+                                    Option::Some(g) => Option::Some(g),
+                                    Option::None => Option::None,
+                                }
+                            } else {
+                                Option::None
+                            },
+                            _ => Option::None,
+                        };
+                        let fdef = match res_map.expr_res.get(callee) {
+                            Option::Some(Resolution::Def(_, d)) => Option::Some(*d),
+                            _ => match res_map.late_fn_res.get(callee) {
+                                Option::Some(Resolution::Def(_, d)) => Option::Some(*d),
+                                _ => Option::None,
+                            },
+                        };
+                        if let Option::Some(gargs) = gargs {
+                            if let Option::Some(d) = fdef {
+                                self.bind_turbofish(d, gargs, &mut call_subst, false, is_ghost, eid, expr.span, ast, res_map, param_index_map, const_param_map, ext_env, table);
+                            }
+                        }
+                        if let Option::Some(d) = fdef {
+                            let mut uses: HashMap<u32, TyId> = HashMap::new();
+                            call_subst.for_each(|k, v| { let _ = uses.insert(*k, *v); });
+                            if let Option::Some(gargs) = gargs {
+                                self.bind_turbofish(d, gargs, &mut uses, true, is_ghost, eid, expr.span, ast, res_map, param_index_map, const_param_map, ext_env, table);
+                            }
+                            // Ghost code drops what it is given too.
+                            self.push_discard_uses(d, &uses, expr.span, ext_env, table);
+                            if self.spec_depth == 0u32 {
+                                self.push_bound_uses(d, &uses, is_ghost, expr.span, ext_env, table);
+                            }
+                        }
+                    }
+                    if callee_row.is_none() {
+                        if let Option::Some(Resolution::Def(_, fdef)) = res_map.late_fn_res.get(callee) {
+                            if let Option::Some(sig) = table.fn_sigs.get(fdef) {
+                                callee_row = Option::Some(sig.effect_row.clone_row());
+                            }
+                        }
+                    }
+                    if callee_row.is_none() && self.is_bare_lang_variant(*callee, ast, res_map) {
+                        callee_row = Option::Some(EffectRow::empty());
+                        ctor = true;
+                    }
+                    // `Tr::f(x, ..)` may do what `Tr`'s `f` declares.
+                    // The trait methods a call by path may run, and the types `Self` may be there.
+                    let mut path_defs: Vec<DefId> = Vec::new();
+                    let mut path_selfs: Vec<TyId> = Vec::new();
+                    let mut trait_path = false;
+                    if !is_ghost {
+                        if let Option::Some(ce) = ast.exprs.get(*callee) {
+                            if let ExprKind::Path(tp) = &ce.kind {
+                                if tp.segs.len() >= 2usize && !res_map.generic_heads.contains_key(callee) {
+                                    if let PathSegKind::Ident(msp) = tp.segs[tp.segs.len() - 1usize].kind {
+                                        if let PathSegKind::Ident(tsp) = tp.segs[tp.segs.len() - 2usize].kind {
+                                            let m = self.span_ident(msp);
+                                            let tr = self.span_ident(tsp);
+                                            if let Option::Some(r) = self.trait_method_row(m.as_str(), tr.as_str(), ext_env, table) {
+                                                // A type of the trait's name keeps its own row too.
+                                                let mut both = r;
+                                                if let Option::Some(own) = &callee_row {
+                                                    for j in 0usize..own.atoms.len() {
+                                                        match &own.atoms[j] {
+                                                            EffectAtom::Div => both.push_unique(EffectAtom::Div),
+                                                            EffectAtom::Trap => both.push_unique(EffectAtom::Trap),
+                                                            EffectAtom::Written(n) => both.push_unique(EffectAtom::Written(n.clone())),
+                                                            _ => both.push_unique(EffectAtom::Written(String::from_str("?"))),
+                                                        }
+                                                    }
+                                                }
+                                                callee_row = Option::Some(both);
+                                                trait_path = true;
+                                                path_defs = self.trait_method_defs(m.as_str(), tr.as_str(), ext_env, table);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    // `T::f(..)` and `<T as Tr>::f(..)` may do what a trait's `f` declares.
+                    let mut via_param = false;
+                    let mut qual_self: Option<String> = Option::None;
+                    if callee_row.is_none() && !is_ghost {
+                        if let Option::Some(ce) = ast.exprs.get(*callee) {
+                            match &ce.kind {
+                                ExprKind::Path(tp) => if tp.segs.len() == 2usize && res_map.generic_heads.contains_key(callee) {
+                                    if let PathSegKind::Ident(msp) = tp.segs[1usize].kind {
+                                        let m = self.span_ident(msp);
+                                        callee_row = self.trait_method_row(m.as_str(), "", ext_env, table);
+                                        via_param = true;
+                                        path_defs = self.trait_method_defs(m.as_str(), "", ext_env, table);
+                                        if let PathSegKind::Ident(hsp) = tp.segs[0usize].kind {
+                                            let head = self.span_ident(hsp);
+                                            if let Option::Some(k) = self.innermost_generic(head.as_str()) {
+                                                path_selfs.push(self.alloc_ty(TyKind::Param { index: k, span: expr.span }));
+                                            }
+                                        } else if let Option::Some(st) = self.current_self_ty {
+                                            path_selfs.push(st);
+                                        }
+                                    }
+                                },
+                                ExprKind::QualPath(qp) => if qp.segs.len() == 1usize {
+                                    if let PathSegKind::Ident(msp) = qp.segs[0usize].kind {
+                                        let m = self.span_ident(msp);
+                                        callee_row = self.trait_method_row(m.as_str(), "", ext_env, table);
+                                        let st = self.lower_type(qp.self_ty, ast, res_map, param_index_map, const_param_map, ext_env, 64u32);
+                                        path_defs = self.trait_method_defs(m.as_str(), "", ext_env, table);
+                                        path_selfs.push(st);
+                                        if self.is_param_ty(st) {
+                                            via_param = true;
+                                        } else {
+                                            qual_self = Option::Some(self.adt_name(self.resolve_ty(st), ext_env));
+                                        }
+                                    }
+                                },
+                                _ => {}
+                            }
+                        }
+                    }
+                    if !is_ghost {
+                        let unresolved = match res_map.expr_res.get(callee) {
+                            Option::Some(Resolution::Err) => res_map.late_fn_res.get(callee).is_none(),
+                            _ => false,
+                        };
+                        if unresolved {
+                            if let Option::Some(ce) = ast.exprs.get(*callee) {
+                                if let ExprKind::Path(tp) = &ce.kind {
+                                    self.check_unresolved_callee(
+                                        *callee, tp, args.len(), expr.span, res_map, ext_env,
+                                        &mut callee_param_tys, &mut callee_arity, &mut callee_ret,
+                                    );
+                                }
+                            }
+                        }
                     }
                     let ct = self.check_expr(
                         *callee,
@@ -8768,13 +19139,81 @@ impl TypeChecker {
                         table,
                         limit - 1u32,
                     );
+                    // A function of a later `impl` (unresolved above): its declared parameter count.
+                    if callee_arity.is_none() {
+                        if let Option::Some(Resolution::Def(_, fdef)) = res_map.late_fn_res.get(callee) {
+                            if let Option::Some(sig) = table.fn_sigs.get(fdef) {
+                                let selves: usize = if sig.self_param_ty.is_some() { 1usize } else { 0usize };
+                                callee_arity = Option::Some(sig.param_tys.len() + selves);
+                            }
+                        }
+                    }
+                    // A call of a function value takes the parameters of its type.
+                    let mut value_params: Vec<TyId> = Vec::new();
+                    if callee_arity.is_none() {
+                        if let Option::Some(t) = self.arena.tys.get(self.normalize_proj(ct, 16u32)) {
+                            if let TyKind::GhostFn { params, .. } = &t.kind {
+                                callee_arity = Option::Some(params.len());
+                                for i in 0usize..params.len() { value_params.push(params[i]); }
+                            }
+                        }
+                    }
+                    // The parameters and result of a call whose signature was not found above: of
+                    // a function of a later `impl`, of `T::m`, or of a value.
+                    let mut generic: Option<GenericCall> = Option::None;
+                    if !is_ghost && !ctor && callee_param_tys.len() == 0usize {
+                        let found: Option<(Vec<TyId>, TyId)> = match res_map.expr_res.get(callee) {
+                            Option::Some(Resolution::Def(_, _)) => Option::None,
+                            _ => match res_map.late_fn_res.get(callee) {
+                                Option::Some(Resolution::Def(_, d)) => match self.fn_def_sig(*d, ext_env, table) {
+                                    Option::Some((ps, r)) => Option::Some(self.instantiate_sig(&ps, r)),
+                                    Option::None => Option::None,
+                                },
+                                _ => {
+                                    generic = self.generic_path_call(*callee, args.len(), ast, res_map, ext_env, table);
+                                    match &generic {
+                                        Option::Some(g) => Option::Some((copy_tys(&g.params), g.ret)),
+                                        Option::None => self.value_call_sig(ct),
+                                    }
+                                }
+                            },
+                        };
+                        if let Option::Some((ps, r)) = found {
+                            if callee_arity.is_none() { callee_arity = Option::Some(ps.len()); }
+                            callee_param_tys = ps;
+                            callee_ret = Option::Some(r);
+                        }
+                    }
+                    if let Option::Some(n) = callee_arity {
+                        if args.len() != n {
+                            self.report_arity(n, args.len(), expr.span);
+                        }
+                    }
+                    if !is_ghost {
+                        if let Option::Some(exp) = expected {
+                            if let Option::Some(rt) = callee_ret {
+                                self.expect_sequences(rt, exp, expr.span, 16u32);
+                            }
+                        }
+                    }
+                    let mut call_tys: Vec<TyId> = Vec::new();
                     for i in 0usize..args.len() {
                         let pexp = if i < callee_param_tys.len() {
                             Option::Some(callee_param_tys[i])
                         } else {
                             Option::None
                         };
-                        let _ = self.check_expr(
+                        if args.len() == call_raw.len() && TypeChecker::is_closure_expr(args[i].expr, ast) {
+                            if let Option::Some(d) = call_def {
+                                self.closure_params = self.closure_hint(d, &call_raw, i, &call_tys, &hint_subst, ext_env, table);
+                            }
+                        }
+                        if TypeChecker::is_closure_expr(args[i].expr, ast) {
+                            if let Option::Some(g) = &generic {
+                                self.closure_params = self.closure_hint(g.def, &g.raw, i, &call_tys, &g.subst, ext_env, table);
+                            }
+                        }
+                        let aty = self.check_expr(
                             args[i].expr,
                             pexp,
                             is_ghost || args[i].is_ghost,
@@ -8788,19 +19227,151 @@ impl TypeChecker {
                             table,
                             limit - 1u32,
                         );
+                        call_tys.push(aty);
+                        if i < value_params.len() { self.note_ghost_value(aty, value_params[i], args[i].expr, ast); }
+                    }
+                    if is_ghost && self.spec_depth == 0u32 {
+                        self.note_ghost_call(*callee, ct, &callee_res, &call_tys, expr.span, ast, res_map, ext_env, table);
+                    }
+                    if !is_ghost && args.len() == call_raw.len() {
+                        if let Option::Some(d) = call_def {
+                            let mut spans: Vec<Span> = Vec::new();
+                            for i in 0usize..args.len() {
+                                spans.push(match ast.exprs.get(args[i].expr) { Option::Some(a) => a.span, Option::None => expr.span });
+                            }
+                            if let Option::Some(r) = self.check_proj_sig(d, &call_tys, &spans, &call_subst, ext_env, table) {
+                                callee_ret = Option::Some(r);
+                            }
+                        }
+                    }
+                    // Whether nothing says what the call returns.
+                    let mut unknown_result = false;
+                    if !is_ghost && !ctor {
+                        if let Option::Some(d) = call_def {
+                            self.check_fn_bounds(d, &call_subst, &call_raw, args, expr.span, ast, res_map, ext_env, table);
+                        } else if generic.is_none() && head_def.is_some() {
+                            // `P::m`, typed by the bound of `P` that gives `m`.
+                            let mname = self.callee_name(*callee, ast);
+                            if let Option::Some((_, md, _, _)) = self.lookup_trait_method_sig(Option::None, mname.as_str(), head_def, ext_env, table) {
+                                self.check_fn_bounds(md, &call_subst, &call_raw, args, expr.span, ast, res_map, ext_env, table);
+                            }
+                        }
+                        if let Option::Some(g) = &generic {
+                            self.check_fn_bounds(g.def, &g.subst, &g.raw, args, expr.span, ast, res_map, ext_env, table);
+                        }
+                        // A value or `T::m` with no signature; a function's is checked where it is
+                        // known.
+                        let by_value = match res_map.expr_res.get(callee) {
+                            Option::Some(Resolution::Local(_)) => true,
+                            Option::Some(Resolution::Def(_, _)) => false,
+                            _ => match ast.exprs.get(*callee) {
+                                Option::Some(ce) => match &ce.kind { ExprKind::Path(_) => res_map.generic_heads.contains_key(callee), _ => true },
+                                Option::None => true,
+                            },
+                        };
+                        if by_value {
+                            for i in callee_param_tys.len()..args.len() {
+                                self.refuse_unknown_param(args[i].expr, call_tys[i], args[i].is_ghost, expr.span, ast, ext_env);
+                            }
+                            unknown_result = callee_ret.is_none() && self.libs_loaded(ext_env);
+                        }
+                    }
+                    if let Option::Some(row) = &callee_row {
+                        let mut on_params = via_param;
+                        let mut concrete: Vec<String> = Vec::new();
+                        if let Option::Some(n) = &qual_self {
+                            concrete.push(n.clone());
+                        }
+                        call_subst.for_each(|k, v| {
+                            if !self.is_param_ty(*v) {
+                                concrete.push(self.adt_name(self.resolve_ty(*v), ext_env));
+                            } else if *k != u32::MAX {
+                                on_params = true;
+                            }
+                        });
+                        // `Tr::f(x, ..)`: `Self::E` is that of `x`'s type, any other `T::E` that of
+                        // the types of the arguments after it.
+                        if trait_path {
+                            let mut of_self = false;
+                            for i in 0usize..row.atoms.len() {
+                                if let EffectAtom::Written(n) = &row.atoms[i] {
+                                    if n.starts_with("::") && !n.starts_with("::~") { of_self = true; }
+                                }
+                            }
+                            let lo = if of_self || args.len() < 2usize { 0usize } else { 1usize };
+                            let hi = if of_self && args.len() > 1usize { 1usize } else { args.len() };
+                            concrete.clear();
+                            for i in lo..hi {
+                                let Option::Some(t0) = table.expr_tys.get(&args[i].expr) else { continue; };
+                                let mut at = self.resolve_ty(*t0);
+                                for _ in 0u32..4u32 {
+                                    let inner = match self.arena.tys.get(at) {
+                                        Option::Some(t) => match &t.kind {
+                                            TyKind::Ref { inner, .. } => Option::Some(*inner),
+                                            _ => Option::None,
+                                        },
+                                        Option::None => Option::None,
+                                    };
+                                    let Option::Some(inner) = inner else { break; };
+                                    at = self.resolve_ty(inner);
+                                }
+                                if self.is_param_ty(at) {
+                                    on_params = true;
+                                } else {
+                                    concrete.push(self.adt_name(at, ext_env));
+                                }
+                            }
+                            if on_params { concrete.clear(); }
+                        }
+                        let mut callback = false;
+                        for i in 0usize..args.len() {
+                            if self.passes_fn_item(args[i].expr, res_map) { callback = true; }
+                        }
+                        self.note_call_row(table, eid, row, on_params, &concrete, false, callback, &Option::None, ext_env);
+                        if !is_ghost {
+                            let by_path = trait_path || via_param || qual_self.is_some();
+                            if !by_path {
+                                if let Option::Some(Resolution::Def(_, did)) = res_map.expr_res.get(callee) {
+                                    path_defs.push(*did);
+                                } else if let Option::Some(Resolution::Def(_, fdef)) = res_map.late_fn_res.get(callee) {
+                                    path_defs.push(*fdef);
+                                }
+                            } else if let Option::Some(cd) = table.callee_defs.get(&eid) {
+                                // A function of a type named like the trait keeps its own heads.
+                                let own = *cd;
+                                if self.eff_heads_of(own, ext_env, table).is_some() { path_defs.push(own); }
+                            }
+                            let mut written: Vec<TyId> = Vec::new();
+                            call_subst.for_each(|k, v| {
+                                if *k != u32::MAX && (by_path || *k >= u32::MAX - 64u32) { written.push(*v); }
+                            });
+                            let given: Option<&[ArgAst]> = if by_path { Option::Some(args.as_slice()) } else { Option::None };
+                            self.check_eff_identity(eid, row, &path_defs, &call_subst, given, &written, &path_selfs, expr.span, ext_env, table);
+                        }
+                        self.note_absorbed_args(table, row, args, ast);
                     }
                     match callee_ret {
                         Option::Some(rt) => rt,
-                        Option::None => match self.arena.tys.get(self.normalize_proj(ct, 16u32)) {
-                            Option::Some(t) => match &t.kind {
-                                TyKind::GhostFn { ret, .. } => *ret,
-                                _ => self.fresh_ty_var_safe(),
-                            },
-                            Option::None => self.fresh_ty_var_safe(),
-                        },
+                        Option::None => {
+                            let found = match self.arena.tys.get(self.normalize_proj(ct, 16u32)) {
+                                Option::Some(t) => match &t.kind {
+                                    TyKind::GhostFn { ret, .. } => Option::Some(*ret),
+                                    _ => Option::None,
+                                },
+                                Option::None => Option::None,
+                            };
+                            if found.is_none() && is_ghost && res_map.late_fn_res.get(callee).is_none() {
+                                if let Option::Some(Resolution::Err) = res_map.expr_res.get(callee) {
+                                }
+                            }
+                            let unseen = found.is_none() && unknown_result;
+                            let r = self.found_or_fresh(found);
+                            if unseen { self.unknown_results.push((r, expr.span)); }
+                            r
+                        }
                     }
                 }
-                ExprKind::MethodCall { receiver, method, args, .. } => {
+                ExprKind::MethodCall { receiver, method, args, turbofish, .. } => {
                     let recv_ty = self.check_expr(
                         *receiver,
                         Option::None,
@@ -8815,11 +19386,161 @@ impl TypeChecker {
                         table,
                         limit - 1u32,
                     );
+                    let mname = self.span_ident(*method);
+                    // Run-time arguments are checked against the method's parameters, as for a
+                    // function call: the machine converts whatever is passed to the parameter's type.
+                    let mut mparams: Vec<TyId> = Vec::new();
+                    self.method_exact = false;
+                    self.method_missing = false;
+                    self.found_row = Option::None;
+                    self.recv_heads = Option::None;
+                    self.method_subst = Vec::new();
+                    self.late_heads = Vec::new();
+                    self.method_span = expr.span;
+                    self.method_raw = Vec::new();
+                    self.recv_unknown = false;
+                    let mut mret = self.resolve_method_call_ret(eid, recv_ty, mname.as_str(), ext_env, table, &mut mparams);
+                    // Which method this calls is not known: the move checks take it to borrow the
+                    // receiver shared, and its arguments and result go unchecked.
+                    if self.recv_unknown && !is_ghost {
+                        let in_closure = self.closure_depth > 0u32;
+                        self.unknown_uses.push(UnknownUse { ty: recv_ty, span: expr.span, method: Option::Some(mname.clone()), in_closure });
+                    }
+                    // Nested calls in the arguments resolve methods of their own.
+                    let method_raw = replace(&mut self.method_raw, Vec::new());
+                    let method_def = match table.resolved_method_defs.get(&eid) {
+                        Option::Some(m) => Option::Some(*m),
+                        Option::None => Option::None,
+                    };
+                    let on_params = self.is_param_ty(recv_ty);
+                    let mut subst_of: HashMap<u32, TyId> = HashMap::new();
+                    for i in 0usize..self.method_subst.len() {
+                        let _ = subst_of.insert(self.method_subst[i].0, self.method_subst[i].1);
+                    }
+                    // A method's own parameters are what its turbofish names: the arguments
+                    // convert to them.
+                    if let Option::Some(gargs) = turbofish {
+                        let md = match table.resolved_method_defs.get(&eid) {
+                            Option::Some(m) => Option::Some(*m),
+                            Option::None => Option::None,
+                        };
+                        if let Option::Some(md) = md {
+                            self.bind_turbofish(md, gargs, &mut subst_of, true, is_ghost, eid, expr.span, ast, res_map, param_index_map, const_param_map, ext_env, table);
+                        }
+                    }
+                    if let Option::Some(md) = table.resolved_method_defs.get(&eid) {
+                        let md = *md;
+                        self.push_discard_uses(md, &subst_of, expr.span, ext_env, table);
+                        if self.spec_depth == 0u32 {
+                            self.push_bound_uses(md, &subst_of, is_ghost, expr.span, ext_env, table);
+                        }
+                    }
+                    let mut turbo: Vec<TyId> = Vec::new();
+                    let mut eff_row: Option<EffectRow> = Option::None;
+                    let mut callback = false;
                     for i in 0usize..args.len() {
-                        let _ = self.check_expr(
+                        if self.passes_fn_item(args[i].expr, res_map) { callback = true; }
+                    }
+                    // `x.m::<T>()` may do what `T`'s `impl`s define `E` as.
+                    let mut written: Vec<String> = Vec::new();
+                    if let Option::Some(gargs) = turbofish {
+                        for gi in 0usize..gargs.len() {
+                            if let Option::Some(t) = self.turbofish_type(&gargs[gi], Option::None, ast, res_map, param_index_map, const_param_map, ext_env) {
+                                turbo.push(t);
+                                if !self.is_param_ty(t) {
+                                    written.push(self.adt_name(self.resolve_ty(t), ext_env));
+                                }
+                            }
+                        }
+                    }
+                    // The row of a method with its own type parameters waits for the argument types.
+                    let mut deferred: Option<(EffectRow, Vec<String>, Vec<TyId>, Vec<usize>)> = Option::None;
+                    if table.resolved_method_defs.contains_key(&eid) {
+                        let found = replace(&mut self.found_row, Option::None);
+                        if let Option::Some(row) = &found {
+                            let mut concrete = written;
+                            if !on_params {
+                                concrete.push(self.adt_name(self.resolve_ty(recv_ty), ext_env));
+                            }
+                            eff_row = Option::Some(row.clone_row());
+                            let heads = replace(&mut self.recv_heads, Option::None);
+                            if self.late_heads.len() > 0usize {
+                                let tys = match heads {
+                                    Option::Some(v) => v,
+                                    Option::None => Vec::new(),
+                                };
+                                let late = replace(&mut self.late_heads, Vec::new());
+                                deferred = Option::Some((row.clone_row(), concrete, tys, late));
+                            } else {
+                                self.note_call_row(table, eid, row, on_params, &concrete, true, callback, &heads, ext_env);
+                            }
+                        }
+                    }
+                    // Operations the back ends apply to primitives by name, and the parameters they take.
+                    let mut builtin: Vec<TyId> = Vec::new();
+                    let mut by_name = false;
+                    if is_ghost && !self.method_exact && (self.method_missing || self.recv_unknown) {
+                    }
+                    if self.method_exact {
+                        if args.len() != self.method_params {
+                            self.report_arity(self.method_params, args.len(), expr.span);
+                        }
+                    } else if self.method_missing && !is_ghost {
+                        match self.builtin_method_sig(recv_ty, mname.as_str(), ext_env) {
+                            Option::Some((ps, rt)) => {
+                                by_name = true;
+                                let _ = table.call_rows.insert(eid, EffectRow::empty());
+                                if args.len() != ps.len() {
+                                    self.report_arity(ps.len(), args.len(), expr.span);
+                                } else {
+                                    builtin = ps;
+                                }
+                                if let Option::Some(r) = rt {
+                                    mret = r;
+                                }
+                            }
+                            // The back ends would apply the operation of that name to any value.
+                            Option::None => if TypeChecker::is_lowered_by_name(mname.as_str())
+                                && !self.declared_in_crate(recv_ty, mname.as_str(), ext_env)
+                            {
+                                let desc = self.describe_ty(recv_ty, ext_env);
+                                TypeChecker::report_no_method(mname.as_str(), desc.as_str(), expr.span);
+                            } else {
+                                self.note_missing_method(recv_ty, mname.as_str(), args.len(), expr.span, ext_env);
+                            },
+                        }
+                    }
+                    // What a contract or ghost code calls is erased, and writes nothing.
+                    if is_ghost {
+                        let _ = table.ghost_method_calls.insert(eid, true);
+                    } else {
+                        if !by_name && !table.method_self_passing.contains_key(&eid) {
+                            self.unresolved_calls.push((eid, mname.clone()));
+                        }
+                        if let Option::Some(exp) = expected {
+                            self.expect_sequences(mret, exp, expr.span, 16u32);
+                        }
+                    }
+                    let mut arg_tys: Vec<TyId> = Vec::new();
+                    // `f.requires(a, b)` and the like take the call's arguments, not the tuple
+                    // their trait declares.
+                    let spec_of_call = mname.as_str() == "requires" || mname.as_str() == "ensures" || mname.as_str() == "exits";
+                    for i in 0usize..args.len() {
+                        let arg_ghost = is_ghost || args[i].is_ghost;
+                        let pexp = if !arg_ghost && i < mparams.len() {
+                            Option::Some(mparams[i])
+                        } else {
+                            Option::None
+                        };
+                        if TypeChecker::is_closure_expr(args[i].expr, ast) {
+                            if let Option::Some(md) = method_def {
+                                self.closure_params = self.closure_hint(md, &method_raw, i, &arg_tys, &subst_of, ext_env, table);
+                            }
+                        }
+                        let aty = self.check_expr(
                             args[i].expr,
-                            Option::None,
-                            is_ghost || args[i].is_ghost,
+                            pexp,
+                            arg_ghost,
                             false,
                             enclosing,
                             ast,
@@ -8830,9 +19551,47 @@ impl TypeChecker {
                             table,
                             limit - 1u32,
                         );
+                        arg_tys.push(aty);
+                        if arg_ghost && !spec_of_call && i < mparams.len() {
+                            self.note_ghost_value(aty, mparams[i], args[i].expr, ast);
+                        }
+                        // An argument of a built-in operation: the back ends pass whatever they are given.
+                        if !arg_ghost && i < builtin.len() && !self.widens_losslessly(aty, builtin[i]) {
+                            let asp = match ast.exprs.get(args[i].expr) {
+                                Option::Some(ae) => ae.span,
+                                Option::None => expr.span,
+                            };
+                            self.coerce_or_unify(aty, builtin[i], arg_ghost, args[i].expr, asp);
+                        }
                     }
-                    let mname = self.span_ident(*method);
-                    self.resolve_method_call_ret(eid, recv_ty, mname.as_str(), ext_env, table)
+                    if !is_ghost {
+                        if let Option::Some(md) = method_def {
+                            self.check_fn_bounds(md, &subst_of, &method_raw, args, expr.span, ast, res_map, ext_env, table);
+                        }
+                    }
+                    if is_ghost && self.spec_depth == 0u32 {
+                        let passing: Option<u8> = match table.method_self_passing.get(&eid) { Option::Some(p) => Option::Some(*p), Option::None => Option::None };
+                        self.note_ghost_method(method_def, passing, mname.as_str(), recv_ty, &arg_tys, expr.span, ext_env, table);
+                    }
+                    if let Option::Some((row, concrete, mut tys, late)) = deferred {
+                        for k in 0usize..late.len() {
+                            // A missing argument is a type nothing is known of.
+                            let t = if late[k] < arg_tys.len() { arg_tys[late[k]] } else { self.fresh_ty_var_safe() };
+                            tys.push(t);
+                        }
+                        let heads = Option::Some(tys);
+                        self.note_call_row(table, eid, &row, on_params, &concrete, true, callback, &heads, ext_env);
+                    }
+                    if !is_ghost {
+                        if let Option::Some(row) = &eff_row {
+                            let mut defs: Vec<DefId> = Vec::new();
+                            if let Option::Some(m) = table.resolved_method_defs.get(&eid) { defs.push(*m); }
+                            let mut selfs: Vec<TyId> = Vec::new();
+                            if let Option::Some(t) = subst_of.get(&u32::MAX) { selfs.push(*t); }
+                            self.check_eff_identity(eid, row, &defs, &subst_of, Option::None, &turbo, &selfs, expr.span, ext_env, table);
+                        }
+                    }
+                    mret
                 }
                 ExprKind::Index { base, index } => {
                     let bt = self.check_expr(
@@ -8850,89 +19609,65 @@ impl TypeChecker {
                         limit - 1u32,
                     );
                     let rbt = self.normalize_proj(bt, 16u32);
+                    let (mut cur, mut path) = self.path_peel_refs(rbt);
+                    self.note_unknown_base(rbt, is_ghost, expr.span);
                     let mut is_seq_like = false;
                     let mut seq_adt_ty: Option<TyId> = Option::None;
-                    let mut adt_idx_lookup: Option<(DefId, Vec<GenericArgTy>)> = Option::None;
-                    let mut elem_opt = match self.arena.tys.get(rbt) {
-                        Option::Some(t) => match &t.kind {
-                            TyKind::Slice(e) => {
-                                is_seq_like = true;
-                                Option::Some(*e)
-                            }
-                            TyKind::Array { elem, .. } => {
-                                is_seq_like = true;
-                                Option::Some(*elem)
-                            }
-                            TyKind::Adt { def, args } => {
-                                if self.is_lang_def("seq", *def, ext_env) {
+                    let mut elem_opt: Option<TyId> = Option::None;
+                    for hop in 0u32..3u32 {
+                        let mut adt: Option<(DefId, Vec<GenericArgTy>)> = Option::None;
+                        match self.arena.tys.get(cur) {
+                            Option::Some(t) => match &t.kind {
+                                TyKind::Slice(e) => {
                                     is_seq_like = true;
-                                    seq_adt_ty = Option::Some(rbt);
-                                    if args.len() >= 1usize {
-                                        match &args[0usize] {
-                                            GenericArgTy::Type(e) => Option::Some(*e),
-                                            _ => Option::None,
+                                    elem_opt = Option::Some(*e);
+                                }
+                                TyKind::Array { elem, .. } => {
+                                    is_seq_like = true;
+                                    elem_opt = Option::Some(*elem);
+                                }
+                                TyKind::Adt { def, args } => {
+                                    if self.is_lang_def("seq", *def, ext_env) {
+                                        is_seq_like = true;
+                                        seq_adt_ty = Option::Some(cur);
+                                        if args.len() >= 1usize {
+                                            if let GenericArgTy::Type(e) = &args[0usize] { elem_opt = Option::Some(*e); }
                                         }
                                     } else {
-                                        Option::None
+                                        let mut ca: Vec<GenericArgTy> = Vec::with_capacity(args.len());
+                                        for ai in 0usize..args.len() {
+                                            ca.push(clone_generic_arg(&args[ai], 16u32));
+                                        }
+                                        adt = Option::Some((*def, ca));
                                     }
-                                } else {
-                                    let mut ca: Vec<GenericArgTy> = Vec::with_capacity(args.len());
-                                    for ai in 0usize..args.len() {
-                                        ca.push(clone_generic_arg(&args[ai], 16u32));
-                                    }
-                                    adt_idx_lookup = Option::Some((*def, ca));
-                                    Option::None
                                 }
-                            }
-                            TyKind::Ref { inner, .. } => {
-                                let rinner = self.normalize_proj(*inner, 16u32);
-                                match self.arena.tys.get(rinner) {
-                                    Option::Some(it) => match &it.kind {
-                                        TyKind::Slice(e) => {
-                                            is_seq_like = true;
-                                            Option::Some(*e)
-                                        }
-                                        TyKind::Array { elem, .. } => {
-                                            is_seq_like = true;
-                                            Option::Some(*elem)
-                                        }
-                                        TyKind::Adt { def, args } => {
-                                            if self.is_lang_def("seq", *def, ext_env) {
-                                                is_seq_like = true;
-                                                seq_adt_ty = Option::Some(rinner);
-                                                if args.len() >= 1usize {
-                                                    match &args[0usize] {
-                                                        GenericArgTy::Type(e) => Option::Some(*e),
-                                                        _ => Option::None,
-                                                    }
-                                                } else {
-                                                    Option::None
-                                                }
-                                            } else {
-                                                let mut ca: Vec<GenericArgTy> = Vec::with_capacity(args.len());
-                                                for ai in 0usize..args.len() {
-                                                    ca.push(clone_generic_arg(&args[ai], 16u32));
-                                                }
-                                                adt_idx_lookup = Option::Some((*def, ca));
-                                                Option::None
-                                            }
-                                        }
-                                        _ => Option::None,
-                                    },
-                                    Option::None => Option::None,
-                                }
-                            }
-                            _ => Option::None,
-                        },
-                        Option::None => Option::None,
-                    };
-                    if elem_opt.is_none() {
-                        if let Option::Some((def, args)) = adt_idx_lookup {
-                            if let Option::Some(ot) = self.lookup_index_output(def, ext_env) {
-                                elem_opt = Option::Some(self.subst_ty(ot, args.as_slice()));
+                                // A type parameter is written by index only where a bound says so.
+                                TyKind::Param { .. } => path = path | self.path_step(cur, "IndexMut", ext_env, table),
+                                TyKind::RawPtr { .. } => {}
+                                _ => path = path | PATH_UNKNOWN,
+                            },
+                            Option::None => path = path | PATH_UNKNOWN,
+                        }
+                        let Option::Some((def, args)) = adt else { break; };
+                        if let Option::Some(ot) = self.lookup_index_output(def, ext_env) {
+                            path = path | self.path_step(cur, "IndexMut", ext_env, table);
+                            elem_opt = Option::Some(self.subst_ty(ot, args.as_slice()));
+                            break;
+                        }
+                        if hop < 2u32 {
+                            if let Option::Some(dt) = self.lookup_deref_target(def, ext_env) {
+                                path = path | self.path_step(cur, "DerefMut", ext_env, table);
+                                let target = self.subst_ty(dt, args.as_slice());
+                                let (peeled, bits) = self.path_peel_refs(target);
+                                path = path | bits;
+                                cur = peeled;
+                                continue;
                             }
                         }
+                        // An `impl`-less `[..]` is the language's own (a ghost `PointsToArray`): no `Deref` on the way.
+                        break;
                     }
+                    let _ = table.place_paths.insert(eid, path);
                     let is_range_idx = match ast.exprs.get(*index) {
                         Option::Some(ie) => match &ie.kind {
                             ExprKind::Range { .. } => true,
@@ -9081,9 +19816,14 @@ impl TypeChecker {
                     }
                 }
                 ExprKind::Unary { op, operand } => {
+                    let inner_exp = match op {
+                        UnOp::Ref | UnOp::RefMut if !is_ghost => self.ref_operand_expectation(expected, *operand, ast),
+                        UnOp::Deref => self.deref_operand_expectation(expected, *operand, ast),
+                        _ => Option::None,
+                    };
                     let ot = self.check_expr(
                         *operand,
-                        Option::None,
+                        inner_exp,
                         is_ghost,
                         false,
                         enclosing,
@@ -9095,6 +19835,10 @@ impl TypeChecker {
                         table,
                         limit - 1u32,
                     );
+                    // An operator an `impl` gives takes its operand by value.
+                    if (*op == UnOp::Neg || *op == UnOp::Not) && is_ghost && self.spec_depth == 0u32 {
+                        self.note_ghost_consume(ot, Option::None, expr.span);
+                    }
                     match op {
                         UnOp::Neg => {
                             if is_ghost {
@@ -9109,46 +19853,90 @@ impl TypeChecker {
                                     Option::None => ot,
                                 }
                             } else {
+                                let n = self.int_lit_sites.len();
+                                if n > 0usize && self.int_lit_sites[n - 1usize].expr.index() == operand.index() {
+                                    self.int_lit_sites[n - 1usize].negated = true;
+                                }
                                 ot
                             }
                         }
                         UnOp::Not => ot,
-                        UnOp::Deref => match self.arena.tys.get(self.normalize_proj(ot, 16u32)) {
-                            Option::Some(t) => match &t.kind {
-                                TyKind::Ref { inner, .. } | TyKind::RawPtr { inner, .. } => *inner,
-                                _ => self.fresh_ty_var_safe(),
-                            },
-                            Option::None => self.fresh_ty_var_safe(),
-                        },
+                        UnOp::Deref => {
+                            // `*x` through a `Deref`, written only where there is a `DerefMut`:
+                            // what `*` does not reach through has nothing to hide.
+                            let norm = self.normalize_proj(ot, 16u32);
+                            let mut is_ptr = false;
+                            let mut def: Option<DefId> = Option::None;
+                            let mut args: Vec<GenericArgTy> = Vec::new();
+                            let mut param = false;
+                            let mut path = 0u8;
+                            if let Option::Some(t) = self.arena.tys.get(self.resolve_ty(norm)) {
+                                match &t.kind {
+                                    TyKind::Ref { .. } | TyKind::RawPtr { .. } => is_ptr = true,
+                                    TyKind::Adt { def: d, args: xs } => {
+                                        def = Option::Some(*d);
+                                        for i in 0usize..xs.len() { args.push(clone_generic_arg(&xs[i], 16u32)); }
+                                    }
+                                    TyKind::Param { .. } => param = true,
+                                    TyKind::Infer(_) | TyKind::IntInfer { .. } | TyKind::Error | TyKind::AssocProj { .. } => path = PATH_UNKNOWN,
+                                    _ => {}
+                                }
+                            }
+                            if !is_ptr {
+                                if param {
+                                    path = self.path_step(norm, "DerefMut", ext_env, table);
+                                }
+                                if let Option::Some(d) = def {
+                                    if self.lookup_deref_target(d, ext_env).is_some() {
+                                        path = self.path_step(norm, "DerefMut", ext_env, table);
+                                    }
+                                }
+                                let _ = table.place_paths.insert(eid, path);
+                            }
+                            self.check_deref(ot, is_ghost, expr.span, ext_env, table)
+                        }
                         UnOp::Ref => self.alloc_ty(TyKind::Ref {
                             is_mut: false,
                             is_static: false,
                             fallback_lifetime: Option::None,
-                            inner: ot,
+                            inner: match inner_exp { Option::Some(h) => h, Option::None => ot },
                         }),
                         UnOp::RefMut => self.alloc_ty(TyKind::Ref {
                             is_mut: true,
                             is_static: false,
                             fallback_lifetime: Option::None,
-                            inner: ot,
+                            inner: match inner_exp { Option::Some(h) => h, Option::None => ot },
                         }),
                     }
                 }
-                ExprKind::Binary { op, lhs, rhs } => self.check_binary_expr(
-                    *op,
-                    *lhs,
-                    *rhs,
-                    is_ghost,
-                    enclosing,
-                    expr.span,
-                    ast,
-                    res_map,
-                    param_index_map,
-                    const_param_map,
-                    ext_env,
-                    table,
-                    limit - 1u32,
-                ),
+                ExprKind::Binary { op, lhs, rhs } => {
+                    let bt = self.check_binary_expr(
+                        *op,
+                        *lhs,
+                        *rhs,
+                        is_ghost,
+                        enclosing,
+                        expr.span,
+                        ast,
+                        res_map,
+                        param_index_map,
+                        const_param_map,
+                        ext_env,
+                        table,
+                        limit - 1u32,
+                    );
+                    // An operator an `impl` gives takes its operands by value.
+                    let by_value = match *op {
+                        BinOp::Mul | BinOp::Div | BinOp::Rem | BinOp::Add | BinOp::Sub
+                            | BinOp::Shl | BinOp::Shr | BinOp::BitAnd | BinOp::BitXor | BinOp::BitOr => true,
+                        _ => false,
+                    };
+                    if by_value && is_ghost && self.spec_depth == 0u32 {
+                        if let Option::Some(t) = table.expr_tys.get(lhs) { self.note_ghost_consume(*t, Option::None, expr.span); }
+                        if let Option::Some(t) = table.expr_tys.get(rhs) { self.note_ghost_consume(*t, Option::None, expr.span); }
+                    }
+                    bt
+                }
                 ExprKind::Cast { expr: inner, .. } => {
                     let from_ty = self.check_expr(
                         *inner,
@@ -9168,58 +19956,17 @@ impl TypeChecker {
                         Option::Some(Resolution::PrimTy(p)) => prim_ty_name_to_prim(*p),
                         _ => Option::None,
                     };
-                    match (self.prim_of(from_ty), to_prim) {
-                        (Option::Some(fp), Option::Some(tp)) => {
-                            match check_as_cast(fp, tp, is_ghost) {
-                                CastCheck::Lossless => {}
-                                CastCheck::GhostIntToNat => {
-                                    self.ghost_wf_notes.push(GhostWfNote {
-                                        expr: *inner,
-                                        is_nat_nonneg: true,
-                                        span: expr.span,
-                                    });
-                                }
-                                CastCheck::Refused(CastFixit::NarrowOrTruncate) => {
-                                    emit_type_diag(
-                                        "narrowing-cast",
-                                        DiagSeverity::Error,
-                                        "`as` only performs lossless casts",
-                                        Option::Some(expr.span),
-                                        Option::Some("use `T::narrow(x)` or `T::truncate(x)`"),
-                                    );
-                                }
-                                CastCheck::Refused(CastFixit::CastSigned) => {
-                                    emit_type_diag(
-                                        "sign-cast",
-                                        DiagSeverity::Error,
-                                        "`as` refuses same-width unsigned-to-signed casts",
-                                        Option::Some(expr.span),
-                                        Option::Some("use `x.cast_signed()`"),
-                                    );
-                                }
-                                CastCheck::Refused(CastFixit::CastUnsigned) => {
-                                    emit_type_diag(
-                                        "sign-cast",
-                                        DiagSeverity::Error,
-                                        "`as` refuses same-width signed-to-unsigned casts",
-                                        Option::Some(expr.span),
-                                        Option::Some("use `x.cast_unsigned()`"),
-                                    );
-                                }
-                                CastCheck::Refused(CastFixit::Incompatible) => {
-                                    emit_type_diag(
-                                        "invalid-cast",
-                                        DiagSeverity::Error,
-                                        "incompatible types in `as` cast",
-                                        Option::Some(expr.span),
-                                        Option::None,
-                                    );
-                                }
+                    match to_prim {
+                        Option::Some(tp) => {
+                            // An exec source type may only be inferred from a later use.
+                            if !is_ghost && self.prim_of(from_ty).is_none() && !self.is_ref(from_ty) {
+                                self.pending_casts.push(PendingCast { from_ty, to: tp, inner: *inner, span: expr.span });
+                            } else {
+                                self.check_cast(from_ty, tp, is_ghost, *inner, expr.span);
                             }
                             self.alloc_prim(tp)
                         }
-                        (_, Option::Some(tp)) => self.alloc_prim(tp),
-                        _ => self.fresh_ty_var_safe(),
+                        Option::None => self.fresh_ty_var_safe(),
                     }
                 }
                 ExprKind::Range { lo, hi, .. } => {
@@ -9266,14 +20013,13 @@ impl TypeChecker {
                     self.fresh_ty_var_safe()
                 }
                 ExprKind::Return(val) => {
-                    let ret_exp = if !enclosing.ret_is_open_infer {
-                        self.current_exec_ret_ty
-                    } else {
-                        Option::None
-                    };
+                    let ret_exp = self.current_exec_ret_ty;
+                    if enclosing.is_closure && enclosing.ret_is_open_infer {
+                        self.open_return = true;
+                    }
                     match val {
                         Option::Some(ve) => {
-                            let _ = self.check_expr(
+                            let vt = self.check_expr(
                                 *ve,
                                 ret_exp,
                                 is_ghost,
@@ -9287,17 +20033,57 @@ impl TypeChecker {
                                 table,
                                 limit - 1u32,
                             );
+                            if enclosing.is_closure && enclosing.ret_is_open_infer { self.open_returns.push(vt); }
                         }
-                        Option::None => {}
+                        Option::None => if let Option::Some(rt) = ret_exp {
+                            let u = self.alloc_unit();
+                            self.coerce_or_unify(u, rt, is_ghost, eid, expr.span);
+                        },
                     }
                     self.alloc_prim(PrimTy::Never)
                 }
-                ExprKind::Break { value: val, .. } | ExprKind::Resume(val) => {
+                ExprKind::Break { label, value: val } => {
+                    let target = self.leave_frame(eid, label.is_some(), res_map);
+                    if target.is_none() {
+                        emit_type_diag(
+                            "break-outside-loop",
+                            DiagSeverity::Error,
+                            "this `break` leaves no loop or labeled block here",
+                            Option::Some(expr.span),
+                            Option::None,
+                        );
+                    }
                     match val {
                         Option::Some(ve) => {
                             let _ = self.check_expr(
                                 *ve,
-                                Option::None,
+                                target,
+                                is_ghost,
+                                false,
+                                enclosing,
+                                ast,
+                                res_map,
+                                param_index_map,
+                                const_param_map,
+                                ext_env,
+                                table,
+                                limit - 1u32,
+                            );
+                        }
+                        Option::None => if let Option::Some(t) = target {
+                            let u = self.alloc_unit();
+                            self.coerce_or_unify(u, t, is_ghost, eid, expr.span);
+                        },
+                    }
+                    self.alloc_prim(PrimTy::Never)
+                }
+                ExprKind::Resume(val) => {
+                    match val {
+                        Option::Some(ve) => {
+                            let rt = self.resume_ty;
+                            let _ = self.check_expr(
+                                *ve,
+                                rt,
                                 is_ghost,
                                 false,
                                 enclosing,
@@ -9314,19 +20100,41 @@ impl TypeChecker {
                     }
                     self.alloc_prim(PrimTy::Never)
                 }
-                ExprKind::Continue { .. } => self.alloc_prim(PrimTy::Never),
+                ExprKind::Continue { label } => {
+                    let found = match label {
+                        Option::Some(_) => match res_map.label_targets.get(&eid) {
+                            Option::Some(l) => self.find_frame(Option::Some(*l), true).is_some(),
+                            Option::None => false,
+                        },
+                        Option::None => self.find_frame(Option::None, true).is_some(),
+                    };
+                    if !found {
+                        emit_type_diag(
+                            "break-outside-loop",
+                            DiagSeverity::Error,
+                            "this `continue` continues no loop here",
+                            Option::Some(expr.span),
+                            Option::None,
+                        );
+                    }
+                    self.alloc_prim(PrimTy::Never)
+                }
                 ExprKind::Closure { params, body, .. } => {
+                    let hint = replace(&mut self.closure_params, Option::None);
                     let mut p_tys: Vec<TyId> = Vec::with_capacity(params.len());
                     for i in 0usize..params.len() {
                         let pty = match params[i].ty {
                             Option::Some(tid) => {
-                                let t = self.lower_type(tid, ast, res_map, param_index_map, const_param_map, ext_env, limit - 1u32);
+                                let t = self.lower_type(tid, ast, res_map, param_index_map, const_param_map, ext_env, 64u32);
                                 if !is_ghost && !params[i].is_ghost {
                                     self.require_sized(t, params[i].span);
                                 }
                                 t
                             }
-                            Option::None => self.fresh_ty_var_safe(),
+                            Option::None => match &hint {
+                                Option::Some(h) => if h.len() == params.len() { h[i] } else { self.fresh_ty_var_safe() },
+                                Option::None => self.fresh_ty_var_safe(),
+                            },
                         };
                         self.check_pat(
                             params[i].pat,
@@ -9340,6 +20148,9 @@ impl TypeChecker {
                         );
                         p_tys.push(pty);
                     }
+                    if !is_ghost {
+                        let _ = self.closure_sigs.insert(eid.index(), copy_tys(&p_tys));
+                    }
                     let expected_closure_ret: Option<TyId> = match expected {
                         Option::Some(et) => match self.arena.tys.get(self.normalize_proj(et, 16u32)) {
                             Option::Some(t) => match &t.kind {
@@ -9351,6 +20162,11 @@ impl TypeChecker {
                         Option::None => Option::None,
                     };
                     let saved_ret_ty = self.current_exec_ret_ty;
+                    let saved_returns = replace(&mut self.open_returns, Vec::new());
+                    let mut value_ty = self.alloc_unit();
+                    self.closure_depth = self.closure_depth + 1u32;
+                    let saved_frames = replace(&mut self.break_frames, Vec::new());
+                    let saved_label = replace(&mut self.pending_label, Option::None);
                     let closure_ty = match body {
                         ClosureBody::TypedBlock { ret, row, clauses, body: bid } => {
                             let (exec_ret, has_ghost_parts) = self.lower_ret_type(
@@ -9389,6 +20205,7 @@ impl TypeChecker {
                                 Option::Some(r) => self.lower_row(r, res_map),
                                 Option::None => EffectRow::empty(),
                             };
+                            value_ty = exec_ret;
                             if is_ghost {
                                 self.alloc_ty(TyKind::GhostFn { params: p_tys, ret: exec_ret })
                             } else {
@@ -9413,7 +20230,13 @@ impl TypeChecker {
                                 ret_try_shape: try_shape,
                                 header_span: expr.span,
                             };
-                            self.current_exec_ret_ty = ret_exp;
+                            // The type `return` values and the body agree on, when not declared.
+                            let open_ret = match ret_exp {
+                                Option::Some(rt) => rt,
+                                Option::None => self.fresh_ty_var_safe(),
+                            };
+                            self.current_exec_ret_ty = Option::Some(open_ret);
+                            let saved_open = replace(&mut self.open_return, false);
                             let body_ty = self.check_expr(
                                 *be,
                                 ret_exp,
@@ -9428,11 +20251,14 @@ impl TypeChecker {
                                 table,
                                 limit - 1u32,
                             );
+                            value_ty = match ret_exp { Option::Some(rt) => rt, Option::None => body_ty };
+                            let returned = replace(&mut self.open_return, saved_open);
+                            if is_open && returned {
+                                let bsp = match ast.exprs.get(*be) { Option::Some(b) => b.span, Option::None => expr.span };
+                                self.coerce_or_unify(body_ty, open_ret, is_ghost, *be, bsp);
+                            }
                             if is_ghost {
-                                let g_ret = match ret_exp {
-                                    Option::Some(rt) => rt,
-                                    Option::None => body_ty,
-                                };
+                                let g_ret = if is_open && !returned { body_ty } else { open_ret };
                                 self.alloc_ty(TyKind::GhostFn { params: p_tys, ret: g_ret })
                             } else {
                                 self.alloc_ty(TyKind::Closure {
@@ -9496,6 +20322,14 @@ impl TypeChecker {
                         }
                     };
                     self.current_exec_ret_ty = saved_ret_ty;
+                    self.closure_depth = self.closure_depth - 1u32;
+                    let returned = replace(&mut self.open_returns, saved_returns);
+                    if !is_ghost {
+                        let weakest = self.weakest_ret(value_ty, &returned);
+                        let _ = self.closure_rets.insert(eid.index(), weakest);
+                    }
+                    self.break_frames = saved_frames;
+                    self.pending_label = saved_label;
                     closure_ty
                 }
                 ExprKind::Block(bid) => self.check_block(
@@ -9511,24 +20345,50 @@ impl TypeChecker {
                     table,
                     limit - 1u32,
                 ),
-                ExprKind::Labeled { body, .. } => self.check_expr(
-                    *body,
-                    expected,
-                    is_ghost,
-                    false,
-                    enclosing,
-                    ast,
-                    res_map,
-                    param_index_map,
-                    const_param_map,
-                    ext_env,
-                    table,
-                    limit - 1u32,
-                ),
+                ExprKind::Labeled { body, .. } => {
+                    let is_loop = match ast.exprs.get(*body) {
+                        Option::Some(b) => match &b.kind {
+                            ExprKind::Loop { .. } | ExprKind::While { .. } | ExprKind::For { .. } => true,
+                            _ => false,
+                        },
+                        Option::None => false,
+                    };
+                    let blk_ty = match expected {
+                        Option::Some(et) => et,
+                        Option::None => self.fresh_ty_var_safe(),
+                    };
+                    if is_loop {
+                        self.pending_label = Option::Some(eid);
+                    } else {
+                        self.break_frames.push(BreakFrame { label: Option::Some(eid), is_loop: false, ty: blk_ty, left: false });
+                    }
+                    let got = self.check_expr(
+                        *body,
+                        expected,
+                        is_ghost,
+                        false,
+                        enclosing,
+                        ast,
+                        res_map,
+                        param_index_map,
+                        const_param_map,
+                        ext_env,
+                        table,
+                        limit - 1u32,
+                    );
+                    if !is_loop && self.pop_frame() {
+                        if expected.is_none() {
+                            self.coerce_or_unify(got, blk_ty, is_ghost, *body, expr.span);
+                        }
+                        blk_ty
+                    } else {
+                        got
+                    }
+                }
                 ExprKind::If { cond, then_block, else_expr } => {
                     let bool_ty = self.alloc_prim(PrimTy::Bool);
                     let cond_exp = if is_ghost { Option::None } else { Option::Some(bool_ty) };
-                    let _ = self.check_expr(
+                    let ct = self.check_expr(
                         *cond,
                         cond_exp,
                         is_ghost,
@@ -9542,6 +20402,7 @@ impl TypeChecker {
                         table,
                         limit - 1u32,
                     );
+                    if is_ghost { self.note_condition(ct, *cond, ast); }
                     match else_expr {
                         Option::Some(ee) => {
                             let tt = self.check_block(
@@ -9791,8 +20652,14 @@ impl TypeChecker {
                     }
                 }
                 ExprKind::Loop { clauses, body } => {
+                    let label = replace(&mut self.pending_label, Option::None);
                     self.check_clauses(*clauses, enclosing, ast, res_map, param_index_map, const_param_map, ext_env, table, limit - 1u32);
                     let unit_ty = self.alloc_unit();
+                    let loop_ty = match expected {
+                        Option::Some(et) => et,
+                        Option::None => self.fresh_ty_var_safe(),
+                    };
+                    self.break_frames.push(BreakFrame { label, is_loop: true, ty: loop_ty, left: false });
                     let _ = self.check_block(
                         *body,
                         Option::Some(unit_ty),
@@ -9806,12 +20673,16 @@ impl TypeChecker {
                         table,
                         limit - 1u32,
                     );
-                    match expected {
-                        Option::Some(et) => et,
-                        Option::None => unit_ty,
+                    // With no `break`, the loop never ends.
+                    let left = self.pop_frame();
+                    if !left && is_ghost {
                     }
+                    if left || expected.is_some() { loop_ty } else { unit_ty }
                 }
                 ExprKind::While { cond, clauses, body } => {
+                    let label = replace(&mut self.pending_label, Option::None);
+                    let unit_ty = self.alloc_unit();
+                    self.break_frames.push(BreakFrame { label, is_loop: true, ty: unit_ty, left: false });
                     let bt = self.alloc_prim(PrimTy::Bool);
                     let _ = self.check_expr(
                         *cond,
@@ -9828,7 +20699,6 @@ impl TypeChecker {
                         limit - 1u32,
                     );
                     self.check_clauses(*clauses, enclosing, ast, res_map, param_index_map, const_param_map, ext_env, table, limit - 1u32);
-                    let unit_ty = self.alloc_unit();
                     let _ = self.check_block(
                         *body,
                         Option::Some(unit_ty),
@@ -9842,9 +20712,11 @@ impl TypeChecker {
                         table,
                         limit - 1u32,
                     );
+                    let _ = self.pop_frame();
                     unit_ty
                 }
                 ExprKind::For { pat, iter_expr, clauses, body, .. } => {
+                    let label = replace(&mut self.pending_label, Option::None);
                     let iter_ty = self.check_expr(
                         *iter_expr,
                         Option::None,
@@ -9859,53 +20731,33 @@ impl TypeChecker {
                         table,
                         limit - 1u32,
                     );
+                    // A `for` takes what it iterates.
+                    if is_ghost && self.spec_depth == 0u32 { self.note_ghost_consume(iter_ty, Option::None, expr.span); }
+                    if let Option::Some(vt) = self.std_vec_elem(iter_ty, ext_env) {
+                        let _ = table.vec_for_iters.insert(*iter_expr, vt);
+                    }
                     let elem_ty = match self.range_elem_tys.get(iter_expr) {
                         Option::Some(et) => *et,
-                        Option::None => {
-                            let r_iter = self.resolve_ty(iter_ty);
-                            let mut inferred_opt: Option<TyId> = Option::None;
-                            if let Option::Some(node) = self.arena.tys.get(r_iter) {
-                                match &node.kind {
-                                    TyKind::Array { elem, .. } | TyKind::Slice(elem) => {
-                                        inferred_opt = Option::Some(*elem);
-                                    }
-                                    TyKind::Ref { is_mut, inner, .. } => {
-                                        let r_in = self.resolve_ty(*inner);
-                                        if let Option::Some(inode) = self.arena.tys.get(r_in) {
-                                            match &inode.kind {
-                                                TyKind::Array { elem, .. } | TyKind::Slice(elem) => {
-                                                    let el = *elem;
-                                                    let im = *is_mut;
-                                                    inferred_opt = Option::Some(self.arena.alloc(TyKind::Ref {
-                                                        is_mut: im,
-                                                        inner: el,
-                                                        loan: LoanVarId::from_raw(0u32),
-                                                    }));
-                                                }
-                                                _ => {}
-                                            }
-                                        }
-                                    }
-                                    TyKind::Adt { args, .. } => {
-                                        for ai in 0usize..args.len() {
-                                            if let GenericArgTy::Type(t0) = &args[ai] {
-                                                inferred_opt = Option::Some(*t0);
-                                                break;
-                                            }
-                                        }
-                                    }
-                                    _ => {}
+                        Option::None => match self.for_item(iter_ty, ext_env, table, 16u32) {
+                            Option::Some(item) => item,
+                            Option::None => {
+                                let at = match ast.exprs.get(*iter_expr) {
+                                    Option::Some(e) => Option::Some(e.span),
+                                    Option::None => Option::None,
+                                };
+                                // A file checked alone does not load `lang`'s `Iterator`; the check
+                                // over the libraries reports it.
+                                if self.libs_loaded(ext_env) {
+                                    emit_type_diag("for-item-unknown", DiagSeverity::Error, "what `for` takes from this is not known; iterate something whose `Iterator` or `IntoIter` impl gives its `Item`", at, Option::None);
                                 }
+                                self.alloc_ty(TyKind::Error)
                             }
-                            match inferred_opt {
-                                Option::Some(et) => et,
-                                Option::None => self.fresh_ty_var_safe(),
-                            }
-                        }
+                        },
                     };
                     self.check_pat(*pat, elem_ty, is_ghost, ast, res_map, ext_env, table, limit - 1u32);
                     self.check_clauses(*clauses, enclosing, ast, res_map, param_index_map, const_param_map, ext_env, table, limit - 1u32);
                     let unit_ty = self.alloc_unit();
+                    self.break_frames.push(BreakFrame { label, is_loop: true, ty: unit_ty, left: false });
                     let _ = self.check_block(
                         *body,
                         Option::Some(unit_ty),
@@ -9919,6 +20771,7 @@ impl TypeChecker {
                         table,
                         limit - 1u32,
                     );
+                    let _ = self.pop_frame();
                     unit_ty
                 }
                 ExprKind::Handle { scrutinee, invariants, arms } => {
@@ -9940,9 +20793,11 @@ impl TypeChecker {
                     for i in 0u32..arms.len() {
                         match ast.handler_arms.get(arms.at(i)) {
                             Option::Some(arm) => {
+                                let mut op_ret: Option<TyId> = Option::None;
+                                let ptys = self.arm_param_tys(arm.op_path.span, arm.params.len(), res_map, ext_env, table, &mut op_ret);
+                                let saved_resume = replace(&mut self.resume_ty, op_ret);
                                 for p in 0usize..arm.params.len() {
-                                    let pty = self.fresh_ty_var_safe();
-                                    self.check_pat(arm.params[p], pty, is_ghost, ast, res_map, ext_env, table, limit - 1u32);
+                                    self.check_pat(arm.params[p], ptys[p], is_ghost, ast, res_map, ext_env, table, limit - 1u32);
                                 }
                                 match &arm.body {
                                     ArmBody::Expr(be) => {
@@ -9992,6 +20847,7 @@ impl TypeChecker {
                                         );
                                     }
                                 }
+                                self.resume_ty = saved_resume;
                             }
                             Option::None => {}
                         }
@@ -10025,7 +20881,7 @@ impl TypeChecker {
                             }
                             QuantBinder::Typed { pat, ty, .. } => {
                                 all_bounded = false;
-                                let bt = self.lower_type(*ty, ast, res_map, param_index_map, const_param_map, ext_env, limit - 1u32);
+                                let bt = self.lower_type(*ty, ast, res_map, param_index_map, const_param_map, ext_env, 64u32);
                                 self.check_pat(*pat, bt, true, ast, res_map, ext_env, table, limit - 1u32);
                             }
                         }
@@ -10054,6 +20910,7 @@ impl TypeChecker {
                         table,
                         limit - 1u32,
                     );
+                    self.conditions.push((body_ty, expr.span));
                     if all_bounded && self.prim_of(body_ty) != Option::Some(PrimTy::Prop) {
                         self.alloc_prim(PrimTy::Bool)
                     } else {
@@ -10196,10 +21053,11 @@ impl TypeChecker {
         if limit == 0u32 {
             return;
         }
+        self.spec_depth = self.spec_depth.wrapping_add(1u32);
         for i in 0u32..clauses.len() {
             match ast.clauses.get(clauses.at(i)) {
                 Option::Some(cl) => {
-                    let _ = self.check_expr(
+                    let t = self.check_expr(
                         cl.expr,
                         Option::None,
                         true,
@@ -10213,9 +21071,148 @@ impl TypeChecker {
                         table,
                         limit - 1u32,
                     );
+                    if cl.kind != ClauseKind::Decreases { self.note_condition(t, cl.expr, ast); }
                 }
                 Option::None => {}
             }
+        }
+        self.spec_depth = self.spec_depth.wrapping_sub(1u32);
+    }
+
+    fn note_condition(&mut self, ty: TyId, expr: ExprId, ast: &AstArena) with Alloc {
+        if let Option::Some(e) = ast.exprs.get(expr) { self.conditions.push((ty, e.span)); }
+    }
+
+    /// A condition of another type has no meaning as one: the proofs would read it as something
+    /// else.
+    fn check_conditions(&mut self, ext_env: &WorkspaceTypeEnv) with Diag + Alloc {
+        let conds = replace(&mut self.conditions, Vec::new());
+        for i in 0usize..conds.len() {
+            let t = self.peel_refs(self.normalize_proj(conds[i].0, 16u32));
+            let fits = match self.arena.tys.get(t) {
+                Option::Some(tk) => match &tk.kind {
+                    TyKind::Prim(PrimTy::Bool | PrimTy::Prop | PrimTy::Never) | TyKind::Proof { .. }
+                    | TyKind::Infer(_) | TyKind::Error => true,
+                    _ => false,
+                },
+                Option::None => true,
+            };
+            if !fits {
+                let mut msg = String::from_str("a condition must be a `bool` or a `Prop`, not ");
+                let desc = self.quoted_ty(t, ext_env);
+                msg.push_str(desc.as_str());
+                emit_type_diag("type-mismatch", DiagSeverity::Error, msg.as_str(), Option::Some(conds[i].1), Option::None);
+            }
+        }
+    }
+
+    fn note_ghost_value(&mut self, found: TyId, want: TyId, expr: ExprId, ast: &AstArena) with Alloc {
+        if let Option::Some(e) = ast.exprs.get(expr) { self.ghost_values.push((found, want, e.span)); }
+    }
+
+    fn check_ghost_values(&mut self, ext_env: &WorkspaceTypeEnv) with Diag + Alloc {
+        let values = replace(&mut self.ghost_values, Vec::new());
+        for i in 0usize..values.len() {
+            let (found, want, span) = values[i];
+            if self.ghost_fits(found, want, ext_env, 32u32) { continue; }
+            let mut msg = String::from_str("expected ");
+            let exp = self.quoted_ty(self.normalize_proj(want, 16u32), ext_env);
+            msg.push_str(exp.as_str());
+            msg.push_str(", found ");
+            let got = self.quoted_ty(self.normalize_proj(found, 16u32), ext_env);
+            msg.push_str(got.as_str());
+            emit_type_diag("type-mismatch", DiagSeverity::Error, msg.as_str(), Option::Some(span), Option::None);
+        }
+    }
+
+    /// Whether a ghost value of type `found` may be given where `want` is declared. Integers of
+    /// any width fit (the proofs bound them), as do references of the value; a type not known
+    /// here (a parameter, a projection, a closure) is left to the proofs too, and so is any value
+    /// for a function: a function item named there is typed as its result.
+    fn ghost_fits(&self, found: TyId, want: TyId, ext_env: &WorkspaceTypeEnv, fuel: u32) -> bool
+        with Alloc
+        decreases fuel
+    {
+        if fuel == 0u32 { return true; }
+        let f = self.peel_refs(self.normalize_proj(found, 16u32));
+        let w = self.peel_refs(self.normalize_proj(want, 16u32));
+        if f == w { return true; }
+        let Option::Some(ft) = self.arena.tys.get(f) else { return true; };
+        let Option::Some(wt) = self.arena.tys.get(w) else { return true; };
+        let found_open = match &ft.kind {
+            TyKind::Infer(_) | TyKind::Error | TyKind::Param { .. } | TyKind::AssocProj { .. }
+            | TyKind::ImplTrait { .. } | TyKind::Proof { .. } | TyKind::Closure { .. }
+            | TyKind::Prim(PrimTy::Never) => true,
+            _ => false,
+        };
+        let want_open = match &wt.kind {
+            TyKind::Infer(_) | TyKind::Error | TyKind::Param { .. } | TyKind::AssocProj { .. }
+            | TyKind::ImplTrait { .. } | TyKind::Proof { .. } | TyKind::GhostFn { .. } => true,
+            _ => false,
+        };
+        if found_open || want_open { return true; }
+        let found_int = match &ft.kind {
+            TyKind::IntInfer { .. } | TyKind::Prim(PrimTy::Int(_) | PrimTy::Nat | PrimTy::GhostInt) => true,
+            _ => false,
+        };
+        let want_int = match &wt.kind {
+            TyKind::IntInfer { .. } | TyKind::Prim(PrimTy::Int(_) | PrimTy::Nat | PrimTy::GhostInt) => true,
+            _ => false,
+        };
+        if found_int || want_int { return found_int && want_int; }
+        match &ft.kind {
+            TyKind::Prim(a) => match &wt.kind {
+                TyKind::Prim(b) => {
+                    let a_truth = *a == PrimTy::Bool || *a == PrimTy::Prop;
+                    let b_truth = *b == PrimTy::Bool || *b == PrimTy::Prop;
+                    *a == *b || (a_truth && b_truth)
+                }
+                _ => false,
+            },
+            TyKind::Adt { def: fd, args: fa } => match &wt.kind {
+                TyKind::Adt { def: wd, args: wa } => {
+                    if !self.same_named_def(*fd, *wd, ext_env) { return false; }
+                    for i in 0usize..fa.len() {
+                        if i >= wa.len() { break; }
+                        let GenericArgTy::Type(x) = &fa[i] else { continue; };
+                        let GenericArgTy::Type(y) = &wa[i] else { continue; };
+                        if !self.ghost_fits(*x, *y, ext_env, fuel - 1u32) { return false; }
+                    }
+                    true
+                }
+                // `[T]` denotes `Seq<T>` in ghost positions.
+                TyKind::Slice(y) | TyKind::Array { elem: y, .. } => {
+                    if !self.is_lang_def("seq", *fd, ext_env) || fa.len() == 0usize { return false; }
+                    let GenericArgTy::Type(x) = &fa[0usize] else { return true; };
+                    self.ghost_fits(*x, *y, ext_env, fuel - 1u32)
+                }
+                _ => false,
+            },
+            TyKind::Slice(x) | TyKind::Array { elem: x, .. } => match &wt.kind {
+                TyKind::Slice(y) | TyKind::Array { elem: y, .. } => self.ghost_fits(*x, *y, ext_env, fuel - 1u32),
+                TyKind::Adt { def: wd, args: wa } => {
+                    if !self.is_lang_def("seq", *wd, ext_env) || wa.len() == 0usize { return false; }
+                    let GenericArgTy::Type(y) = &wa[0usize] else { return true; };
+                    self.ghost_fits(*x, *y, ext_env, fuel - 1u32)
+                }
+                _ => false,
+            },
+            TyKind::Tuple(xs) => match &wt.kind {
+                TyKind::Tuple(ys) => {
+                    if xs.len() != ys.len() { return false; }
+                    for i in 0usize..xs.len() {
+                        if !self.ghost_fits(xs[i], ys[i], ext_env, fuel - 1u32) { return false; }
+                    }
+                    true
+                }
+                _ => false,
+            },
+            TyKind::GhostFn { .. } => false,
+            TyKind::RawPtr { inner: x, .. } => match &wt.kind {
+                TyKind::RawPtr { inner: y, .. } => self.ghost_fits(*x, *y, ext_env, fuel - 1u32),
+                _ => false,
+            },
+            _ => true,
         }
     }
 
@@ -10236,14 +21233,14 @@ impl TypeChecker {
         }
         match ret {
             RetTypeAst::Unnamed(tid) => {
-                let t = self.lower_type(*tid, ast, res_map, param_index_map, const_param_map, ext_env, limit - 1u32);
+                let t = self.lower_type(*tid, ast, res_map, param_index_map, const_param_map, ext_env, 64u32);
                 (t, false)
             }
             RetTypeAst::Named(parts, _) => {
                 let mut exec_parts: Vec<TyId> = Vec::new();
                 let mut has_ghost = false;
                 for i in 0usize..parts.len() {
-                    let pt = self.lower_type(parts[i].ty, ast, res_map, param_index_map, const_param_map, ext_env, limit - 1u32);
+                    let pt = self.lower_type(parts[i].ty, ast, res_map, param_index_map, const_param_map, ext_env, 64u32);
                     if parts[i].is_ghost {
                         has_ghost = true;
                     } else {
@@ -10313,6 +21310,17 @@ impl TypeChecker {
         }
     }
 
+    /// Whether `bounds` relax `Discard`.
+    fn relaxes_discard(bounds: &[BoundAst]) -> bool {
+        let mut implicit = ImplicitBounds::TYPE_PARAM;
+        for i in 0usize..bounds.len() {
+            if let BoundAst::Relaxed(tp, _) = &bounds[i] {
+                TypeChecker::apply_relaxed_bound(&mut implicit, tp);
+            }
+        }
+        !implicit.discard
+    }
+
     fn collect_generic_param_kinds(generics: &[GenericParamAst]) -> Option<Vec<u8>> with Alloc {
         let mut has_non_type = false;
         for i in 0usize..generics.len() {
@@ -10354,10 +21362,18 @@ impl TypeChecker {
         res_map: &ResolveMap,
         ext_env: &WorkspaceTypeEnv,
     ) -> (HashMap<DefId, u32>, HashMap<DefId, u32>) with Alloc {
+        self.settle_projs();
         self.param_bounds = HashMap::new();
         self.param_assoc_eq_bounds = HashMap::new();
         self.current_param_trait_names = HashMap::new();
+        self.caller_bounds = Vec::new();
+        self.caller_wheres = Vec::new();
+        for i in 0usize..self.outer_wheres.len() {
+            self.caller_wheres.push((self.outer_wheres[i].0, self.outer_wheres[i].1.clone()));
+        }
         self.const_param_tys = HashMap::new();
+        self.generic_names = Vec::new();
+        self.bound_args = copy_bargs(&self.outer_bound_args);
         let mut param_map: HashMap<DefId, u32> = HashMap::new();
         let mut param_name_map: HashMap<String, u32> = HashMap::new();
         let mut const_map: HashMap<DefId, u32> = HashMap::new();
@@ -10370,31 +21386,27 @@ impl TypeChecker {
                         let mut implicit = ImplicitBounds::TYPE_PARAM;
                         let mut p_tnames: Vec<String> = Vec::new();
                         for j in 0usize..bounds.len() {
-                            match &bounds[j] {
-                                BoundAst::Relaxed(tp, _) => {
-                                    TypeChecker::apply_relaxed_bound(&mut implicit, tp);
-                                }
-                                BoundAst::Trait { path, .. } => {
-                                    if path.segs.len() > 0usize {
-                                        if let PathSegKind::Ident(bsp) = path.segs[path.segs.len() - 1usize].kind {
-                                            let tn = self.span_ident(bsp);
-                                            if !tn.is_empty() {
-                                                p_tnames.push(tn);
-                                            }
-                                        }
-                                    }
-                                }
-                                _ => {}
+                            if let BoundAst::Relaxed(tp, _) = &bounds[j] {
+                                TypeChecker::apply_relaxed_bound(&mut implicit, tp);
+                            }
+                            let n = self.bound_trait_name(&bounds[j], res_map, ext_env);
+                            if !n.is_empty() {
+                                p_tnames.push(n.clone());
+                                self.caller_bounds.push((type_idx, n));
                             }
                         }
                         if p_tnames.len() > 0usize {
                             let _ = self.current_param_trait_names.insert(type_idx, p_tnames);
+                        }
+                        if !implicit.discard {
+                            self.caller_bounds.push((type_idx, String::from_str("?Discard")));
                         }
                         let _ = self.param_bounds.insert(type_idx, implicit);
                         if let Option::Some(did) = self.span_to_def.get(&(span.file.index(), span.lo, span.hi)) {
                             let _ = param_map.insert(*did, type_idx);
                         }
                         let pname = self.span_ident(*name);
+                        self.generic_names.push(pname.clone());
                         if !pname.is_empty() {
                             let _ = param_name_map.insert(pname, type_idx);
                         }
@@ -10419,31 +21431,27 @@ impl TypeChecker {
                     let mut implicit = ImplicitBounds::TYPE_PARAM;
                     let mut p_tnames: Vec<String> = Vec::new();
                     for j in 0usize..bounds.len() {
-                        match &bounds[j] {
-                            BoundAst::Relaxed(tp, _) => {
-                                TypeChecker::apply_relaxed_bound(&mut implicit, tp);
-                            }
-                            BoundAst::Trait { path, .. } => {
-                                if path.segs.len() > 0usize {
-                                    if let PathSegKind::Ident(bsp) = path.segs[path.segs.len() - 1usize].kind {
-                                        let tn = self.span_ident(bsp);
-                                        if !tn.is_empty() {
-                                            p_tnames.push(tn);
-                                        }
-                                    }
-                                }
-                            }
-                            _ => {}
+                        if let BoundAst::Relaxed(tp, _) = &bounds[j] {
+                            TypeChecker::apply_relaxed_bound(&mut implicit, tp);
+                        }
+                        let n = self.bound_trait_name(&bounds[j], res_map, ext_env);
+                        if !n.is_empty() {
+                            p_tnames.push(n.clone());
+                            self.caller_bounds.push((type_idx, n));
                         }
                     }
                     if p_tnames.len() > 0usize {
                         let _ = self.current_param_trait_names.insert(type_idx, p_tnames);
+                    }
+                    if !implicit.discard {
+                        self.caller_bounds.push((type_idx, String::from_str("?Discard")));
                     }
                     let _ = self.param_bounds.insert(type_idx, implicit);
                     if let Option::Some(did) = self.span_to_def.get(&(span.file.index(), span.lo, span.hi)) {
                         let _ = param_map.insert(*did, type_idx);
                     }
                     let pname = self.span_ident(*name);
+                    self.generic_names.push(pname.clone());
                     if !pname.is_empty() {
                         let _ = param_name_map.insert(pname, type_idx);
                     }
@@ -10496,7 +21504,505 @@ impl TypeChecker {
                 b_idx = b_idx.wrapping_add(1u32);
             }
         }
+        let outer = match parent_generics {
+            Option::Some(pgs) => pgs.len(),
+            Option::None => 0usize,
+        };
+        let mut a_idx = 0u32;
+        for i in 0usize..outer + generics.len() {
+            let g = match parent_generics {
+                Option::Some(pgs) => if i < outer { &pgs[i] } else { &generics[i - outer] },
+                Option::None => &generics[i],
+            };
+            if let GenericParamAst::Type { bounds, span, .. } = g {
+                let subject = self.alloc_ty(TyKind::Param { index: a_idx, span: *span });
+                self.note_bound_args(subject, bounds.as_slice(), ast, res_map, &param_map, &param_name_map, &const_map, ext_env);
+                a_idx = a_idx.wrapping_add(1u32);
+            }
+        }
         (param_map, const_map)
+    }
+
+    /// Records the type arguments `bounds` write on `subject`, so that a method reached through
+    /// one takes its trait's parameters from them.
+    fn note_bound_args(&mut self, subject: TyId, bounds: &[BoundAst], ast: &AstArena, res_map: &ResolveMap,
+        pmap: &HashMap<DefId, u32>, names: &HashMap<String, u32>, cmap: &HashMap<DefId, u32>, ext_env: &WorkspaceTypeEnv) with Alloc {
+        for bi in 0usize..bounds.len() {
+            let BoundAst::Trait { path, .. } = &bounds[bi] else { continue; };
+            if path.segs.len() == 0usize { continue; }
+            let args = self.path_type_args(path, ast, res_map, pmap, names, cmap, ext_env);
+            let name = self.bound_trait_name(&bounds[bi], res_map, ext_env);
+            if let Option::Some(args) = args {
+                if !name.is_empty() {
+                    self.bound_args.push((subject, name, args));
+                }
+            }
+        }
+    }
+
+    /// The arguments `bounds` write on `subject`, leaving `bound_args` empty.
+    fn bound_args_of(&mut self, subject: TyId, bounds: &[BoundAst], ast: &AstArena, res_map: &ResolveMap,
+        pmap: &HashMap<DefId, u32>, cmap: &HashMap<DefId, u32>, ext_env: &WorkspaceTypeEnv) -> Vec<(TyId, String, Vec<TyId>)> with Alloc {
+        let names = self.generic_name_map();
+        self.bound_args = Vec::new();
+        self.note_bound_args(subject, bounds, ast, res_map, pmap, &names, cmap, ext_env);
+        replace(&mut self.bound_args, Vec::new())
+    }
+
+    /// The type arguments the last segment of `path` writes; `None` where one is not a type (an
+    /// effect or a constant), which bounds are not matched by.
+    fn path_type_args(&mut self, path: &TypePathAst, ast: &AstArena, res_map: &ResolveMap, pmap: &HashMap<DefId, u32>,
+        names: &HashMap<String, u32>, cmap: &HashMap<DefId, u32>, ext_env: &WorkspaceTypeEnv) -> Option<Vec<TyId>> with Alloc {
+        let mut args: Vec<TyId> = Vec::new();
+        if path.segs.len() == 0usize { return Option::Some(args); }
+        let none: Vec<GenericArgAst> = Vec::new();
+        let gargs = match &path.segs[path.segs.len() - 1usize].args {
+            Option::Some(g) => g,
+            Option::None => &none,
+        };
+        for gi in 0usize..gargs.len() {
+            match &gargs[gi] {
+                GenericArgAst::TypeOrRow(its, _) => {
+                    if its.len() != 1usize || self.is_effect_or_const_arg(its[0usize], ast, res_map, ext_env) {
+                        return Option::None;
+                    }
+                    let t = match self.lower_bound_assoc_ty(its[0usize], ast, res_map, pmap, names, cmap, ext_env, 16u32) {
+                        Option::Some(t) => t,
+                        Option::None => self.lower_type(its[0usize], ast, res_map, pmap, cmap, ext_env, 16u32),
+                    };
+                    args.push(t);
+                }
+                GenericArgAst::Const(_) => return Option::None,
+                GenericArgAst::Assoc { .. } | GenericArgAst::Label(_) => {}
+            }
+        }
+        Option::Some(args)
+    }
+
+    /// The names of the type parameters in scope, by index.
+    fn generic_name_map(&self) -> HashMap<String, u32> with Alloc {
+        let mut names: HashMap<String, u32> = HashMap::new();
+        for i in 0usize..self.generic_names.len() {
+            let _ = names.insert(self.generic_names[i].clone(), u32::truncate(i));
+        }
+        names
+    }
+
+    /// Keeps `entries`, bounds with the trait arguments they write, under `key`.
+    fn put_bargs(&mut self, key: DefId, prefix: &str, entries: &Vec<(TyId, String, Vec<TyId>)>, table: &mut TypeTable) with Alloc {
+        for i in 0usize..entries.len() {
+            let mut note = self.empty_note(key);
+            note.param_tys.push(entries[i].0);
+            for k in 0usize..entries[i].2.len() { note.param_tys.push(entries[i].2[k]); }
+            note.effect_row.push_unique(EffectAtom::Written(entries[i].1.clone()));
+            TypeChecker::put_trait_note(key, TypeChecker::slot_key(prefix, i), note, table);
+        }
+    }
+
+    /// What `put_bargs` kept, with its types in this arena.
+    fn get_bargs(&mut self, key: DefId, prefix: &str, ext_env: &WorkspaceTypeEnv, table: &TypeTable) -> Vec<(TyId, String, Vec<TyId>)> with Alloc {
+        let mut out: Vec<(TyId, String, Vec<TyId>)> = Vec::new();
+        for slot in 0usize..4096usize {
+            let k = (key, TypeChecker::slot_key(prefix, slot));
+            let (note, foreign) = match table.trait_methods.get(&k) {
+                Option::Some(n) => (n, false),
+                Option::None => match ext_env.trait_methods.get(&k) {
+                    Option::Some(n) => (n, true),
+                    Option::None => break,
+                },
+            };
+            if note.param_tys.len() == 0usize || note.effect_row.atoms.len() == 0usize { continue; }
+            let EffectAtom::Written(name) = &note.effect_row.atoms[0usize] else { continue; };
+            let name = name.clone();
+            let mut tys = copy_tys(&note.param_tys);
+            if foreign {
+                for i in 0usize..tys.len() { tys[i] = self.import_ext_ty(tys[i], ext_env); }
+            }
+            let mut args: Vec<TyId> = Vec::new();
+            for i in 1usize..tys.len() { args.push(tys[i]); }
+            out.push((tys[0usize], name, args));
+        }
+        out
+    }
+
+    fn slot_key(prefix: &str, slot: usize) -> String with Alloc {
+        let mut k = String::from_str(prefix);
+        if slot > 0usize {
+            k.push(' ');
+            TypeChecker::push_count(&mut k, slot);
+        }
+        k
+    }
+
+    /// The parameter defaults of the trait `ident`: each default, and whether there is one.
+    fn trait_defaults(&mut self, ident: &str, ext_env: &WorkspaceTypeEnv, table: &TypeTable) -> (Vec<TyId>, Vec<bool>) with Alloc {
+        let mut k = String::from_str("#tdefaults ");
+        k.push_str(ident);
+        match self.trait_sig(TypeChecker::blanket_key(), k.as_str(), ext_env, table) {
+            Option::Some(s) => {
+                let mut has: Vec<bool> = Vec::new();
+                for i in 0usize..s.param_is_ghost.len() { has.push(s.param_is_ghost[i]); }
+                (copy_tys(&s.param_tys), has)
+            }
+            Option::None => (Vec::new(), Vec::new()),
+        }
+    }
+
+    /// The arguments `written` give the trait `ident`, its defaults filling the rest with `Self`
+    /// as `self_ty`; `Error` where they cannot be told.
+    fn filled_args(&mut self, written: &Vec<TyId>, ident: &str, self_ty: TyId, ext_env: &WorkspaceTypeEnv, table: &TypeTable) -> Vec<TyId> with Alloc {
+        let (defaults, has) = self.trait_defaults(ident, ext_env, table);
+        let mut n = written.len();
+        if defaults.len() > n { n = defaults.len(); }
+        let mut out: Vec<TyId> = Vec::with_capacity(n);
+        for k in 0usize..n {
+            let t = if k < written.len() {
+                written[k]
+            } else if k < has.len() && has[k] {
+                let d = self.subst_self_only(defaults[k], self_ty, 32u32);
+                let mut prev: Vec<GenericArgTy> = Vec::new();
+                for j in 0usize..out.len() { prev.push(GenericArgTy::Type(out[j])); }
+                self.subst_ty(d, prev.as_slice())
+            } else {
+                self.alloc_ty(TyKind::Error)
+            };
+            out.push(t);
+        }
+        out
+    }
+
+    /// Whether the trait arguments `have` of an `impl` or bound for `have_self`, whose
+    /// parameters `binds` binds unless `exact`, take in `want`, those asked of `want_self`.
+    fn args_agree(&mut self, have: &Vec<TyId>, have_self: TyId, want: &Vec<TyId>, want_self: TyId, ident: &str, exact: bool,
+        binds: &mut HashMap<u32, TyId>, ext_env: &WorkspaceTypeEnv, table: &TypeTable) -> bool with Alloc {
+        let hs = self.filled_args(have, ident, have_self, ext_env, table);
+        let ws = self.filled_args(want, ident, want_self, ext_env, table);
+        for k in 0usize..hs.len() {
+            if k >= ws.len() { break; }
+            let h = self.arena.tys.get(self.resolve_ty(hs[k]));
+            if let Option::Some(x) = h {
+                if let TyKind::Error = &x.kind { continue; }
+            }
+            let w = self.normalize_proj(ws[k], 16u32);
+            if let Option::Some(x) = self.arena.tys.get(w) {
+                if let TyKind::Error | TyKind::Infer(_) = &x.kind { continue; }
+            }
+            if !self.impl_takes(hs[k], w, exact, binds, ext_env, 32u32) { return false; }
+        }
+        true
+    }
+
+    /// The arguments the trait `ident` gives its supertrait `sup` for `self_ty` whose own are
+    /// `args`; `None` where its declaration's are not known.
+    fn super_args(&mut self, ident: &str, sup: &str, args: &Vec<TyId>, self_ty: TyId, ext_env: &WorkspaceTypeEnv, table: &TypeTable) -> Option<Vec<Vec<TyId>>> with Alloc {
+        let mut prefix = String::from_str("#superargs ");
+        prefix.push_str(ident);
+        let entries = self.get_bargs(TypeChecker::blanket_key(), prefix.as_str(), ext_env, table);
+        let filled = self.filled_args(args, ident, self_ty, ext_env, table);
+        let mut out: Vec<Vec<TyId>> = Vec::new();
+        for i in 0usize..entries.len() {
+            if entries[i].1.as_str() != sup { continue; }
+            let mut one: Vec<TyId> = Vec::new();
+            for k in 0usize..entries[i].2.len() { one.push(self.instantiate_trait_ty(entries[i].2[k], &filled, self_ty)); }
+            out.push(one);
+        }
+        if out.len() == 0usize { return Option::None; }
+        Option::Some(out)
+    }
+
+    /// The type an `impl`'s own associated types `own` give `ty`, where `ty` is one of them of
+    /// `Self` (`Self::Item`), perhaps behind references.
+    fn own_binding(&mut self, ty: TyId, own: &Vec<(String, TyId)>) -> Option<TyId> with Alloc {
+        let Option::Some(x) = self.arena.tys.get(ty) else { return Option::None; };
+        match &x.kind {
+            TyKind::AssocProj { self_ty, assoc_def, .. } => {
+                let Option::Some(s) = self.arena.tys.get(*self_ty) else { return Option::None; };
+                let TyKind::Param { index, .. } = &s.kind else { return Option::None; };
+                if *index != u32::MAX { return Option::None; }
+                let name = match self.assoc_def_names.get(assoc_def) {
+                    Option::Some(n) => n,
+                    Option::None => match self.def_names.get(assoc_def) { Option::Some(n) => n, Option::None => return Option::None },
+                };
+                for i in 0usize..own.len() {
+                    if own[i].0.as_str() == name.as_str() { return Option::Some(own[i].1); }
+                }
+                Option::None
+            }
+            _ => Option::None,
+        }
+    }
+
+    /// Notes what the trait's bounds on its associated type `name` say their own associated types
+    /// are (`type Item: Give<Out = u64>`), of the type `bound_ty` this `impl` gives it.
+    fn push_bound_assoc_eqs(&mut self, trait_name: &str, name: &str, declared: &Vec<String>, bound_ty: TyId,
+        filled: &Option<Vec<TyId>>, own: &Vec<(String, TyId)>, self_ty: TyId, span: Span, ext_env: &WorkspaceTypeEnv, table: &TypeTable) with Alloc {
+        let tkey = (String::from_str(trait_name), String::from_str(name));
+        let ad = match self.trait_name_assoc.get(&tkey) {
+            Option::Some(d) => Option::Some(*d),
+            Option::None => match ext_env.trait_name_assoc.get(&tkey) {
+                Option::Some(d) => Option::Some(*d),
+                Option::None => Option::None,
+            },
+        };
+        let Option::Some(ad) = ad else { return; };
+        let cad = ext_env.canonical_def(ad);
+        let mut eqs: Vec<(String, TyId)> = Vec::new();
+        self.assoc_ty_bound_eq.for_each(|k, v| {
+            if k.0 == ad || ext_env.canonical_def(k.0) == cad { eqs.push((k.1.clone(), *v)); }
+        });
+        if eqs.len() == 0usize { return; }
+        // The bounds' traits and their supertraits, one of which declares each type named.
+        let mut traits: Vec<String> = Vec::new();
+        for i in 0usize..declared.len() { traits.push(declared[i].clone()); }
+        for w in 0usize..64usize {
+            if w >= traits.len() { break; }
+            let supers = self.direct_supers(traits[w].as_str(), ext_env, table);
+            for s in 0usize..supers.len() {
+                let mut seen = false;
+                for q in 0usize..traits.len() { if traits[q].as_str() == supers[s].as_str() { seen = true; } }
+                if !seen { traits.push(supers[s].clone()); }
+            }
+        }
+        let mut args: Vec<TyId> = Vec::new();
+        if let Option::Some(a) = filled {
+            for i in 0usize..a.len() { args.push(a[i]); }
+        }
+        for e in 0usize..eqs.len() {
+            let mut of: Option<DefId> = Option::None;
+            for t in 0usize..traits.len() {
+                let key = (traits[t].clone(), eqs[e].0.clone());
+                if let Option::Some(d) = self.trait_name_assoc.get(&key) {
+                    of = Option::Some(*d);
+                } else if let Option::Some(d) = ext_env.trait_name_assoc.get(&key) {
+                    of = Option::Some(*d);
+                }
+                if of.is_some() { break; }
+            }
+            let Option::Some(of) = of else { continue; };
+            let proj = self.alloc_ty(TyKind::AssocProj { self_ty: bound_ty, trait_ref: TraitRef { def: of, args: Vec::new() }, assoc_def: of });
+            let mut want: Vec<TyId> = Vec::new();
+            want.push(match self.own_binding(eqs[e].1, own) {
+                Option::Some(t) => t,
+                Option::None => self.instantiate_trait_ty(eqs[e].1, &args, self_ty),
+            });
+            self.push_bound_use(proj, String::from_str("#assoc-eq"), Option::Some(want), span);
+        }
+    }
+
+    /// `ty`, written over a trait's parameters, with `args` for them and `self_ty` for `Self`.
+    fn instantiate_trait_ty(&mut self, ty: TyId, args: &Vec<TyId>, self_ty: TyId) -> TyId with Alloc {
+        let t = self.subst_self_only(ty, self_ty, 32u32);
+        let mut subst: Vec<GenericArgTy> = Vec::new();
+        for i in 0usize..args.len() { subst.push(GenericArgTy::Type(args[i])); }
+        self.subst_ty(t, subst.as_slice())
+    }
+
+    /// Whether the bound of `subject` by `have`, writing `args`, gives it `name` with `want`,
+    /// through `have`'s supertraits.
+    fn args_reach(&mut self, have: &str, args: &Vec<TyId>, subject: TyId, name: &str, want: &Vec<TyId>,
+        ext_env: &WorkspaceTypeEnv, table: &TypeTable, fuel: u32) -> bool with Alloc
+        decreases fuel
+    {
+        if fuel == 0u32 { return false; }
+        if have == name {
+            let mut none: HashMap<u32, TyId> = HashMap::new();
+            return self.args_agree(args, subject, want, subject, name, true, &mut none, ext_env, table);
+        }
+        let supers = self.direct_supers(have, ext_env, table);
+        for i in 0usize..supers.len() {
+            if !self.trait_implies(supers[i].as_str(), name, ext_env, table) { continue; }
+            let Option::Some(sa) = self.super_args(have, supers[i].as_str(), args, subject, ext_env, table) else { return true; };
+            for k in 0usize..sa.len() {
+                if self.args_reach(supers[i].as_str(), &sa[k], subject, name, want, ext_env, table, fuel - 1u32) { return true; }
+            }
+        }
+        false
+    }
+
+    /// Whether the caller's bound of `subject` by `have`, which implies `name`, agrees with the
+    /// arguments `want`; true where neither tells.
+    fn caller_agrees(&mut self, subject: TyId, have: &str, name: &str, want: &Option<Vec<TyId>>, ext_env: &WorkspaceTypeEnv, table: &TypeTable) -> bool with Alloc {
+        let Option::Some(want) = want else { return true; };
+        let mut entries: Vec<Vec<TyId>> = Vec::new();
+        for i in 0usize..self.checking_args.len() {
+            if self.checking_args[i].1.as_str() != have { continue; }
+            let mut binds: HashMap<u32, TyId> = HashMap::new();
+            if self.impl_takes(self.checking_args[i].0, subject, true, &mut binds, ext_env, 32u32) {
+                entries.push(copy_tys(&self.checking_args[i].2));
+            }
+        }
+        if entries.len() == 0usize { return true; }
+        for i in 0usize..entries.len() {
+            if self.args_reach(have, &entries[i], subject, name, want, ext_env, table, 16u32) { return true; }
+        }
+        false
+    }
+
+    /// Those of the `where` clauses `preds`.
+    fn note_where_bound_args(&mut self, preds: &[WherePredAst], ast: &AstArena, res_map: &ResolveMap,
+        pmap: &HashMap<DefId, u32>, cmap: &HashMap<DefId, u32>, ext_env: &WorkspaceTypeEnv) with Alloc {
+        let mut names: HashMap<String, u32> = HashMap::new();
+        for i in 0usize..self.generic_names.len() {
+            let _ = names.insert(self.generic_names[i].clone(), u32::truncate(i));
+        }
+        for wi in 0usize..preds.len() {
+            let WherePredAst::Bound { subject, bounds, .. } = &preds[wi] else { continue; };
+            let t = match self.lower_bound_assoc_ty(*subject, ast, res_map, pmap, &names, cmap, ext_env, 16u32) {
+                Option::Some(t) => t,
+                Option::None => self.lower_type(*subject, ast, res_map, pmap, cmap, ext_env, 16u32),
+            };
+            self.note_bound_args(t, bounds.as_slice(), ast, res_map, pmap, &names, cmap, ext_env);
+        }
+    }
+
+    /// Keeps the trait arguments that the bounds on `def`'s generics and its `where` clauses
+    /// (its `impl`'s `impl_preds` too) write, by which its uses are held to them, and the equality
+    /// bounds on projections that fix parameters of it.
+    fn note_callee_bargs(&mut self, def: DefId, impl_preds: &[WherePredAst], preds: &[WherePredAst], ast: &AstArena,
+        res_map: &ResolveMap, pmap: &HashMap<DefId, u32>, cmap: &HashMap<DefId, u32>, ext_env: &WorkspaceTypeEnv, table: &mut TypeTable) with Alloc {
+        self.note_where_bound_args(impl_preds, ast, res_map, pmap, cmap, ext_env);
+        self.note_where_bound_args(preds, ast, res_map, pmap, cmap, ext_env);
+        let entries = copy_bargs(&self.bound_args);
+        self.put_bargs(def, "#bargs", &entries, table);
+        let eqs = self.assoc_eq_notes(ext_env, table);
+        self.put_bargs(def, "#assoceq", &eqs, table);
+    }
+
+    /// Whether the generic argument at `tid` names an effect or a constant.
+    fn is_effect_or_const_arg(&mut self, tid: TypeId, ast: &AstArena, res_map: &ResolveMap, ext_env: &WorkspaceTypeEnv) -> bool with Alloc {
+        match res_map.type_res.get(&tid) {
+            Option::Some(Resolution::Def(
+                DefKind::GenericConstParam
+                | DefKind::Const
+                | DefKind::GenericEffectParam
+                | DefKind::Effect
+                | DefKind::EffectAlias,
+                _,
+            ))
+            | Option::Some(Resolution::BuiltinEffect(_)) => true,
+            _ => self.is_non_type_path(tid, ast, res_map, ext_env),
+        }
+    }
+
+    /// Seeds `subst` with the arguments the bounds of the parameter `subject` write for the
+    /// trait `name` (`def`, where known, whose defaults fill the rest), whose parameters come
+    /// first in its methods' signatures. Two bounds of one trait leave them open.
+    fn seed_bound_args(&mut self, subject: TyId, name: &str, def: Option<DefId>, subst: &mut HashMap<u32, TyId>,
+        ext_env: &WorkspaceTypeEnv, table: &TypeTable) with Alloc {
+        let idx = match self.arena.tys.get(self.resolve_ty(subject)) {
+            Option::Some(t) => match &t.kind { TyKind::Param { index, .. } => *index, _ => return },
+            Option::None => return,
+        };
+        let mut found: Option<usize> = Option::None;
+        for i in 0usize..self.bound_args.len() {
+            if self.bound_args[i].1.as_str() != name { continue; }
+            let on = match self.arena.tys.get(self.resolve_ty(self.bound_args[i].0)) {
+                Option::Some(t) => match &t.kind { TyKind::Param { index, .. } => *index == idx, _ => false },
+                Option::None => false,
+            };
+            if !on { continue; }
+            if found.is_some() { return; }
+            found = Option::Some(i);
+        }
+        let Option::Some(f) = found else { return; };
+        for k in 0usize..self.bound_args[f].2.len() {
+            let key = u32::truncate(k);
+            if !subst.contains_key(&key) {
+                let _ = subst.insert(key, self.bound_args[f].2[k]);
+            }
+        }
+        let Option::Some(def) = def else { return; };
+        let local = (def, String::from_str("#params"));
+        let canon = (ext_env.canonical_def(def), String::from_str("#params"));
+        let (tys, has, ext) = match table.trait_methods.get(&local) {
+            Option::Some(n) => (copy_tys(&n.param_tys), copy_flags(&n.param_is_ghost), false),
+            Option::None => match ext_env.trait_methods.get(&canon) {
+                Option::Some(n) => (copy_tys(&n.param_tys), copy_flags(&n.param_is_ghost), true),
+                Option::None => return,
+            },
+        };
+        for k in self.bound_args[f].2.len()..tys.len() {
+            let key = u32::truncate(k);
+            if k >= has.len() || !has[k] || subst.contains_key(&key) { continue; }
+            let d = if ext { self.import_ext_ty(tys[k], ext_env) } else { tys[k] };
+            let of_self = match self.arena.tys.get(d) {
+                Option::Some(t) => match &t.kind { TyKind::Param { index, .. } => *index == u32::MAX, _ => false },
+                Option::None => false,
+            };
+            if of_self {
+                let _ = subst.insert(key, subject);
+            } else if !self.type_mentions(d, false) {
+                let _ = subst.insert(key, d);
+            }
+        }
+    }
+
+    /// Records `sig`'s function if no trait bounds what it is given: its generics name only the
+    /// marker traits, it has no `where` clause and no `impl Trait` parameter.
+    fn note_unbounded(&mut self, sig: &FnSigTy, outer: &[GenericParamAst], own: &[GenericParamAst], preds: usize,
+        ext_env: &WorkspaceTypeEnv, res_map: &ResolveMap) with Alloc {
+        if preds != 0usize { return; }
+        for i in 0usize..outer.len() + own.len() {
+            let g = if i < outer.len() { &outer[i] } else { &own[i - outer.len()] };
+            if let GenericParamAst::Type { bounds, .. } = g {
+                for b in 0usize..bounds.len() {
+                    if let BoundAst::Trait { .. } = &bounds[b] {
+                        let bound = &bounds[b];
+                        if !self.bound_matches_lang_trait(bound, "copy", ext_env, res_map)
+                            && !self.bound_matches_lang_trait(bound, "sized", ext_env, res_map)
+                            && !self.bound_matches_lang_trait(bound, "discard", ext_env, res_map)
+                        {
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+        for i in 0usize..sig.param_tys.len() {
+            if self.type_mentions(sig.param_tys[i], true) { return; }
+        }
+        self.unbounded_fns.push(sig.def);
+    }
+
+    /// Whether `t` names an `impl Trait` type (`opaque`), else a type parameter or projection.
+    /// The walk is bounded, and answers yes when it gives up.
+    fn type_mentions(&self, t: TyId, opaque: bool) -> bool with Alloc {
+        let mut work: Vec<TyId> = Vec::new();
+        work.push(t);
+        for i in 0usize..256usize {
+            if i >= work.len() { return false; }
+            let r = self.resolve_ty(work[i]);
+            let Option::Some(ty) = self.arena.tys.get(r) else { continue; };
+            match &ty.kind {
+                TyKind::ImplTrait { .. } => { if opaque { return true; } }
+                TyKind::Param { .. } | TyKind::AssocProj { .. } => { if !opaque { return true; } }
+                TyKind::Ref { inner, .. } => { work.push(*inner); }
+                TyKind::RawPtr { inner, .. } => { work.push(*inner); }
+                TyKind::Slice(e) => { work.push(*e); }
+                TyKind::Array { elem, .. } => { work.push(*elem); }
+                TyKind::Tuple(ts) => {
+                    for k in 0usize..ts.len() { work.push(ts[k]); }
+                }
+                TyKind::Adt { args, .. } => {
+                    for k in 0usize..args.len() {
+                        if let GenericArgTy::Type(a) = &args[k] { work.push(*a); }
+                    }
+                }
+                _ => {}
+            }
+        }
+        true
+    }
+
+    /// Takes the function named `ident` out of the unbounded ones if its body just compared
+    /// values of a parameter's type, which runs that type's `eq` or `cmp`.
+    fn note_param_comparison(&mut self, ident: DeclIdent, saved: bool) with Alloc {
+        if self.compares_param {
+            if let Option::Some(d) = self.decl_ident_def(ident) {
+                let _ = self.comparing_fns.insert(d, true);
+            }
+        }
+        self.compares_param = saved;
     }
 
     fn record_fn_sig(table: &mut TypeTable, def: DefId, sig: FnSigTy) with Alloc {
@@ -10512,7 +22018,7 @@ impl TypeChecker {
                 if sp.is_ref {
                     Option::Some(self.alloc_ty(TyKind::Ref {
                         is_mut: sp.is_mut,
-                        is_static: sp.label.is_some(),
+                        is_static: false,
                         fallback_lifetime: Option::None,
                         inner: st,
                     }))
@@ -10521,6 +22027,589 @@ impl TypeChecker {
                 }
             }
             _ => Option::None,
+        }
+    }
+
+    /// Records what `P::X` of a parameter bounded by `tr` may name, before any signature is
+    /// lowered.
+    fn collect_trait_header(&mut self, tr: &TraitItem, res_map: &ResolveMap, ext_env: &WorkspaceTypeEnv) with Alloc {
+        let tname = self.declared_trait_ident(tr.name, ext_env);
+        if tname.is_empty() {
+            return;
+        }
+        let mut effects: Vec<String> = Vec::new();
+        for mi in 0usize..tr.members.len() {
+            match &tr.members[mi].kind {
+                TraitMemberKind::AssocType { name, bounds, .. } => {
+                    let aname = self.decl_ident_name(*name);
+                    if let Option::Some(ad) = self.decl_ident_def(*name) {
+                        if !aname.is_empty() {
+                            let tkey = (tname.clone(), aname);
+                            if !self.trait_name_assoc.contains_key(&tkey) {
+                                self.trait_name_assoc_keys.push((tkey.0.clone(), tkey.1.clone()));
+                            }
+                            let _ = self.trait_name_assoc.insert(tkey, ad);
+                        }
+                        let mut names: Vec<String> = Vec::new();
+                        for b in 0usize..bounds.len() {
+                            let n = self.bound_trait_name(&bounds[b], res_map, ext_env);
+                            if !n.is_empty() {
+                                names.push(n);
+                            }
+                        }
+                        let _ = self.assoc_bounds.insert(ad, names);
+                    }
+                }
+                TraitMemberKind::AssocEffect { name } => effects.push(self.decl_ident_name(*name)),
+                _ => {}
+            }
+        }
+        let mut supers: Vec<String> = Vec::new();
+        for si in 0usize..tr.supertraits.len() {
+            let n = self.bound_trait_name(&tr.supertraits[si], res_map, ext_env);
+            if !n.is_empty() {
+                supers.push(n);
+            }
+        }
+        let _ = self.trait_supers.insert(tname.clone(), supers);
+        let _ = self.trait_effects.insert(tname, effects);
+    }
+
+    /// The note of what `P::X` may name of the trait `name`, for the units that come after.
+    fn trait_key(name: &str) -> String with Alloc {
+        let mut k = String::from_str("#trait ");
+        k.push_str(name);
+        k
+    }
+
+    /// Adds `name` to `work` unless it is there.
+    fn push_trait(work: &mut Vec<String>, name: &str) with Alloc {
+        if name.is_empty() {
+            return;
+        }
+        for q in 0usize..work.len() {
+            if work[q].as_str() == name {
+                return;
+            }
+        }
+        work.push(String::from_str(name));
+    }
+
+    /// `traits` with the traits they imply.
+    fn trait_closure(&self, traits: Vec<String>, ext_env: &WorkspaceTypeEnv) -> Vec<String> with Alloc {
+        let mut work = traits;
+        for w in 0usize..64usize {
+            if w >= work.len() {
+                break;
+            }
+            let t = work[w].clone();
+            let lang = match t.as_str() {
+                "Ord" => "Eq",
+                "Copy" => "Discard",
+                "DerefMut" => "Deref",
+                "IndexMut" => "Index",
+                "Fn" => "FnMut",
+                "FnMut" => "FnOnce",
+                _ => "",
+            };
+            TypeChecker::push_trait(&mut work, lang);
+            if let Option::Some(sups) = self.trait_supers.get(&t) {
+                for s in 0usize..sups.len() {
+                    TypeChecker::push_trait(&mut work, sups[s].as_str());
+                }
+            }
+            let mut k = String::from_str("#super ");
+            k.push_str(t.as_str());
+            if let Option::Some(note) = ext_env.trait_methods.get(&(TypeChecker::blanket_key(), k)) {
+                for s in 0usize..note.effect_row.atoms.len() {
+                    if let EffectAtom::Written(sup) = &note.effect_row.atoms[s] {
+                        TypeChecker::push_trait(&mut work, sup.as_str());
+                    }
+                }
+            }
+        }
+        work
+    }
+
+    /// Whether the trait named `name` is one whose declaration has been seen: the files of a
+    /// workspace are checked in groups, and a cycle of imports may put its trait after its use.
+    fn knows_trait(&self, name: &str, ext_env: &WorkspaceTypeEnv) -> bool with Alloc {
+        match name {
+            "Sized" | "Discard" | "Fn" | "FnMut" | "FnOnce" => return true,
+            _ => {}
+        }
+        if self.trait_supers.contains_key(&String::from_str(name)) {
+            return true;
+        }
+        ext_env.trait_methods.contains_key(&(TypeChecker::blanket_key(), TypeChecker::trait_key(name)))
+    }
+
+    /// Whether `name` is an effect the traits `traits` declare, as `P::Drop` is of every type.
+    fn assoc_effect_of(&self, traits: Vec<String>, name: &str, ext_env: &WorkspaceTypeEnv) -> bool with Alloc {
+        if name == "Drop" {
+            return true;
+        }
+        let work = self.trait_closure(traits, ext_env);
+        for w in 0usize..work.len() {
+            if let Option::Some(es) = self.trait_effects.get(&work[w]) {
+                for i in 0usize..es.len() {
+                    if es[i].as_str() == name {
+                        return true;
+                    }
+                }
+            }
+            if let Option::Some(note) = ext_env.trait_methods.get(&(TypeChecker::blanket_key(), TypeChecker::trait_key(work[w].as_str()))) {
+                for i in 0usize..note.effect_row.atoms.len() {
+                    if let EffectAtom::Written(e) = &note.effect_row.atoms[i] {
+                        if e.as_str() == name {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// The associated type `aname` that `work` (closed under supertraits) declares: none, one, or
+    /// (with `true`) several.
+    fn assoc_of_traits(&self, work: &Vec<String>, aname: &str, ext_env: &WorkspaceTypeEnv) -> (Option<DefId>, bool) with Alloc {
+        let mut found: Option<DefId> = Option::None;
+        let mut several = false;
+        for w in 0usize..work.len() {
+            let key = (work[w].clone(), String::from_str(aname));
+            let ad = match self.trait_name_assoc.get(&key) {
+                Option::Some(d) => Option::Some(*d),
+                Option::None => match ext_env.trait_name_assoc.get(&key) {
+                    Option::Some(d) => Option::Some(*d),
+                    Option::None => Option::None,
+                },
+            };
+            if let Option::Some(ad) = ad {
+                let cad = ext_env.canonical_def(ad);
+                match found {
+                    Option::None => found = Option::Some(cad),
+                    Option::Some(f) => if f != cad { several = true; },
+                }
+            }
+        }
+        (found, several)
+    }
+
+    /// The traits the declaration of the associated type `ad` bounds it by.
+    fn bounds_of_assoc(&self, ad: DefId, ext_env: &WorkspaceTypeEnv) -> Vec<String> with Alloc {
+        let mut out: Vec<String> = Vec::new();
+        for i in 0usize..2usize {
+            let d = if i == 0usize { ad } else { ext_env.canonical_def(ad) };
+            if let Option::Some(ns) = self.assoc_bounds.get(&d) {
+                for j in 0usize..ns.len() {
+                    TypeChecker::push_trait(&mut out, ns[j].as_str());
+                }
+            }
+            if let Option::Some(note) = ext_env.trait_methods.get(&(d, String::from_str("#abound"))) {
+                for j in 0usize..note.effect_row.atoms.len() {
+                    if let EffectAtom::Written(n) = &note.effect_row.atoms[j] {
+                        TypeChecker::push_trait(&mut out, n.as_str());
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// The traits bounding `P` in `P::..`, or `Self`'s supertraits in `Self::..`, with the type
+    /// the path starts from; none for a path that starts elsewhere.
+    fn path_head(&mut self, path: &TypePathAst, span: Span) -> Option<(TyId, Vec<String>)> with Alloc {
+        if path.segs.len() < 2usize {
+            return Option::None;
+        }
+        let mut traits: Vec<String> = Vec::new();
+        match path.segs[0usize].kind {
+            PathSegKind::Ident(sp0) => {
+                let head = self.span_ident(sp0);
+                let k = self.innermost_generic(head.as_str())?;
+                if let Option::Some(ns) = self.current_param_trait_names.get(&k) {
+                    for i in 0usize..ns.len() {
+                        TypeChecker::push_trait(&mut traits, ns[i].as_str());
+                    }
+                }
+                for i in 0usize..self.caller_wheres.len() {
+                    let on_k = match self.arena.tys.get(self.caller_wheres[i].0) {
+                        Option::Some(x) => match &x.kind { TyKind::Param { index, .. } => *index == k, _ => false },
+                        Option::None => false,
+                    };
+                    if on_k {
+                        TypeChecker::push_trait(&mut traits, self.caller_wheres[i].1.as_str());
+                    }
+                }
+                // Lowering finds the parameter by the text at its span.
+                let st = self.alloc_ty(TyKind::Param { index: k, span: sp0 });
+                Option::Some((st, traits))
+            }
+            PathSegKind::SelfUpper(_) => {
+                for i in 0usize..self.current_trait_supertrait_names.len() {
+                    TypeChecker::push_trait(&mut traits, self.current_trait_supertrait_names[i].as_str());
+                }
+                let st = match self.current_self_ty {
+                    Option::Some(s) => s,
+                    Option::None => self.alloc_ty(TyKind::Param { index: u32::MAX, span }),
+                };
+                Option::Some((st, traits))
+            }
+            _ => Option::None,
+        }
+    }
+
+    /// The associated type `<st as Tr>::X` or `<st>::X` names among `Tr`'s traits, or `st`'s
+    /// bounds; `.1` says one of them is not yet declared.
+    fn qual_assoc(&self, qp: &QualPathAst, st: TyId, ext_env: &WorkspaceTypeEnv) -> (Option<DefId>, bool) with Alloc {
+        if qp.segs.len() != 1usize {
+            return (Option::None, false);
+        }
+        let PathSegKind::Ident(sp) = qp.segs[0usize].kind else { return (Option::None, false); };
+        let aname = self.span_ident(sp);
+        let mut traits: Vec<String> = Vec::new();
+        match &qp.as_trait {
+            Option::Some(tr) => {
+                if tr.segs.len() > 0usize {
+                    if let PathSegKind::Ident(tsp) = tr.segs[tr.segs.len() - 1usize].kind {
+                        let name = self.span_ident(tsp);
+                        TypeChecker::push_trait(&mut traits, name.as_str());
+                    }
+                }
+            }
+            Option::None => if let Option::Some(x) = self.arena.tys.get(self.resolve_ty(st)) {
+                if let TyKind::Param { index, .. } = &x.kind {
+                    let k = *index;
+                    if let Option::Some(ns) = self.current_param_trait_names.get(&k) {
+                        for i in 0usize..ns.len() {
+                            TypeChecker::push_trait(&mut traits, ns[i].as_str());
+                        }
+                    }
+                    if k == u32::MAX {
+                        TypeChecker::push_trait(&mut traits, self.current_trait_name.as_str());
+                    }
+                }
+            },
+        }
+        let work = self.trait_closure(traits, ext_env);
+        let (found, several) = self.assoc_of_traits(&work, aname.as_str(), ext_env);
+        if several {
+            return (Option::None, false);
+        }
+        if found.is_some() {
+            return (found, false);
+        }
+        let mut unknown = false;
+        for w in 0usize..work.len() {
+            if !self.knows_trait(work[w].as_str(), ext_env) {
+                unknown = true;
+            }
+        }
+        (Option::None, unknown)
+    }
+
+    /// The projection the first `upto` segments of a path `P::X::..` or `Self::X::..` name: `.0`
+    /// if they name one; else `.1` says several traits declare a name, and `.2` that a bounding
+    /// trait is not yet declared.
+    fn assoc_path(&mut self, path: &TypePathAst, upto: usize, span: Span, ext_env: &WorkspaceTypeEnv) -> (Option<TyId>, bool, bool) with Alloc {
+        let Option::Some((start, start_traits)) = self.path_head(path, span) else { return (Option::None, false, false); };
+        let mut st = start;
+        let mut traits = start_traits;
+        let self_head = match path.segs[0usize].kind { PathSegKind::SelfUpper(_) => true, _ => false };
+        for i in 1usize..upto {
+            let PathSegKind::Ident(sp) = path.segs[i].kind else { return (Option::None, false, false); };
+            let aname = self.span_ident(sp);
+            let own = if i == 1usize && self_head {
+                match self.current_trait_assoc_defs.get(&aname) {
+                    Option::Some(d) => Option::Some(ext_env.canonical_def(*d)),
+                    Option::None => Option::None,
+                }
+            } else {
+                Option::None
+            };
+            let ad = match own {
+                Option::Some(d) => d,
+                Option::None => {
+                    let work = self.trait_closure(traits, ext_env);
+                    let (found, several) = self.assoc_of_traits(&work, aname.as_str(), ext_env);
+                    if several {
+                        return (Option::None, true, false);
+                    }
+                    match found {
+                        Option::Some(d) => d,
+                        Option::None => {
+                            let mut unknown = false;
+                            for w in 0usize..work.len() {
+                                if !self.knows_trait(work[w].as_str(), ext_env) {
+                                    unknown = true;
+                                }
+                            }
+                            return (Option::None, false, unknown);
+                        }
+                    }
+                }
+            };
+            st = self.alloc_ty(TyKind::AssocProj { self_ty: st, trait_ref: TraitRef { def: ad, args: Vec::new() }, assoc_def: ad });
+            traits = self.bounds_of_assoc(ad, ext_env);
+        }
+        (Option::Some(st), false, false)
+    }
+
+    /// For a call by a path from a type parameter or `Self` (`P::m`, `Self::m`, `P::X::m`, or
+    /// `<T>::m`): the type `Self` of the method's signature stands for, the traits that may give
+    /// the method where the path names no item, and whether only those may.
+    fn path_call_head(&mut self, callee: ExprId, ast: &AstArena, res_map: &ResolveMap,
+        pmap: &HashMap<DefId, u32>, cmap: &HashMap<DefId, u32>, ext_env: &WorkspaceTypeEnv) -> Option<(TyId, Vec<String>, bool)> with Alloc {
+        let ce = ast.exprs.get(callee)?;
+        match &ce.kind {
+            ExprKind::Path(path) => {
+                let n = path.segs.len();
+                if n < 2usize {
+                    return Option::None;
+                }
+                let self_head = match path.segs[0usize].kind { PathSegKind::SelfUpper(_) => true, _ => false };
+                if !self_head && !res_map.generic_heads.contains_key(&callee) {
+                    return Option::None;
+                }
+                if n == 2usize {
+                    let (st, mut traits) = self.path_head(path, ce.span)?;
+                    if self_head {
+                        TypeChecker::push_trait(&mut traits, self.current_trait_name.as_str());
+                    }
+                    return Option::Some((st, traits, !self_head));
+                }
+                let (found, _, _) = self.assoc_path(path, n - 1usize, ce.span, ext_env);
+                let st = found?;
+                let ad = match self.arena.tys.get(st) {
+                    Option::Some(t) => match &t.kind { TyKind::AssocProj { assoc_def, .. } => *assoc_def, _ => return Option::None },
+                    Option::None => return Option::None,
+                };
+                Option::Some((st, self.bounds_of_assoc(ad, ext_env), true))
+            }
+            ExprKind::QualPath(qp) => {
+                if qp.segs.len() != 1usize {
+                    return Option::None;
+                }
+                let st = self.lower_type(qp.self_ty, ast, res_map, pmap, cmap, ext_env, 32u32);
+                let mut traits: Vec<String> = Vec::new();
+                if let Option::Some(tr) = &qp.as_trait {
+                    let PathSegKind::Ident(sp) = tr.segs[tr.segs.len() - 1usize].kind else { return Option::None; };
+                    let name = self.span_ident(sp);
+                    TypeChecker::push_trait(&mut traits, name.as_str());
+                    return Option::Some((st, traits, true));
+                }
+                let idx = match self.arena.tys.get(self.resolve_ty(st)) {
+                    Option::Some(t) => match &t.kind { TyKind::Param { index, .. } => Option::Some(*index), _ => Option::None },
+                    Option::None => Option::None,
+                };
+                if let Option::Some(k) = idx {
+                    if let Option::Some(ns) = self.current_param_trait_names.get(&k) {
+                        for i in 0usize..ns.len() {
+                            TypeChecker::push_trait(&mut traits, ns[i].as_str());
+                        }
+                    }
+                    if k == u32::MAX {
+                        TypeChecker::push_trait(&mut traits, self.current_trait_name.as_str());
+                    }
+                }
+                Option::Some((st, traits, idx.is_some()))
+            }
+            _ => Option::None,
+        }
+    }
+
+    /// The last segment of the callee path `callee`.
+    fn callee_name(&self, callee: ExprId, ast: &AstArena) -> String with Alloc {
+        let Option::Some(ce) = ast.exprs.get(callee) else { return String::new(); };
+        let segs = match &ce.kind {
+            ExprKind::Path(tp) => &tp.segs,
+            ExprKind::QualPath(qp) => &qp.segs,
+            _ => return String::new(),
+        };
+        if segs.len() == 0usize {
+            return String::new();
+        }
+        match segs[segs.len() - 1usize].kind {
+            PathSegKind::Ident(sp) => self.span_ident(sp),
+            _ => String::new(),
+        }
+    }
+
+    /// The only trait with a method `mname`, if there is one.
+    fn only_trait_with(&self, mname: &str, ext_env: &WorkspaceTypeEnv) -> Option<DefId> with Alloc {
+        let mkey = String::from_str(mname);
+        let mut found: Option<DefId> = Option::None;
+        for i in 0usize..2usize {
+            let ds = if i == 0usize { self.trait_methods_by_name.get(&mkey) } else { ext_env.trait_methods_by_name.get(&mkey) };
+            let Option::Some(ds) = ds else { continue; };
+            for j in 0usize..ds.len() {
+                match found {
+                    Option::None => found = Option::Some(ds[j]),
+                    Option::Some(f) => if ext_env.canonical_def(f) != ext_env.canonical_def(ds[j]) {
+                        return Option::None;
+                    },
+                }
+            }
+        }
+        found
+    }
+
+    /// The `self` parameter, other parameters and result of the method `mname` of the trait `tr`.
+    fn trait_method_parts(&mut self, tr: DefId, mname: &str, ext_env: &WorkspaceTypeEnv, table: &TypeTable) -> Option<(Option<TyId>, Vec<TyId>, TyId)> with Alloc {
+        let tk = (tr, String::from_str(mname));
+        let ctk = (ext_env.canonical_def(tr), String::from_str(mname));
+        if let Option::Some(sig) = table.trait_methods.get(&tk) {
+            return Option::Some((sig.self_param_ty, copy_tys(&sig.param_tys), sig.exec_ret_ty));
+        }
+        if let Option::Some(sig) = table.trait_methods.get(&ctk) {
+            return Option::Some((sig.self_param_ty, copy_tys(&sig.param_tys), sig.exec_ret_ty));
+        }
+        let (sp, ps, rt) = match ext_env.trait_methods.get(&ctk) {
+            Option::Some(sig) => (sig.self_param_ty, copy_tys(&sig.param_tys), sig.exec_ret_ty),
+            Option::None => match ext_env.trait_methods.get(&tk) {
+                Option::Some(sig) => (sig.self_param_ty, copy_tys(&sig.param_tys), sig.exec_ret_ty),
+                Option::None => return Option::None,
+            },
+        };
+        let sp = match sp {
+            Option::Some(t) => Option::Some(self.import_ext_ty(t, ext_env)),
+            Option::None => Option::None,
+        };
+        let mut lps: Vec<TyId> = Vec::with_capacity(ps.len());
+        for i in 0usize..ps.len() {
+            lps.push(self.import_ext_ty(ps[i], ext_env));
+        }
+        let rt = self.import_ext_ty(rt, ext_env);
+        Option::Some((sp, lps, rt))
+    }
+
+    /// Whether one of the traits `traits` imply declares the law `name`.
+    fn trait_law_of(&self, traits: &Vec<String>, name: &str, ext_env: &WorkspaceTypeEnv, table: &TypeTable) -> bool with Alloc {
+        let mut names: Vec<String> = Vec::new();
+        for i in 0usize..traits.len() {
+            names.push(traits[i].clone());
+        }
+        let work = self.trait_closure(names, ext_env);
+        let mut wanted = String::from_str("law ");
+        wanted.push_str(name);
+        for w in 0usize..work.len() {
+            let key = (TypeChecker::blanket_key(), TypeChecker::trait_key(work[w].as_str()));
+            for k in 0usize..2usize {
+                let note = if k == 0usize { table.trait_methods.get(&key) } else { ext_env.trait_methods.get(&key) };
+                let Option::Some(note) = note else { continue; };
+                for i in 0usize..note.effect_row.atoms.len() {
+                    if let EffectAtom::Written(e) = &note.effect_row.atoms[i] {
+                        if e.as_str() == wanted.as_str() {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Whether every trait `traits` imply has been declared here.
+    fn knows_traits(&self, traits: &Vec<String>, ext_env: &WorkspaceTypeEnv) -> bool with Alloc {
+        let mut names: Vec<String> = Vec::new();
+        for i in 0usize..traits.len() {
+            names.push(traits[i].clone());
+        }
+        let work = self.trait_closure(names, ext_env);
+        for w in 0usize..work.len() {
+            if !self.knows_trait(work[w].as_str(), ext_env) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// What an `impl` of the type `Self` stands for gives the associated type `X` of `Self::X`.
+    fn impl_assoc_of_self(&mut self, path: &TypePathAst, ext_env: &WorkspaceTypeEnv) -> Option<TyId> with Alloc {
+        if path.segs.len() != 2usize {
+            return Option::None;
+        }
+        let PathSegKind::SelfUpper(_) = path.segs[0usize].kind else { return Option::None; };
+        let PathSegKind::Ident(sp) = path.segs[1usize].kind else { return Option::None; };
+        let aname = self.span_ident(sp);
+        let sd = match self.arena.tys.get(self.resolve_ty(self.current_self_ty?)) {
+            Option::Some(t) => match &t.kind {
+                TyKind::Adt { def, .. } => ext_env.canonical_def(*def),
+                _ => return Option::None,
+            },
+            Option::None => return Option::None,
+        };
+        if let Option::Some(t) = self.impl_assocs.get(&(sd, aname.clone())) {
+            return Option::Some(*t);
+        }
+        let mut key = String::from_str("#assoc ");
+        key.push_str(aname.as_str());
+        let t = match ext_env.trait_methods.get(&(sd, key)) {
+            Option::Some(note) => note.exec_ret_ty,
+            Option::None => return Option::None,
+        };
+        Option::Some(self.import_ext_ty(t, ext_env))
+    }
+
+    /// A type path the resolver left unnamed. It names an associated type of a parameter's or
+    /// `Self`'s traits, or it names nothing, which an error type would let any value stand for.
+    /// The resolver reports the other paths it cannot name.
+    fn lower_unnamed_path(&mut self, path: &TypePathAst, span: Span, ext_env: &WorkspaceTypeEnv) -> TyId with Alloc {
+        if self.path_head(path, span).is_none() {
+            return self.alloc_ty(TyKind::Error);
+        }
+        let (found, several, unknown) = self.assoc_path(path, path.segs.len(), span, ext_env);
+        let found = match found {
+            Option::Some(t) => Option::Some(t),
+            Option::None => self.impl_assoc_of_self(path, ext_env),
+        };
+        if let Option::Some(t) = found {
+            let _ = self.named_tys.insert((span.file.index(), span.lo, span.hi), true);
+            return self.normalize_proj_mut(t, 16u32);
+        }
+        if !unknown {
+            self.unnamed_tys.push((span, several));
+        }
+        self.alloc_ty(TyKind::Error)
+    }
+
+    /// Whether the type argument at `tid` is `P::E` naming an effect, as a turbofish or a type's
+    /// argument may where it takes one.
+    fn is_non_type_path(&mut self, tid: TypeId, ast: &AstArena, res_map: &ResolveMap, ext_env: &WorkspaceTypeEnv) -> bool with Alloc {
+        match res_map.type_res.get(&tid) {
+            Option::None | Option::Some(Resolution::Err) => {}
+            _ => return false,
+        }
+        let Option::Some(node) = ast.types.get(tid) else { return false; };
+        let TypeKind::Path { path, .. } = &node.kind else { return false; };
+        if path.segs.len() < 2usize {
+            return false;
+        }
+        let Option::Some((_, traits)) = self.path_head(path, node.span) else { return false; };
+        let PathSegKind::Ident(sp) = path.segs[path.segs.len() - 1usize].kind else { return false; };
+        let last = self.span_ident(sp);
+        if self.assoc_path(path, path.segs.len(), node.span, ext_env).0.is_some() {
+            return false;
+        }
+        path.segs.len() > 2usize || self.assoc_effect_of(traits, last.as_str(), ext_env)
+    }
+
+    /// Reports the type paths that nothing names.
+    fn check_unnamed_tys(&self) with Diag + Alloc {
+        let mut said: HashMap<(u32, u32, u32), bool> = HashMap::new();
+        for i in 0usize..self.unnamed_tys.len() {
+            let (span, several) = self.unnamed_tys[i];
+            let key = (span.file.index(), span.lo, span.hi);
+            if self.named_tys.contains_key(&key) || said.contains_key(&key) {
+                continue;
+            }
+            let _ = said.insert(key, true);
+            if several {
+                emit_type_diag("ambiguous-assoc-type", DiagSeverity::Error, "several of the bounds' traits declare this associated type: write `<T as Trait>::X`", Option::Some(span), Option::None);
+            } else {
+                emit_type_diag("unknown-type", DiagSeverity::Error, "no type has this name here", Option::Some(span), Option::None);
+            }
         }
     }
 
@@ -10570,8 +22659,382 @@ impl TypeChecker {
                         }
                     }
                 }
+                ItemKind::Trait(tr) => self.collect_trait_header(tr, res_map, ext_env),
                 _ => {}
             },
+        }
+    }
+
+    /// Pass 1a': records the values of `const` items (module-level and associated) that evaluate.
+    fn collect_item_const_vals(
+        &mut self,
+        iid: ItemId,
+        ast: &AstArena,
+        res_map: &ResolveMap,
+        ext_env: &WorkspaceTypeEnv,
+        limit: u32,
+    ) with Alloc
+        decreases limit
+    {
+        if limit == 0u32 {
+            return;
+        }
+        match ast.items.get(iid) {
+            Option::None => {}
+            Option::Some(it) => match &it.kind {
+                ItemKind::Const(c) => {
+                    let def_id = match res_map.def_for_item(iid) {
+                        Option::Some(d) => d,
+                        Option::None => DefId::new(CrateId::LOCAL, iid.index()),
+                    };
+                    self.record_const_val(def_id, c.ty, c.value, ast, res_map, ext_env);
+                }
+                ItemKind::Impl(im) => {
+                    for mi in 0usize..im.members.len() {
+                        if let ImplMemberKind::AssocConstDef { name, ty, value } = &im.members[mi].kind {
+                            if let Option::Some(d) = self.decl_ident_def(*name) {
+                                self.record_const_val(d, *ty, *value, ast, res_map, ext_env);
+                            }
+                        }
+                    }
+                }
+                ItemKind::Mod(m) => {
+                    if let Option::Some(ib) = &m.inline_body {
+                        for i in 0u32..ib.items.len() {
+                            self.collect_item_const_vals(ib.items.at(i), ast, res_map, ext_env, limit - 1u32);
+                        }
+                    }
+                }
+                _ => {}
+            },
+        }
+    }
+
+    /// Refuses a constant expression the machine would trap computing, or whose statements,
+    /// branches or loops the constant evaluator does not run.
+    fn check_const_semantics(&self, ast: &AstArena, res_map: &ResolveMap, ext_env: &WorkspaceTypeEnv) with Diag + Alloc {
+        let items = ast.items.as_slice();
+        for i in 0usize..items.len() {
+            match &items[i].kind {
+                ItemKind::Const(c) => {
+                    let def = res_map.item_defs.get(&Id::from_raw(u32::truncate(i)));
+                    let want = match def {
+                        Option::Some(d) => self.const_decl_int_ty(Option::Some(*d), c.ty, ast),
+                        Option::None => self.const_want(c.ty, ast),
+                    };
+                    self.check_const_expr(c.value, want, ast, res_map, ext_env, 64u32);
+                }
+                ItemKind::Impl(im) => for mi in 0usize..im.members.len() {
+                    if let ImplMemberKind::AssocConstDef { name, ty, value } = &im.members[mi].kind {
+                        let want = self.const_decl_int_ty(self.decl_ident_def(*name), *ty, ast);
+                        self.check_const_expr(*value, want, ast, res_map, ext_env, 64u32);
+                    }
+                },
+                ItemKind::Trait(tr) => for mi in 0usize..tr.members.len() {
+                    if let TraitMemberKind::AssocConst { ty, default_val: Option::Some(value), .. } = &tr.members[mi].kind {
+                        let want = self.const_want(*ty, ast);
+                        self.check_const_expr(*value, want, ast, res_map, ext_env, 64u32);
+                    }
+                },
+                ItemKind::Enum(e) => for vi in 0usize..e.variants.len() {
+                    if let Option::Some(d) = e.variants[vi].discr {
+                        // A discriminant is signed: `-1` is one.
+                        self.check_const_expr(d, Option::Some(IntTy::I64), ast, res_map, ext_env, 64u32);
+                    }
+                },
+                _ => {}
+            }
+        }
+        let tys = ast.types.as_slice();
+        for i in 0usize..tys.len() {
+            if let TypeKind::Path { path, .. } = &tys[i].kind {
+                self.check_const_args(path.segs.as_slice(), ast, res_map, ext_env);
+            }
+            if let TypeKind::Array(_, len) = &tys[i].kind {
+                self.check_const_expr(*len, Option::Some(IntTy::Usize), ast, res_map, ext_env, 64u32);
+            }
+        }
+        let exprs = ast.exprs.as_slice();
+        for i in 0usize..exprs.len() {
+            if let ExprKind::Path(tp) = &exprs[i].kind {
+                self.check_const_args(tp.segs.as_slice(), ast, res_map, ext_env);
+            }
+            if let ExprKind::Repeat { count, .. } = &exprs[i].kind {
+                self.check_const_expr(*count, Option::Some(IntTy::Usize), ast, res_map, ext_env, 64u32);
+            }
+        }
+    }
+
+    /// Checks the braced constant arguments of a path's segments.
+    fn check_const_args(&self, segs: &[GenericPathSeg], ast: &AstArena, res_map: &ResolveMap, ext_env: &WorkspaceTypeEnv) with Diag + Alloc {
+        for s in 0usize..segs.len() {
+            let Option::Some(args) = &segs[s].args else { continue; };
+            for a in 0usize..args.len() {
+                if let GenericArgAst::Const(ConstArgAst::Block(e, _)) = &args[a] {
+                    self.check_const_expr(*e, Option::Some(IntTy::U64), ast, res_map, ext_env, 64u32);
+                }
+            }
+        }
+    }
+
+    /// The integer type a constant declared `ty`, or each element of it, has.
+    fn const_want(&self, ty: TypeId, ast: &AstArena) -> Option<IntTy> with Alloc {
+        let mut cur = ty;
+        for _ in 0u32..8u32 {
+            let Option::Some(t) = ast.types.get(cur) else { return Option::None; };
+            match &t.kind {
+                TypeKind::Array(elem, _) => cur = *elem,
+                TypeKind::Path { path, .. } => {
+                    if path.segs.len() != 1usize {
+                        return Option::None;
+                    }
+                    let PathSegKind::Ident(sp) = path.segs[0usize].kind else { return Option::None; };
+                    return match TypeChecker::prim_by_name(self.span_ident(sp).as_str()) {
+                        Option::Some(PrimTy::Int(it)) => Option::Some(it),
+                        _ => Option::None,
+                    };
+                }
+                _ => return Option::None,
+            }
+        }
+        Option::None
+    }
+
+    /// `const_want`, reading through the lowered type of `def` (which resolves aliases).
+    fn const_decl_int_ty(&self, def: Option<DefId>, ty: TypeId, ast: &AstArena) -> Option<IntTy> with Alloc {
+        if let Option::Some(d) = def {
+            if let Option::Some(t) = self.const_tys.get(&d) {
+                if let Option::Some(it) = self.exec_int_ty(*t) {
+                    return Option::Some(it);
+                }
+            }
+        }
+        self.const_want(ty, ast)
+    }
+
+    /// The integer type of the constant expression `e`: a suffix, a constant's declared type or a
+    /// conversion's target, else what its operands have, else `want`.
+    fn const_int_ty(&self, e: ExprId, want: Option<IntTy>, ast: &AstArena, res_map: &ResolveMap, ext_env: &WorkspaceTypeEnv, fuel: u32) -> Option<IntTy> with Alloc
+        decreases fuel
+    {
+        if fuel == 0u32 {
+            return want;
+        }
+        let next = fuel - 1u32;
+        let Option::Some(x) = ast.exprs.get(e) else { return want; };
+        let found = match &x.kind {
+            ExprKind::Lit(LitAst::Int { data, .. }) => int_suffix_to_ty(data.suffix),
+            ExprKind::Lit(LitAst::Byte(_)) => Option::Some(IntTy::U8),
+            ExprKind::Path(_) | ExprKind::QualPath(_) => match res_map.expr_res.get(&e) {
+                Option::Some(Resolution::Def(DefKind::Const | DefKind::AssocConst, did)) => self.const_path_int_ty(*did, ext_env),
+                _ => match self.const_prim_path(e, ast) {
+                    Option::Some((it, name)) => Option::Some(if name.as_str() == "BITS" { IntTy::U32 } else { it }),
+                    Option::None => Option::None,
+                },
+            },
+            ExprKind::Cast { .. } => match res_map.expr_res.get(&e) {
+                Option::Some(Resolution::PrimTy(p)) => match prim_ty_name_to_prim(*p) {
+                    Option::Some(PrimTy::Int(it)) => Option::Some(it),
+                    _ => Option::None,
+                },
+                _ => Option::None,
+            },
+            ExprKind::Unary { operand, .. } => self.const_int_ty(*operand, Option::None, ast, res_map, ext_env, next),
+            ExprKind::Binary { op, lhs, rhs } => match op {
+                BinOp::Shl | BinOp::Shr => self.const_int_ty(*lhs, Option::None, ast, res_map, ext_env, next),
+                BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::And | BinOp::Or => return Option::None,
+                _ => match self.const_int_ty(*lhs, Option::None, ast, res_map, ext_env, next) {
+                    Option::Some(t) => Option::Some(t),
+                    Option::None => self.const_int_ty(*rhs, Option::None, ast, res_map, ext_env, next),
+                },
+            },
+            ExprKind::Block(bid) => match ast.blocks.get(*bid) {
+                Option::Some(blk) => match blk.tail {
+                    Option::Some(t) => self.const_int_ty(t, Option::None, ast, res_map, ext_env, next),
+                    Option::None => Option::None,
+                },
+                Option::None => Option::None,
+            },
+            ExprKind::Labeled { body, .. } => self.const_int_ty(*body, Option::None, ast, res_map, ext_env, next),
+            ExprKind::Call { callee, .. } => match self.const_prim_path(*callee, ast) {
+                Option::Some((it, name)) => if name.as_str() == "truncate" || name.as_str() == "narrow" || name.as_str() == "widen" {
+                    Option::Some(it)
+                } else {
+                    Option::None
+                },
+                Option::None => Option::None,
+            },
+            ExprKind::MethodCall { receiver, method, .. } => {
+                let name = self.span_ident(*method);
+                if name.as_str() == "cast_signed" || name.as_str() == "cast_unsigned" {
+                    match self.const_int_ty(*receiver, Option::None, ast, res_map, ext_env, next) {
+                        Option::Some(it) => Option::Some(int_ty_of_width(it.bits(), name.as_str() == "cast_signed")),
+                        Option::None => Option::None,
+                    }
+                } else if int_method_takes_arg(name.as_str()).is_some() {
+                    self.const_int_ty(*receiver, Option::None, ast, res_map, ext_env, next)
+                } else {
+                    Option::None
+                }
+            }
+            _ => Option::None,
+        };
+        match found {
+            Option::Some(t) => Option::Some(t),
+            Option::None => want,
+        }
+    }
+
+    /// The types the operands of `lhs op rhs`, a constant of type `want`, are computed at.
+    fn const_operand_tys(&self, e: ExprId, op: BinOp, lhs: ExprId, rhs: ExprId, want: Option<IntTy>, ast: &AstArena, res_map: &ResolveMap, ext_env: &WorkspaceTypeEnv) -> (Option<IntTy>, Option<IntTy>) with Alloc {
+        match op {
+            BinOp::Shl | BinOp::Shr => (
+                self.const_int_ty(lhs, want, ast, res_map, ext_env, 32u32),
+                self.const_int_ty(rhs, Option::Some(IntTy::U32), ast, res_map, ext_env, 32u32),
+            ),
+            BinOp::And | BinOp::Or => (Option::None, Option::None),
+            BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                let t = match self.const_int_ty(lhs, Option::None, ast, res_map, ext_env, 32u32) {
+                    Option::Some(t) => Option::Some(t),
+                    Option::None => self.const_int_ty(rhs, Option::None, ast, res_map, ext_env, 32u32),
+                };
+                (t, t)
+            }
+            _ => {
+                let t = self.const_int_ty(e, want, ast, res_map, ext_env, 32u32);
+                (t, t)
+            }
+        }
+    }
+
+    fn report_const(&self, e: ExprId, ast: &AstArena, msg: &str) with Diag + Alloc {
+        let span = match ast.exprs.get(e) {
+            Option::Some(x) => Option::Some(x.span),
+            Option::None => Option::None,
+        };
+        emit_type_diag("const-overflow", DiagSeverity::Error, msg, span, Option::None);
+    }
+
+    /// Checks the constant expression `e`, whose type is `want`.
+    fn check_const_expr(&self, e: ExprId, want: Option<IntTy>, ast: &AstArena, res_map: &ResolveMap, ext_env: &WorkspaceTypeEnv, fuel: u32) with Diag + Alloc
+        decreases fuel
+    {
+        if fuel == 0u32 {
+            self.report_const(e, ast, "this constant is nested too deeply to check");
+            return;
+        }
+        let next = fuel - 1u32;
+        let Option::Some(x) = ast.exprs.get(e) else { return; };
+        let params: HashMap<DefId, u32> = HashMap::new();
+        if let ConstEv::Trap(at) = self.const_eval(e, want, ast, res_map, &params, ext_env, 64u32) {
+            self.report_const(at, ast, "this constant operation traps at run time");
+            return;
+        }
+        match &x.kind {
+            ExprKind::Binary { op, lhs, rhs } => {
+                let (lt, rt) = self.const_operand_tys(e, *op, *lhs, *rhs, want, ast, res_map, ext_env);
+                self.check_const_expr(*lhs, lt, ast, res_map, ext_env, next);
+                self.check_const_expr(*rhs, rt, ast, res_map, ext_env, next);
+            }
+            ExprKind::Unary { operand, .. } => {
+                let t = self.const_int_ty(*operand, want, ast, res_map, ext_env, 32u32);
+                self.check_const_expr(*operand, t, ast, res_map, ext_env, next);
+            }
+            ExprKind::Cast { expr, .. } => {
+                let t = self.const_int_ty(*expr, Option::None, ast, res_map, ext_env, 32u32);
+                self.check_const_expr(*expr, t, ast, res_map, ext_env, next);
+            }
+            ExprKind::Array(elems) => for i in 0usize..elems.len() {
+                self.check_const_expr(elems[i], want, ast, res_map, ext_env, next);
+            },
+            ExprKind::Repeat { elem, .. } => {
+                self.check_const_expr(*elem, want, ast, res_map, ext_env, next);
+            }
+            ExprKind::Index { base, index } => {
+                self.check_const_expr(*base, want, ast, res_map, ext_env, next);
+                self.check_const_expr(*index, Option::Some(IntTy::Usize), ast, res_map, ext_env, next);
+            }
+            ExprKind::Block(bid) => if let Option::Some(blk) = ast.blocks.get(*bid) {
+                if blk.stmts.len() > 0u32 {
+                    self.report_const(e, ast, "statements in a constant are not evaluated as the machine runs them");
+                }
+                if let Option::Some(t) = blk.tail {
+                    self.check_const_expr(t, want, ast, res_map, ext_env, next);
+                }
+            },
+            ExprKind::Labeled { body, .. } => {
+                self.check_const_expr(*body, want, ast, res_map, ext_env, next);
+            }
+            ExprKind::If { .. } | ExprKind::Match { .. } | ExprKind::Loop { .. } | ExprKind::While { .. } | ExprKind::For { .. } => {
+                self.report_const(e, ast, "branches and loops in a constant are not evaluated as the machine runs them");
+            }
+            ExprKind::Call { args, .. } => for i in 0usize..args.len() {
+                self.check_const_expr(args[i].expr, Option::None, ast, res_map, ext_env, next);
+            },
+            ExprKind::MethodCall { receiver, args, .. } => {
+                let t = self.const_int_ty(*receiver, Option::None, ast, res_map, ext_env, 32u32);
+                self.check_const_expr(*receiver, t, ast, res_map, ext_env, next);
+                for i in 0usize..args.len() {
+                    self.check_const_expr(args[i].expr, Option::None, ast, res_map, ext_env, next);
+                }
+            }
+            ExprKind::Tuple(elems) => for i in 0usize..elems.len() {
+                self.check_const_expr(elems[i].expr, Option::None, ast, res_map, ext_env, next);
+            },
+            ExprKind::StructLit { fields, .. } => for i in 0usize..fields.len() {
+                if let FieldInitAst::Field { value: Option::Some(v), .. } = &fields[i] {
+                    self.check_const_expr(*v, Option::None, ast, res_map, ext_env, next);
+                }
+            },
+            _ => {}
+        }
+    }
+
+    /// A constant's folded value must fit its declared integer type.
+    fn check_const_range(
+        &mut self,
+        declared: TyId,
+        value: ExprId,
+        span: Span,
+        ast: &AstArena,
+        res_map: &ResolveMap,
+        ext_env: &WorkspaceTypeEnv,
+    ) with Diag + Alloc {
+        let Option::Some(it) = self.exec_int_ty(declared) else {
+            return;
+        };
+        let cmap: HashMap<DefId, u32> = HashMap::new();
+        if let ConstVal::U64(n) = self.eval_const_expr(value, Option::Some(it), ast, res_map, &cmap, ext_env) {
+            if !int_value_fits(it, false, Option::Some(n)) {
+                self.report_lit_range(span);
+            }
+        }
+    }
+
+    fn record_const_val(
+        &mut self,
+        def_id: DefId,
+        ty: TypeId,
+        value: ExprId,
+        ast: &AstArena,
+        res_map: &ResolveMap,
+        ext_env: &WorkspaceTypeEnv,
+    ) with Alloc {
+        if let Option::Some(it) = self.const_want(ty, ast) {
+            let _ = self.const_prim_tys.insert(def_id, it);
+        }
+        if self.const_vals.contains_key(&def_id) {
+            return;
+        }
+        let cmap: HashMap<DefId, u32> = HashMap::new();
+        let want = self.const_decl_int_ty(Option::Some(def_id), ty, ast);
+        let cv = self.eval_const_expr(value, want, ast, res_map, &cmap, ext_env);
+        match cv {
+            ConstVal::U64(_) | ConstVal::I64(_) | ConstVal::Bool(_) => {
+                self.const_val_keys.push(def_id);
+                let _ = self.const_vals.insert(def_id, cv);
+            }
+            _ => {}
         }
     }
 
@@ -10586,7 +23049,7 @@ impl TypeChecker {
         self.current_trait_assoc_defs.clear();
         self.current_trait_supertrait_names.clear();
         self.self_assoc_eq_bounds.clear();
-        let tname = self.decl_ident_name(tr.name);
+        let tname = self.declared_trait_ident(tr.name, ext_env);
         for mi in 0usize..tr.members.len() {
             if let TraitMemberKind::AssocType { name, .. } = &tr.members[mi].kind {
                 if let Option::Some(ad) = self.decl_ident_def(*name) {
@@ -10605,15 +23068,9 @@ impl TypeChecker {
             }
         }
         for si in 0usize..tr.supertraits.len() {
-            if let BoundAst::Trait { path, .. } = &tr.supertraits[si] {
-                if path.segs.len() > 0usize {
-                    if let PathSegKind::Ident(sp) = path.segs[path.segs.len() - 1usize].kind {
-                        let st_name = self.span_ident(sp);
-                        if !st_name.is_empty() {
-                            self.current_trait_supertrait_names.push(st_name);
-                        }
-                    }
-                }
+            let st_name = self.bound_trait_name(&tr.supertraits[si], res_map, ext_env);
+            if !st_name.is_empty() {
+                self.current_trait_supertrait_names.push(st_name);
             }
         }
         let (pmap, cmap) = self.setup_generic_bounds_with_parent(
@@ -10695,7 +23152,7 @@ impl TypeChecker {
         ext_env: &WorkspaceTypeEnv,
         table: &mut TypeTable,
         limit: u32,
-    ) with Alloc
+    ) with Alloc + Diag
         decreases limit
     {
         if limit == 0u32 {
@@ -10717,10 +23174,24 @@ impl TypeChecker {
                     self.mark_ghost_def(def_id);
                     self.mark_copy_def(def_id);
                 }
+                self.index_local_owner(it, ast);
+                match &it.kind {
+                    ItemKind::Struct(_) | ItemKind::Enum(_) => {
+                        let _ = self.local_adts.insert(def_id, true);
+                    }
+                    _ => {}
+                }
+                // Each trait a `#[derive(..)]` names is implemented, which picks a method of that
+                // name between traits.
+                if self.local_adts.contains_key(&def_id) {
+                    self.note_derived_pairs(it, def_id, ast, res_map, ext_env, table);
+                }
                 // Record `#[derive(...)]` `Copy` marker on structs/enums via `#[lang("copy")]`.
+                // Only `derive`: the back ends move a value that `#[allow(Copy)]` names.
                 for ai in 0u32..it.meta.attrs.len() {
                     let aid = it.meta.attrs.at(ai);
                     if let Option::Some(a) = ast.attrs.get(aid) {
+                        if !self.is_derive_attr(a) { continue; }
                         if let Option::Some(args) = &a.args {
                             for gi in 0usize..args.len() {
                                 match &args[gi] {
@@ -10801,7 +23272,8 @@ impl TypeChecker {
                             self.const_ty_keys.push(def_id);
                         }
                         let _ = self.const_tys.insert(def_id, ct);
-                        let cv = self.eval_const_expr(c.value, ast, res_map, &cmap, ext_env);
+                        let want = self.const_decl_int_ty(Option::Some(def_id), c.ty, ast);
+                        let cv = self.eval_const_expr(c.value, want, ast, res_map, &cmap, ext_env);
                         match cv {
                             ConstVal::U64(_) | ConstVal::I64(_) | ConstVal::Bool(_) => {
                                 if !self.const_vals.contains_key(&def_id) {
@@ -10830,14 +23302,21 @@ impl TypeChecker {
                             ext_env,
                         );
                         let mut f_tys: Vec<TyId> = Vec::new();
+                        let mut ghost_f_tys: Vec<TyId> = Vec::new();
                         let mut tuple_f_tys: Vec<TyId> = Vec::new();
                         let mut is_tuple_struct = false;
+                        let mut token_names: Vec<String> = Vec::new();
+                        let mut holds_token = false;
                         match &s.body {
                             StructBodyAst::Record(fs) => {
                                 for i in 0usize..fs.len() {
                                     match &fs[i] {
                                         FieldDeclAst::Field { is_ghost: fg, name, ty, .. } => {
                                             let lt = self.lower_type(*ty, ast, res_map, &pmap, &cmap, ext_env, 32u32);
+                                            if *fg && self.holds_linear(lt, ext_env, 16u32) {
+                                                holds_token = true;
+                                                token_names.push(self.decl_ident_name(*name));
+                                            }
                                             let fname = self.decl_ident_name(*name);
                                             if !fname.is_empty() {
                                                 let fk = (def_id, fname.clone());
@@ -10846,7 +23325,9 @@ impl TypeChecker {
                                                 }
                                                 let _ = self.adt_named_fields.insert(fk, lt);
                                             }
-                                            if !(*fg) {
+                                            if *fg {
+                                                ghost_f_tys.push(lt);
+                                            } else {
                                                 f_tys.push(lt);
                                             }
                                         }
@@ -10859,17 +23340,44 @@ impl TypeChecker {
                                 for i in 0usize..fs.len() {
                                     let lt = self.lower_type(fs[i].ty, ast, res_map, &pmap, &cmap, ext_env, 32u32);
                                     tuple_f_tys.push(lt);
-                                    if !fs[i].is_ghost {
+                                    if fs[i].is_ghost {
+                                        ghost_f_tys.push(lt);
+                                        if self.holds_linear(lt, ext_env, 16u32) {
+                                            holds_token = true;
+                                        }
+                                    } else {
                                         f_tys.push(lt);
                                     }
                                 }
                             }
                             StructBodyAst::Unit => {}
                         }
+                        if holds_token {
+                            self.note_token_fields(def_id, def_id, &token_names, s.generics.as_slice(), it.span, res_map, ext_env, table);
+                        }
                         if !self.adt_fields.contains_key(&def_id) {
                             self.adt_field_keys.push(def_id);
                         }
+                        self.require_linear_owner(def_id, &f_tys, it.span, ext_env);
+                        self.ghost_owners.push(GhostOwner { def: def_id, tys: ghost_f_tys, span: it.span });
                         let _ = self.adt_fields.insert(def_id, f_tys);
+                        if let StructBodyAst::Record(fs) = &s.body {
+                            // The layout order of HIR items: `ghost` fields last.
+                            let mut order: Vec<String> = Vec::with_capacity(fs.len());
+                            for pass in 0u32..2u32 {
+                                for i in 0usize..fs.len() {
+                                    if let FieldDeclAst::Field { is_ghost: fg, name, .. } = &fs[i] {
+                                        if *fg == (pass == 1u32) {
+                                            order.push(self.decl_ident_name(*name));
+                                        }
+                                    }
+                                }
+                            }
+                            if !self.struct_field_order.contains_key(&def_id) {
+                                self.struct_field_order_keys.push(def_id);
+                            }
+                            let _ = self.struct_field_order.insert(def_id, order);
+                        }
                         if is_tuple_struct {
                             if !self.struct_tuple_fields.contains_key(&def_id) {
                                 self.struct_tuple_field_keys.push(def_id);
@@ -10894,7 +23402,9 @@ impl TypeChecker {
                             res_map,
                             ext_env,
                         );
+                        self.check_discriminants(&en.variants, ast, res_map, &cmap, ext_env);
                         let mut all_fields: Vec<TyId> = Vec::new();
+                        let mut ghost_fields: Vec<TyId> = Vec::new();
                         let mut var_defs: Vec<DefId> = Vec::new();
                         for vi in 0usize..en.variants.len() {
                             let vdef = match self.decl_ident_def(en.variants[vi].name) {
@@ -10903,12 +23413,18 @@ impl TypeChecker {
                             };
                             let mut vt_fields: Vec<TyId> = Vec::new();
                             let mut is_tuple_var = false;
+                            let mut token_names: Vec<String> = Vec::new();
+                            let mut holds_token = false;
                             match &en.variants[vi].body {
                                 StructBodyAst::Record(fs) => {
                                     for i in 0usize..fs.len() {
                                         match &fs[i] {
                                             FieldDeclAst::Field { is_ghost: fg, name, ty, .. } => {
                                                 let lt = self.lower_type(*ty, ast, res_map, &pmap, &cmap, ext_env, 32u32);
+                                                if *fg && self.holds_linear(lt, ext_env, 16u32) {
+                                                    holds_token = true;
+                                                    token_names.push(self.decl_ident_name(*name));
+                                                }
                                                 let fname = self.decl_ident_name(*name);
                                                 if !fname.is_empty() {
                                                     let fk = (vdef, fname.clone());
@@ -10917,7 +23433,9 @@ impl TypeChecker {
                                                     }
                                                     let _ = self.adt_named_fields.insert(fk, lt);
                                                 }
-                                                if !(*fg) {
+                                                if *fg {
+                                                    ghost_fields.push(lt);
+                                                } else {
                                                     all_fields.push(lt);
                                                 }
                                             }
@@ -10930,12 +23448,20 @@ impl TypeChecker {
                                     for i in 0usize..fs.len() {
                                         let lt = self.lower_type(fs[i].ty, ast, res_map, &pmap, &cmap, ext_env, 32u32);
                                         vt_fields.push(lt);
-                                        if !fs[i].is_ghost {
+                                        if fs[i].is_ghost {
+                                            ghost_fields.push(lt);
+                                            if self.holds_linear(lt, ext_env, 16u32) {
+                                                holds_token = true;
+                                            }
+                                        } else {
                                             all_fields.push(lt);
                                         }
                                     }
                                 }
                                 StructBodyAst::Unit => {}
+                            }
+                            if holds_token {
+                                self.note_token_fields(def_id, vdef, &token_names, en.generics.as_slice(), it.span, res_map, ext_env, table);
                             }
                             var_defs.push(vdef);
                             if !self.variant_parent.contains_key(&vdef) {
@@ -10952,6 +23478,8 @@ impl TypeChecker {
                         if !self.adt_fields.contains_key(&def_id) {
                             self.adt_field_keys.push(def_id);
                         }
+                        self.require_linear_owner(def_id, &all_fields, it.span, ext_env);
+                        self.ghost_owners.push(GhostOwner { def: def_id, tys: ghost_fields, span: it.span });
                         let _ = self.adt_fields.insert(def_id, all_fields);
                         if !self.enum_variants.contains_key(&def_id) {
                             self.enum_variant_keys.push(def_id);
@@ -10968,7 +23496,16 @@ impl TypeChecker {
                             ext_env,
                         );
                         let sig = self.build_fn_sig(def_id, f, is_ghost, false, ast, res_map, &pmap, &cmap, ext_env);
+                        self.note_unbounded(&sig, &[], f.generics.as_slice(), f.tail.where_preds.len(), ext_env, res_map);
                         TypeChecker::record_fn_sig(table, def_id, sig);
+                        self.note_discard_params(def_id, &[], f.generics.as_slice(), table);
+                        self.note_eff_heads(def_id, f, false, 0usize, Option::None, table);
+                        let wheres = self.where_bounds(f.tail.where_preds.as_slice(), ast, res_map, &pmap, &cmap, ext_env);
+                        self.note_generics(def_id, &[], f.generics.as_slice(), "", false, &wheres, res_map, ext_env, table);
+                        self.note_callee_bargs(def_id, &[], f.tail.where_preds.as_slice(), ast, res_map, &pmap, &cmap, ext_env, table);
+                        self.note_fn_bounds(def_id, &[], f.generics.as_slice(), f.tail.where_preds.as_slice(), ast, res_map, &pmap, &cmap, ext_env, table);
+                        self.note_proj_sig(def_id, f, &wheres, ast, res_map, ext_env, table);
+                        self.record_once_params(def_id, &[], f.generics.as_slice(), f.tail.where_preds.as_slice(), ast, ext_env, res_map, table);
                     }
                     ItemKind::Law(l) => {
                         self.record_fn_param_kinds(def_id, l.generics.as_slice());
@@ -11027,7 +23564,37 @@ impl TypeChecker {
                                     let mg = is_ghost || tr.members[mi].mods.ghost_span.is_some();
                                     let sig = self.build_fn_sig(md, f, mg, false, ast, res_map, &mpmap, &mcmap, ext_env);
                                     TypeChecker::record_fn_sig(table, md, sig);
-                                    if let Option::Some(mname) = self.def_names.get(&md) {
+                                    self.note_discard_params(md, tr.generics.as_slice(), f.generics.as_slice(), table);
+                                    let mut params = 0usize;
+                                    for gi in 0usize..tr.generics.len() {
+                                        if let GenericParamAst::Type { .. } = &tr.generics[gi] { params += 1usize; }
+                                    }
+                                    self.note_eff_heads(md, f, true, params, Option::None, table);
+                                    self.record_once_params(
+                                        md, tr.generics.as_slice(), f.generics.as_slice(), f.tail.where_preds.as_slice(),
+                                        ast, ext_env, res_map, table,
+                                    );
+                                    let none: Vec<GenericParamAst> = Vec::new();
+                                    self.note_recv_effect_heads(md, f, none.as_slice(), trait_self, ast, table);
+                                    let tname = self.declared_trait_ident(tr.name, ext_env);
+                                    let wheres = self.where_bounds(f.tail.where_preds.as_slice(), ast, res_map, &mpmap, &mcmap, ext_env);
+                                    self.note_generics(md, tr.generics.as_slice(), f.generics.as_slice(), tname.as_str(), true, &wheres, res_map, ext_env, table);
+                                    self.note_callee_bargs(md, &[], f.tail.where_preds.as_slice(), ast, res_map, &mpmap, &mcmap, ext_env, table);
+                                    self.note_fn_bounds(md, tr.generics.as_slice(), f.generics.as_slice(), f.tail.where_preds.as_slice(), ast, res_map, &mpmap, &mcmap, ext_env, table);
+                                    let takes = match &f.params.self_param { Option::Some(sp) => !sp.is_ref || sp.is_mut, Option::None => false };
+                                    if takes {
+                                        let note = self.empty_note(TypeChecker::blanket_key());
+                                        let k = TypeChecker::taking_key(self.decl_ident_name(f.name).as_str());
+                                        TypeChecker::put_trait_note(TypeChecker::blanket_key(), k, note, table);
+                                    }
+                                    if f.body.is_some() && !mg {
+                                        let _ = table.default_methods.insert(md, true);
+                                    }
+                                    let found_name = match self.def_names.get(&md) {
+                                        Option::Some(n) => Option::Some(n.clone()),
+                                        Option::None => Option::None,
+                                    };
+                                    if let Option::Some(mname) = found_name {
                                         let key = (def_id, mname.clone());
                                         if let Option::Some(sref) = table.fn_sigs.get(&md) {
                                             let mut p_copy: Vec<TyId> = Vec::with_capacity(sref.param_tys.len());
@@ -11059,6 +23626,7 @@ impl TypeChecker {
                                 }
                             }
                         }
+                        self.record_trait_notes(def_id, tr, ast, res_map, ext_env, table);
                         self.current_trait_assoc_defs.clear();
                         self.current_trait_supertrait_names.clear();
                         self.self_assoc_eq_bounds.clear();
@@ -11072,6 +23640,16 @@ impl TypeChecker {
                             res_map,
                             ext_env,
                         );
+                        let mut relaxed: Vec<u32> = Vec::new();
+                        let mut p = 0u32;
+                        while p < 64u32
+                            decreases 64u32 - p
+                        {
+                            if let Option::Some(b) = self.param_bounds.get(&p) {
+                                if !b.discard { relaxed.push(p); }
+                            }
+                            p += 1u32;
+                        }
                         for mi in 0usize..ef.members.len() {
                             match &ef.members[mi].kind {
                                 EffectMemberKind::Op(op) => {
@@ -11086,11 +23664,31 @@ impl TypeChecker {
                                             Option::Some(r) => self.lower_ret_type(r, ast, res_map, &pmap, &cmap, ext_env, 32u32),
                                             Option::None => (self.alloc_unit(), false),
                                         };
+                                        // A handler arm consumes what its parameters' types say is
+                                        // linear, which a `?Discard` parameter does not say.
+                                        for pi in 0usize..param_tys.len() {
+                                            let mut hidden = false;
+                                            for r in 0usize..relaxed.len() {
+                                                hidden = hidden || self.may_own_param(param_tys[pi], relaxed[r], 16u32);
+                                            }
+                                            if hidden {
+                                                emit_type_diag(
+                                                    "linear-effect-arg",
+                                                    DiagSeverity::Error,
+                                                    "an effect operation cannot take a `?Discard` type parameter: a handler may drop it",
+                                                    Option::Some(ef.members[mi].span),
+                                                    Option::None,
+                                                );
+                                            }
+                                        }
                                         let op_name = self.decl_ident_name(op.name);
                                         let mut p_copy: Vec<TyId> = Vec::with_capacity(param_tys.len());
                                         for pi in 0usize..param_tys.len() { p_copy.push(param_tys[pi]); }
                                         let mut pg_copy: Vec<bool> = Vec::with_capacity(param_is_ghost.len());
                                         for pi in 0usize..param_is_ghost.len() { pg_copy.push(param_is_ghost[pi]); }
+                                        let ename = self.decl_ident_name(ef.name);
+                                        let mut op_row = EffectRow::empty();
+                                        op_row.push_unique(EffectAtom::Written(ename.clone()));
                                         TypeChecker::record_fn_sig(
                                             table,
                                             od,
@@ -11100,7 +23698,7 @@ impl TypeChecker {
                                                 param_is_ghost,
                                                 exec_ret_ty,
                                                 ghost_ret_tys: Vec::new(),
-                                                effect_row: EffectRow::empty(),
+                                                effect_row: op_row,
                                                 has_self_ref: false,
                                                 has_self_mut_ref: false,
                                                 self_param_ty: Option::None,
@@ -11108,11 +23706,15 @@ impl TypeChecker {
                                                 is_law: false,
                                             },
                                         );
+                                        let none: Vec<GenericParamAst> = Vec::new();
+                                        self.note_discard_params(od, ef.generics.as_slice(), none.as_slice(), table);
                                         if !op_name.is_empty() {
                                             let key = (def_id, op_name.clone());
                                             if !table.inherent_methods.contains_key(&key) {
                                                 table.inherent_method_keys.push((def_id, op_name));
                                             }
+                                            let mut inh_row = EffectRow::empty();
+                                            inh_row.push_unique(EffectAtom::Written(ename.clone()));
                                             let _ = table.inherent_methods.insert(
                                                 key,
                                                 FnSigTy {
@@ -11121,7 +23723,7 @@ impl TypeChecker {
                                                     param_is_ghost: pg_copy,
                                                     exec_ret_ty,
                                                     ghost_ret_tys: Vec::new(),
-                                                    effect_row: EffectRow::empty(),
+                                                    effect_row: inh_row,
                                                     has_self_ref: false,
                                                     has_self_mut_ref: false,
                                                     self_param_ty: Option::None,
@@ -11219,16 +23821,63 @@ impl TypeChecker {
                         let saved_self = self.current_self_ty;
                         self.current_self_ty = Option::Some(self_ty);
                         let mut impl_is_ghost = is_ghost || self.ty_is_ghost(self_ty, ext_env);
+                        // Associated constants: types, values, and the `(self type, name)` index.
+                        for mi in 0usize..im.members.len() {
+                            if let ImplMemberKind::AssocConstDef { name, ty, value } = &im.members[mi].kind {
+                                if let Option::Some(d) = self.decl_ident_def(*name) {
+                                    let lt = self.lower_type(*ty, ast, res_map, &pmap, &cmap, ext_env, 32u32);
+                                    if !self.const_tys.contains_key(&d) {
+                                        self.const_ty_keys.push(d);
+                                    }
+                                    let _ = self.const_tys.insert(d, lt);
+                                    self.record_const_val(d, *ty, *value, ast, res_map, ext_env);
+                                    if let Option::Some(sd) = self_def {
+                                        let cname = self.decl_ident_name(*name);
+                                        if !cname.is_empty() {
+                                            let key = (sd, cname.clone());
+                                            // An inherent constant wins over a trait-impl one.
+                                            if !table.assoc_consts.contains_key(&key) {
+                                                table.assoc_const_keys.push((sd, cname));
+                                                let _ = table.assoc_consts.insert(key, d);
+                                            } else if im.trait_ty.is_none() {
+                                                let _ = table.assoc_consts.insert(key, d);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        let wheres = self.where_bounds(im.where_preds.as_slice(), ast, res_map, &pmap, &cmap, ext_env);
+                        for i in 0usize..wheres.len() { self.caller_wheres.push((wheres[i].0, wheres[i].1.clone())); }
+                        self.refuse_unchecked_fn_bounds(im, ast);
+                        self.note_impl_block(im, it.span, self_ty, method_self_key, ast, res_map, &pmap, &cmap, ext_env, table);
                         match im.trait_ty {
                             Option::Some(tt) => match res_map.type_res.get(&tt) {
                                 Option::Some(Resolution::Def(_, trait_def)) => {
                                     let ctd = ext_env.canonical_def(*trait_def);
+                                    if let Option::Some(home) = self.orphan_home {
+                                        if !self.impl_is_homed(home, *trait_def, self_ty, tt, ast, res_map, ext_env) {
+                                            emit_type_diag(
+                                                "orphan-impl",
+                                                DiagSeverity::Error,
+                                                "an `impl` of another crate's trait must be for a type of this crate",
+                                                Option::Some(it.span),
+                                                Option::None,
+                                            );
+                                        }
+                                    }
                                     if self.is_ghost_def(ctd, ext_env) {
                                         impl_is_ghost = true;
                                     }
                                     if let Option::Some(sd) = self_def {
                                         if self.is_lang_def("copy", ctd, ext_env) {
                                             self.mark_copy_def(sd);
+                                            if !crate::loans::impl_has_conditional_copy_bound(im.generics.as_slice(), im.where_preds.as_slice())
+                                                && !crate::loans::impl_self_fixes_args(im.self_ty, ast, res_map)
+                                            {
+                                                let note = self.empty_note(sd);
+                                                TypeChecker::put_trait_note(sd, String::from_str("#uncond-copy"), note, table);
+                                            }
                                         }
                                         if !self.trait_impl_pairs.contains_key(&(sd, ctd)) {
                                             self.trait_impl_pair_keys.push((sd, ctd));
@@ -11241,8 +23890,17 @@ impl TypeChecker {
                                     let mut drop_row: Option<EffectRow> = Option::None;
                                     for mi in 0usize..im.members.len() {
                                         match &im.members[mi].kind {
-                                            ImplMemberKind::AssocTyDef { ty, .. } => {
+                                            ImplMemberKind::AssocTyDef { name, ty } => {
                                                 let lt = self.lower_type(*ty, ast, res_map, &pmap, &cmap, ext_env, 32u32);
+                                                self.bind_early_proj(self_ty, im.generics.len(), tt, *trait_def, *name, lt, ast, ext_env);
+                                                if let Option::Some(sd) = self_def {
+                                                    let mut key = String::from_str("#assoc ");
+                                                    key.push_str(self.decl_ident_name(*name).as_str());
+                                                    let mut note = self.empty_note(sd);
+                                                    note.exec_ret_ty = lt;
+                                                    TypeChecker::put_trait_note(sd, key, note, table);
+                                                    let _ = self.impl_assocs.insert((sd, self.decl_ident_name(*name)), lt);
+                                                }
                                                 let adef = DefId::new(ctd.krate, u32::truncate(mi));
                                                 assoc_tys.push((adef, lt));
                                                 match self_def {
@@ -11275,15 +23933,42 @@ impl TypeChecker {
                                                     Option::None => {}
                                                 }
                                             }
-                                            ImplMemberKind::AssocEffDef { explicit_empty, .. } => {
-                                                let row = if *explicit_empty {
-                                                    EffectRow::empty()
-                                                } else {
-                                                    EffectRow::empty()
-                                                };
-                                                drop_row = Option::Some(row);
+                                            ImplMemberKind::AssocEffDef { name, effects, explicit_empty } => {
+                                                if let Option::Some((sd, fixes)) = self.effect_self(im, self_ty, ast, res_map) {
+                                                    let a = self.decl_ident_name(*name);
+                                                    self.note_written_effect(sd, a.as_str(), effects, *explicit_empty, fixes, ext_env, table);
+                                                }
+                                                drop_row = Option::Some(self.drop_row_of(effects, *explicit_empty));
                                             }
                                             _ => {}
+                                        }
+                                    }
+                                    // An associated effect the `impl` leaves out is `()`.
+                                    if let Option::Some((sd, _)) = self.effect_self(im, self_ty, ast, res_map) {
+                                        let decl = String::from_str("#assoc-effects");
+                                        let names: Vec<String> = match table.trait_methods.get(&(ctd, decl.clone())) {
+                                            Option::Some(n) => TypeChecker::written_names(&n.effect_row),
+                                            Option::None => match ext_env.trait_methods.get(&(ctd, decl)) {
+                                                Option::Some(n) => TypeChecker::written_names(&n.effect_row),
+                                                Option::None => Vec::new(),
+                                            },
+                                        };
+                                        for e in 0usize..names.len() {
+                                            let mut given = false;
+                                            for mi in 0usize..im.members.len() {
+                                                if let ImplMemberKind::AssocEffDef { name, .. } = &im.members[mi].kind {
+                                                    if self.decl_ident_name(*name).as_str() == names[e].as_str() { given = true; }
+                                                }
+                                            }
+                                            if !given {
+                                                let none: Vec<EffectRefAst> = Vec::new();
+                                                self.note_written_effect(sd, names[e].as_str(), &none, true, false, ext_env, table);
+                                            }
+                                        }
+                                    }
+                                    if let Option::Some(sd) = self_def {
+                                        if self.is_lang_def("drop", ctd, ext_env) {
+                                            let _ = self.drop_impls.insert(sd, true);
                                         }
                                     }
                                     match (self_def, &drop_row) {
@@ -11309,6 +23994,20 @@ impl TypeChecker {
                             },
                             Option::None => {}
                         }
+                        // The rows the methods of a trait declared elsewhere have, for the
+                        // narrowing check of `lower_hir`, which sees only these files' traits.
+                        if let Option::Some(tt) = im.trait_ty {
+                            if let Option::Some(Resolution::Def(_, trait_def)) = res_map.type_res.get(&tt) {
+                                let ctd = ext_env.canonical_def(*trait_def);
+                                for mi in 0usize..im.members.len() {
+                                    let ImplMemberKind::Fn(f) = &im.members[mi].kind else { continue; };
+                                    let mname = self.decl_ident_name(f.name);
+                                    if let Option::Some(sig) = ext_env.trait_methods.get(&(ctd, mname.clone())) {
+                                        table.impl_trait_rows.push((tt.index(), mname, sig.effect_row.clone_row()));
+                                    }
+                                }
+                            }
+                        }
                         // Collect all inherent and trait impl method signatures (`table.fn_sigs` + `inherent_methods`).
                         for mi in 0usize..im.members.len() {
                             if let ImplMemberKind::Fn(f) = &im.members[mi].kind {
@@ -11325,8 +24024,12 @@ impl TypeChecker {
                                         // do not receive a resolver `DefInfo`; synthesize a stable method DefId.
                                         let nm = self.decl_ident_name(f.name);
                                         if method_self_key.is_some() && !nm.is_empty() {
-                                            let synth = DefId::new(CrateId::LOCAL, self.next_synth_method_def);
-                                            self.next_synth_method_def = self.next_synth_method_def.wrapping_add(1u32);
+                                            // From where the method is, so that no two checkers
+                                            // give two methods one id: notes are keyed by it.
+                                            let at = im.members[mi].span;
+                                            let synth = DefId::new(CrateId::LOCAL, 0x7100_0000u32
+                                                .wrapping_add(at.file.index().wrapping_shl(20u32))
+                                                .wrapping_add(at.lo >> 2u32));
                                             (Option::Some(synth), nm)
                                         } else {
                                             (Option::None, nm)
@@ -11344,7 +24047,36 @@ impl TypeChecker {
                                     );
                                     let mg = impl_is_ghost || im.members[mi].mods.ghost_span.is_some();
                                     let sig = self.build_fn_sig(md, f, mg, false, ast, res_map, &mpmap, &mcmap, ext_env);
+                                    self.note_unbounded(&sig, im.generics.as_slice(), f.generics.as_slice(), im.where_preds.len() + f.tail.where_preds.len(), ext_env, res_map);
                                     TypeChecker::record_fn_sig(table, md, sig);
+                                    self.note_discard_params(md, im.generics.as_slice(), f.generics.as_slice(), table);
+                                    self.note_eff_heads(md, f, false, 0usize, Option::Some(self_ty), table);
+                                    self.record_once_params(
+                                        md, im.generics.as_slice(), f.generics.as_slice(), f.tail.where_preds.as_slice(),
+                                        ast, ext_env, res_map, table,
+                                    );
+                                    self.record_once_params_where(md, im.where_preds.as_slice(), ext_env, res_map, table);
+                                    self.note_recv_effect_heads(md, f, im.generics.as_slice(), self_ty, ast, table);
+                                    let tname = match im.trait_ty {
+                                        Option::Some(tt) => match res_map.type_res.get(&tt) {
+                                            Option::Some(Resolution::Def(_, td)) => self.trait_ident(*td, String::from_str("?"), ext_env),
+                                            _ => String::from_str("?"),
+                                        },
+                                        Option::None => String::new(),
+                                    };
+                                    let mut wheres = self.where_bounds(im.where_preds.as_slice(), ast, res_map, &mpmap, &mcmap, ext_env);
+                                    let own = self.where_bounds(f.tail.where_preds.as_slice(), ast, res_map, &mpmap, &mcmap, ext_env);
+                                    for i in 0usize..own.len() { wheres.push((own[i].0, own[i].1.clone())); }
+                                    self.note_generics(md, im.generics.as_slice(), f.generics.as_slice(), tname.as_str(), false, &wheres, res_map, ext_env, table);
+                                    self.note_callee_bargs(md, im.where_preds.as_slice(), f.tail.where_preds.as_slice(), ast, res_map, &mpmap, &mcmap, ext_env, table);
+                                    self.note_fn_bounds(md, im.generics.as_slice(), f.generics.as_slice(), f.tail.where_preds.as_slice(), ast, res_map, &mpmap, &mcmap, ext_env, table);
+                                    self.note_fn_bounds(md, &[], &[], im.where_preds.as_slice(), ast, res_map, &mpmap, &mcmap, ext_env, table);
+                                    let takes = match &f.params.self_param { Option::Some(sp) => !sp.is_ref || sp.is_mut, Option::None => false };
+                                    if takes {
+                                        let note = self.empty_note(TypeChecker::blanket_key());
+                                        let k = TypeChecker::taking_key(self.decl_ident_name(f.name).as_str());
+                                        TypeChecker::put_trait_note(TypeChecker::blanket_key(), k, note, table);
+                                    }
                                     let mut record_keys: Vec<DefId> = Vec::new();
                                     if let Option::Some(sd) = method_self_key {
                                         record_keys.push(sd);
@@ -11358,7 +24090,25 @@ impl TypeChecker {
                                     if !mname_str.is_empty() {
                                         for rki in 0usize..record_keys.len() {
                                             let sd = record_keys[rki];
-                                            let key = (sd, mname_str.clone());
+                                            let mut key = (sd, mname_str.clone());
+                                            if im.trait_ty.is_none() {
+                                                let own = self.note_def(sd, ext_env);
+                                                let taken = match table.inherent_methods.get(&key) {
+                                                    Option::Some(s) => s.def != md,
+                                                    Option::None => false,
+                                                };
+                                                // An `impl` for other arguments of the type keeps the
+                                                // name; this method is kept under `name#`.
+                                                if taken && self.marked(own, "#own ", mname_str.as_str(), ext_env, table) {
+                                                    let mut alt = mname_str.clone();
+                                                    for _n in 0u32..64u32 {
+                                                        alt.push('#');
+                                                        if !table.inherent_methods.contains_key(&(sd, alt.clone())) { break; }
+                                                    }
+                                                    key = (sd, alt);
+                                                }
+                                                self.put_mark(own, "#own ", mname_str.as_str(), table);
+                                            }
                                             let should_record = im.trait_ty.is_none() || !table.inherent_methods.contains_key(&key);
                                             if should_record {
                                                 if let Option::Some(sref) = table.fn_sigs.get(&md) {
@@ -11427,7 +24177,7 @@ impl TypeChecker {
             param_tys.push(pt);
             param_is_ghost.push(is_ghost_fn || f.params.params[i].is_ghost);
         }
-        let (exec_ret_ty, ghost_ret_tys) = match &f.tail.ret {
+        let (exec_ret_ty, ghost_ret_tys): (TyId, Vec<TyId>) = match &f.tail.ret {
             Option::None => (self.alloc_unit(), Vec::new()),
             Option::Some(RetTypeAst::Unnamed(tid)) => {
                 (self.lower_type(*tid, ast, res_map, pmap, cmap, ext_env, 32u32), Vec::new())
@@ -11458,10 +24208,25 @@ impl TypeChecker {
             Option::None => (false, false),
         };
         let self_param_ty = self.compute_self_param_ty(f);
-        let effect_row = match &f.tail.row {
+        let mut effect_row = match &f.tail.row {
             Option::Some(r) => self.lower_row(r, res_map),
             Option::None => EffectRow::empty(),
         };
+        for gi in 0usize..f.generics.len() {
+            if let GenericParamAst::Effect { name, .. } = &f.generics[gi] {
+                let pname = self.span_ident(*name);
+                for ai in 0usize..effect_row.atoms.len() {
+                    let is_param = match &effect_row.atoms[ai] {
+                        EffectAtom::Written(n) => n.as_str() == pname.as_str(),
+                        _ => false,
+                    };
+                    if is_param {
+                        effect_row.atoms.update(ai, |a| { *a = EffectAtom::Written(String::from_str("!")); });
+                    }
+                }
+            }
+        }
+        self.note_absorbed_effects(f, ast, res_map, &mut effect_row);
         FnSigTy {
             def,
             param_tys,
@@ -11474,6 +24239,2215 @@ impl TypeChecker {
             self_param_ty,
             is_ghost_fn,
             is_law,
+        }
+    }
+
+    // ---- Trait `impl` signatures ----------------------------------------------------------------
+    //
+    // A generic caller reads only the trait's declaration, so an `impl` method takes and returns
+    // exactly what that declares.
+
+    /// The written name that `tree` renames to `name`, or empty.
+    fn use_renamed(&self, tree: &UseTree, name: &str, parent: &str, depth: u32) -> String with Alloc
+        decreases depth
+    {
+        if depth == 0u32 { return String::new(); }
+        let mut last = String::from_str(parent);
+        for i in 0usize..tree.prefix.segs.len() {
+            if let PathSegKind::Ident(sp) = tree.prefix.segs[i] { last = self.span_ident(sp); }
+        }
+        match &tree.kind {
+            UseTreeKind::Alias { alias, .. } => {
+                if self.span_ident(*alias).as_str() == name { last } else { String::new() }
+            }
+            UseTreeKind::Group(children) => {
+                for c in 0usize..children.len() {
+                    let r = self.use_renamed(&children[c], name, last.as_str(), depth - 1u32);
+                    if !r.is_empty() { return r; }
+                }
+                String::new()
+            }
+            _ => String::new(),
+        }
+    }
+
+    /// The name the bound written at `sp` stands for: what a `use .. as` of its file renames.
+    fn bound_name(&self, ast: &AstArena, sp: Span) -> String with Alloc {
+        let name = self.span_ident(sp);
+        for i in 0usize..ast.items.len() {
+            let Option::Some(it) = ast.items.get(Id::from_raw(u32::truncate(i))) else { continue; };
+            if it.span.file.0 != sp.file.0 { continue; }
+            let ItemKind::Use(tree) = &it.kind else { continue; };
+            let found = self.use_renamed(tree, name.as_str(), "", 16u32);
+            if !found.is_empty() { return found; }
+        }
+        name
+    }
+
+    /// The bounds of the type parameter `g` by name: `Copy`, `?Discard`.
+    fn param_bound_names(&self, ast: &AstArena, g: &GenericParamAst) -> Vec<String> with Alloc {
+        let mut out: Vec<String> = Vec::new();
+        if let GenericParamAst::Type { bounds, .. } = g {
+            for j in 0usize..bounds.len() {
+                let (path, relaxed) = match &bounds[j] {
+                    BoundAst::Relaxed(tp, _) => (tp, true),
+                    BoundAst::Trait { path, .. } => (path, false),
+                    _ => continue,
+                };
+                if path.segs.len() == 0usize { continue; }
+                if let PathSegKind::Ident(sp) = path.segs[path.segs.len() - 1usize].kind {
+                    let mut n = String::new();
+                    if relaxed { n.push('?'); }
+                    n.push_str(self.bound_name(ast, sp).as_str());
+                    out.push(n);
+                }
+            }
+        }
+        out
+    }
+
+    /// A key of `trait_methods` that no method name can spell: `#what method +++ text`.
+    fn trait_note_key(what: &str, method: &str, n: usize, text: &str) -> String with Alloc {
+        let mut k = String::from_str("#");
+        k.push_str(what);
+        k.push(' ');
+        k.push_str(method);
+        k.push(' ');
+        for _ in 0usize..n { k.push('+'); }
+        k.push(' ');
+        k.push_str(text);
+        k
+    }
+
+    /// The written `from` clause `l` without its blanks.
+    fn loans_text(&self, l: &LoanListAst) -> String with Alloc {
+        let sp = match l {
+            LoanListAst::Label(s) => *s,
+            LoanListAst::Sources(_, s) => *s,
+        };
+        let text = self.span_ident(sp);
+        let bs = text.as_bytes();
+        let mut out = String::new();
+        for i in 0usize..bs.len() {
+            if bs[i] != b' ' && bs[i] != b'\n' && bs[i] != b'\t' && bs[i] != b'\r' { out.push(bs[i] as char); }
+        }
+        out
+    }
+
+    /// The text at `sp` token by token, with each of `names` written as its mark.
+    fn normal_text(&self, sp: Span, names: &Vec<String>, marks: &Vec<String>) -> String with Alloc {
+        let text = self.span_ident(sp);
+        let bs = text.as_bytes();
+        let n = bs.len();
+        let mut out = String::new();
+        // Whether the token before was `.` or `::`, after which a name is a member.
+        let mut member = false;
+        let mut colon = false;
+        let mut i = 0usize;
+        while i < n
+            decreases n - i
+        {
+            let c = bs[i];
+            if c == b' ' || c == b'\n' || c == b'\t' || c == b'\r' { i += 1usize; continue; }
+            if c == b'/' && i + 1usize < n && bs[i + 1usize] == b'/' {
+                while i < n && bs[i] != b'\n' decreases n - i { i += 1usize; }
+                continue;
+            }
+            if c == b'_' || (c >= b'a' && c <= b'z') || (c >= b'A' && c <= b'Z') || (c >= b'0' && c <= b'9') {
+                let mut word = String::new();
+                while i < n && (bs[i] == b'_' || (bs[i] >= b'a' && bs[i] <= b'z') || (bs[i] >= b'A' && bs[i] <= b'Z')
+                    || (bs[i] >= b'0' && bs[i] <= b'9'))
+                    decreases n - i
+                {
+                    word.push(bs[i] as char);
+                    i += 1usize;
+                }
+                if !member {
+                    for k in 0usize..names.len() {
+                        if names[k] == word && k < marks.len() { word = marks[k].clone(); break; }
+                    }
+                }
+                out.push_str(word.as_str());
+                out.push(' ');
+                member = false;
+                colon = false;
+                continue;
+            }
+            member = c == b'.' || (c == b':' && colon);
+            colon = c == b':' && !colon;
+            out.push(c as char);
+            out.push(' ');
+            i += 1usize;
+        }
+        out
+    }
+
+    /// Marks for the type and const parameters of `generics` by position, `{letter}T{k}` and
+    /// `{letter}C{k}`.
+    fn generic_marks(&self, generics: &[GenericParamAst], letter: &str, out: &mut Vec<(DefId, String)>) with Alloc {
+        let mut tys = 0u32;
+        let mut consts = 0u32;
+        for i in 0usize..generics.len() {
+            let (sp, kind, k) = match &generics[i] {
+                GenericParamAst::Type { span, .. } => { tys = tys.wrapping_add(1u32); (*span, "T", tys) }
+                GenericParamAst::Const { span, .. } => { consts = consts.wrapping_add(1u32); (*span, "C", consts) }
+                _ => continue,
+            };
+            if let Option::Some(d) = self.span_to_def.get(&(sp.file.index(), sp.lo, sp.hi)) {
+                let mut mark = String::from_str(letter);
+                mark.push_str(kind);
+                TypeChecker::push_number(&mut mark, k);
+                out.push((*d, mark));
+            }
+        }
+    }
+
+    /// Appends `n` in base 16, written with the letters `a` to `p`.
+    fn push_number(out: &mut String, n: u32) with Alloc {
+        for s in 0u32..8u32 {
+            out.push((b'a' + u8::truncate((n >> (28u32 - 4u32 * s)) & 15u32)) as char);
+        }
+    }
+
+    /// What the name resolved as `r` stands for, the same for the same thing seen from anywhere.
+    fn name_mark(&self, r: &Resolution, ext_env: &WorkspaceTypeEnv, own: &Vec<(DefId, String)>) -> String with Alloc {
+        let (tag, def) = match r {
+            Resolution::Def(kind, d) => {
+                for i in 0usize..own.len() { if own[i].0 == *d { return own[i].1.clone(); } }
+                match kind {
+                    DefKind::GenericTypeParam | DefKind::GenericConstParam => ("?", *d),
+                    _ => ("D", *d),
+                }
+            }
+            Resolution::Generated(d, _) => ("G", *d),
+            Resolution::Local(_) => return String::from_str("L"),
+            Resolution::SelfType(_) => return String::from_str("S"),
+            Resolution::PrimTy(_) => return String::from_str("P"),
+            Resolution::PreStateOld => return String::from_str("O"),
+            _ => return String::from_str("?"),
+        };
+        let c = ext_env.canonical_def(self.canon_def(def));
+        let mut mark = String::from_str(tag);
+        TypeChecker::push_number(&mut mark, c.krate.0);
+        TypeChecker::push_number(&mut mark, c.index);
+        mark
+    }
+
+    /// Whether the path starts with `Self`.
+    fn self_path(segs: &Vec<GenericPathSeg>) -> bool {
+        if segs.len() == 0usize { return false; }
+        match segs[0usize].kind {
+            PathSegKind::SelfUpper(_) => true,
+            _ => false,
+        }
+    }
+
+    /// What each name written within `sp` resolves to, in the order the parser made the nodes: two
+    /// clauses written alike mean the same only where these agree. `Self` paths and method names
+    /// are resolved against the types, which `check_restated_names` covers.
+    fn clause_identity(&self, ast: &AstArena, sp: Span, res_map: &ResolveMap, ext_env: &WorkspaceTypeEnv, own: &Vec<(DefId, String)>) -> String with Alloc {
+        let mut out = String::new();
+        for i in 0usize..ast.exprs.len() {
+            let id: ExprId = Id::from_raw(u32::truncate(i));
+            let Option::Some(e) = ast.exprs.get(id) else { continue; };
+            if e.span.file.0 != sp.file.0 || e.span.lo < sp.lo || e.span.hi > sp.hi { continue; }
+            match &e.kind {
+                ExprKind::Path(p) => if TypeChecker::self_path(&p.segs) { out.push_str(" S"); continue; },
+                ExprKind::StructLit { path, .. } => if TypeChecker::self_path(&path.segs) { out.push_str(" S"); continue; },
+                // A cast to a name that is not a primitive's may mean another type elsewhere.
+                ExprKind::Cast { target, .. } => if prim_def_name_to_prim(self.span_ident(target.span).as_str()).is_none() {
+                    out.push_str(" !");
+                    TypeChecker::push_number(&mut out, u32::truncate(i));
+                },
+                _ => {}
+            }
+            let found = match res_map.expr_res.get(&id) {
+                Option::Some(r) => Option::Some(r),
+                Option::None => res_map.late_fn_res.get(&id),
+            };
+            if let Option::Some(r) = found {
+                out.push(' ');
+                out.push_str(self.name_mark(r, ext_env, own).as_str());
+            }
+        }
+        for i in 0usize..ast.types.len() {
+            let id: TypeId = Id::from_raw(u32::truncate(i));
+            let Option::Some(t) = ast.types.get(id) else { continue; };
+            if t.span.file.0 != sp.file.0 || t.span.lo < sp.lo || t.span.hi > sp.hi { continue; }
+            if let TypeKind::Path { path, .. } = &t.kind {
+                if TypeChecker::self_path(&path.segs) { out.push_str(" S"); continue; }
+            }
+            if let Option::Some(r) = res_map.type_res.get(&id) {
+                out.push(' ');
+                out.push_str(self.name_mark(r, ext_env, own).as_str());
+            }
+        }
+        for i in 0usize..ast.pats.len() {
+            let id: PatId = Id::from_raw(u32::truncate(i));
+            let Option::Some(p) = ast.pats.get(id) else { continue; };
+            if p.span.file.0 != sp.file.0 || p.span.lo < sp.lo || p.span.hi > sp.hi { continue; }
+            if let Option::Some(r) = res_map.pat_res.get(&id) {
+                out.push(' ');
+                out.push_str(self.name_mark(r, ext_env, own).as_str());
+            }
+        }
+        out
+    }
+
+    /// The `ensures` and `exits` clauses of `f` when `post`, else its `requires`, with parameters and
+    /// result names numbered and each name's meaning appended, so that a trait method's and an
+    /// `impl`'s can be compared.
+    fn clause_texts(&self, ast: &AstArena, f: &FnItem, post: bool, res_map: &ResolveMap, ext_env: &WorkspaceTypeEnv, own: &Vec<(DefId, String)>) -> Vec<String> with Alloc {
+        let mut names: Vec<String> = Vec::new();
+        let mut marks: Vec<String> = Vec::new();
+        for i in 0usize..f.params.params.len() {
+            let mut name = String::new();
+            if let Option::Some(p) = ast.pats.get(f.params.params[i].pat) {
+                if let PatKind::Ident { name: sp, .. } = &p.kind { name = self.span_ident(*sp); }
+            }
+            names.push(name);
+            marks.push(TypeChecker::trait_note_key("param", "", i, ""));
+        }
+        if let Option::Some(RetTypeAst::Named(parts, _)) = &f.tail.ret {
+            for i in 0usize..parts.len() {
+                names.push(self.span_ident(parts[i].name));
+                marks.push(TypeChecker::trait_note_key("result", "", i, ""));
+            }
+        }
+        let mut out: Vec<String> = Vec::new();
+        for i in 0u32..f.tail.clauses.len() {
+            let Option::Some(cl) = ast.clauses.get(f.tail.clauses.at(i)) else { continue; };
+            let (of_post, mark) = match cl.kind {
+                ClauseKind::Ensures => (true, "ensures "),
+                ClauseKind::Exits => (true, "exits "),
+                ClauseKind::Requires => (false, ""),
+                _ => continue,
+            };
+            if of_post != post { continue; }
+            let mut text = String::from_str(mark);
+            match ast.exprs.get(cl.expr) {
+                Option::Some(e) => {
+                    text.push_str(self.normal_text(e.span, &names, &marks).as_str());
+                    text.push_str(self.clause_identity(ast, e.span, res_map, ext_env, own).as_str());
+                }
+                Option::None => text.push('?'),
+            }
+            out.push(text);
+        }
+        out
+    }
+
+    fn put_trait_note(trait_def: DefId, name: String, sig: FnSigTy, table: &mut TypeTable) with Alloc {
+        let key = (trait_def, name.clone());
+        if !table.trait_methods.contains_key(&key) {
+            table.trait_method_keys.push((trait_def, name));
+        }
+        let _ = table.trait_methods.insert(key, sig);
+    }
+
+    fn empty_note(&mut self, def: DefId) -> FnSigTy with Alloc {
+        FnSigTy {
+            def,
+            param_tys: Vec::new(),
+            param_is_ghost: Vec::new(),
+            exec_ret_ty: self.alloc_unit(),
+            ghost_ret_tys: Vec::new(),
+            effect_row: EffectRow::empty(),
+            has_self_ref: false,
+            has_self_mut_ref: false,
+            self_param_ty: Option::None,
+            is_ghost_fn: false,
+            is_law: false,
+        }
+    }
+
+    /// Where the trait relaxes `Discard`, and whether a method has a body: what an `impl` may bind
+    /// to a linear type (see `check_impl_discards`), and what generic code must consume.
+    fn record_discard_notes(
+        &mut self,
+        trait_def: DefId,
+        tr: &TraitItem,
+        ext_env: &WorkspaceTypeEnv,
+        table: &mut TypeTable,
+    ) with Alloc {
+        let mut row = EffectRow::empty();
+        if TypeChecker::relaxes_discard(tr.supertraits.as_slice()) {
+            row.push_unique(EffectAtom::Written(String::from_str("Self")));
+            let mut k = String::from_str("#linear-self ");
+            k.push_str(self.trait_ident(trait_def, self.decl_ident_name(tr.name), ext_env).as_str());
+            let note = self.empty_note(TypeChecker::blanket_key());
+            TypeChecker::put_trait_note(TypeChecker::blanket_key(), k, note, table);
+        }
+        let mut ti = 0usize;
+        for i in 0usize..tr.generics.len() {
+            if let GenericParamAst::Type { bounds, .. } = &tr.generics[i] {
+                if TypeChecker::relaxes_discard(bounds.as_slice()) {
+                    let mut atom = String::from_str("P");
+                    for _ in 0usize..ti { atom.push('#'); }
+                    row.push_unique(EffectAtom::Written(atom));
+                }
+                ti += 1usize;
+            }
+        }
+        for mi in 0usize..tr.members.len() {
+            match &tr.members[mi].kind {
+                TraitMemberKind::Fn(f) => {
+                    if f.body.is_some() { row.push_unique(EffectAtom::Written(String::from_str("default"))); }
+                }
+                TraitMemberKind::AssocType { name, bounds, .. } => {
+                    if !TypeChecker::relaxes_discard(bounds.as_slice()) { continue; }
+                    let mut atom = String::from_str("A ");
+                    atom.push_str(self.decl_ident_name(*name).as_str());
+                    row.push_unique(EffectAtom::Written(atom));
+                    if let Option::Some(ad) = self.decl_ident_def(*name) {
+                        let note = self.empty_note(ad);
+                        TypeChecker::put_trait_note(ad, String::from_str("#relaxed"), note, table);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut note = self.empty_note(trait_def);
+        note.effect_row = row;
+        TypeChecker::put_trait_note(trait_def, String::from_str("#discard"), note, table);
+    }
+
+    /// What `impl`s of a trait are compared with besides its method signatures: the defaults of its
+    /// type parameters, and each method's own generics, bounds, `where` and `from`. They are kept in
+    /// `trait_methods` under names no source can write, so they go wherever the methods go.
+    fn record_trait_notes(
+        &mut self,
+        trait_def: DefId,
+        tr: &TraitItem,
+        ast: &AstArena,
+        res_map: &ResolveMap,
+        ext_env: &WorkspaceTypeEnv,
+        table: &mut TypeTable,
+    ) with Diag + Alloc {
+        let (pmap, cmap) = self.setup_generic_bounds_with_parent(Option::None, tr.generics.as_slice(), ast, res_map, ext_env);
+        let mut head = self.empty_note(trait_def);
+        for i in 0usize..tr.generics.len() {
+            match &tr.generics[i] {
+                GenericParamAst::Type { default_ty, .. } => match default_ty {
+                    Option::Some(t) => {
+                        head.param_tys.push(self.lower_type(*t, ast, res_map, &pmap, &cmap, ext_env, 32u32));
+                        head.param_is_ghost.push(true);
+                    }
+                    Option::None => {
+                        head.param_tys.push(self.alloc_ty(TyKind::Error));
+                        head.param_is_ghost.push(false);
+                    }
+                },
+                GenericParamAst::Const { span, .. } => {
+                    emit_type_diag(
+                        "unsupported-const-trait-param",
+                        DiagSeverity::Error,
+                        "a trait with a constant parameter is unsupported: which constant an `impl` or bound gives it is not checked",
+                        Option::Some(*span),
+                        Option::None,
+                    );
+                    let u = self.alloc_unit();
+                    head.ghost_ret_tys.push(u);
+                }
+                _ => {}
+            }
+        }
+        // Its parameters' defaults, and the arguments it gives its supertraits, by which bounds
+        // and `impl`s are told apart.
+        let ident = self.trait_ident(trait_def, self.decl_ident_name(tr.name), ext_env);
+        if head.param_tys.len() > 0usize {
+            let mut note = self.empty_note(TypeChecker::blanket_key());
+            note.param_tys = copy_tys(&head.param_tys);
+            note.param_is_ghost = copy_flags(&head.param_is_ghost);
+            let mut k = String::from_str("#tdefaults ");
+            k.push_str(ident.as_str());
+            TypeChecker::put_trait_note(TypeChecker::blanket_key(), k, note, table);
+        }
+        TypeChecker::put_trait_note(trait_def, String::from_str("#params"), head, table);
+        let subject = match self.current_self_ty {
+            Option::Some(s) => s,
+            Option::None => self.alloc_ty(TyKind::Error),
+        };
+        let args = self.bound_args_of(subject, tr.supertraits.as_slice(), ast, res_map, &pmap, &cmap, ext_env);
+        let mut prefix = String::from_str("#superargs ");
+        prefix.push_str(ident.as_str());
+        self.put_bargs(TypeChecker::blanket_key(), prefix.as_str(), &args, table);
+        self.record_discard_notes(trait_def, tr, ext_env, table);
+        self.note_ref_safety(trait_def, tr, ext_env, table);
+        // The associated effects, which an `impl` that leaves one out defines as `()`.
+        let mut effs = EffectRow::empty();
+        for mi in 0usize..tr.members.len() {
+            if let TraitMemberKind::AssocEffect { name } = &tr.members[mi].kind {
+                effs.push_unique(EffectAtom::Written(self.decl_ident_name(*name)));
+            }
+        }
+        if effs.atoms.len() > 0usize {
+            let mut note = self.empty_note(trait_def);
+            note.effect_row = effs;
+            TypeChecker::put_trait_note(trait_def, String::from_str("#assoc-effects"), note, table);
+        }
+        let mut methods = EffectRow::empty();
+        for mi in 0usize..tr.members.len() {
+            if let TraitMemberKind::Fn(f) = &tr.members[mi].kind {
+                methods.push_unique(EffectAtom::Written(self.decl_ident_name(f.name)));
+            }
+        }
+        if methods.atoms.len() > 0usize {
+            let mut note = self.empty_note(trait_def);
+            note.effect_row = methods;
+            TypeChecker::put_trait_note(trait_def, String::from_str("#methods"), note, table);
+        }
+        // What the declaration bounds each associated type by: kept under the type, for a
+        // projection of it, and under the trait and name, for an `impl` to meet.
+        for mi in 0usize..tr.members.len() {
+            let TraitMemberKind::AssocType { name, bounds, .. } = &tr.members[mi].kind else { continue; };
+            let mut declared = EffectRow::empty();
+            for b in 0usize..bounds.len() {
+                let n = self.bound_trait_name(&bounds[b], res_map, ext_env);
+                if !n.is_empty() { declared.push_unique(EffectAtom::Written(n)); }
+            }
+            if declared.atoms.len() == 0usize { continue; }
+            // The arguments it writes to them.
+            let args = self.bound_args_of(subject, bounds.as_slice(), ast, res_map, &pmap, &cmap, ext_env);
+            let mut ak = String::from_str("#abargs ");
+            ak.push_str(self.decl_ident_name(*name).as_str());
+            self.put_bargs(trait_def, ak.as_str(), &args, table);
+            if let Option::Some(ad) = self.decl_ident_def(*name) {
+                self.put_bargs(ad, "#abargs", &args, table);
+                let mut note = self.empty_note(ad);
+                note.effect_row = declared.clone_row();
+                TypeChecker::put_trait_note(ad, String::from_str("#abound"), note, table);
+            }
+            let mut k = String::from_str("#abound ");
+            k.push_str(self.decl_ident_name(*name).as_str());
+            let mut note = self.empty_note(trait_def);
+            note.effect_row = declared;
+            TypeChecker::put_trait_note(trait_def, k, note, table);
+        }
+        let mut marker = self.empty_note(TypeChecker::blanket_key());
+        for mi in 0usize..tr.members.len() {
+            if let TraitMemberKind::AssocEffect { name } = &tr.members[mi].kind {
+                marker.effect_row.push_unique(EffectAtom::Written(self.decl_ident_name(*name)));
+            }
+            if let TraitMemberKind::Law(l) = &tr.members[mi].kind {
+                let mut wanted = String::from_str("law ");
+                wanted.push_str(self.decl_ident_name(l.name).as_str());
+                marker.effect_row.push_unique(EffectAtom::Written(wanted));
+            }
+        }
+        let tkey = TypeChecker::trait_key(self.trait_ident(trait_def, self.decl_ident_name(tr.name), ext_env).as_str());
+        TypeChecker::put_trait_note(TypeChecker::blanket_key(), tkey, marker, table);
+        // The supertraits a bound of this trait implies, keyed by what bounds match it by.
+        let mut supers = EffectRow::empty();
+        for si in 0usize..tr.supertraits.len() {
+            let n = self.bound_trait_name(&tr.supertraits[si], res_map, ext_env);
+            if !n.is_empty() { supers.push_unique(EffectAtom::Written(n)); }
+        }
+        if supers.atoms.len() > 0usize {
+            let mut k = String::from_str("#super ");
+            k.push_str(self.trait_ident(trait_def, self.decl_ident_name(tr.name), ext_env).as_str());
+            let mut note = self.empty_note(TypeChecker::blanket_key());
+            note.effect_row = supers;
+            TypeChecker::put_trait_note(TypeChecker::blanket_key(), k, note, table);
+        }
+        if self.in_library {
+            let note = self.empty_note(trait_def);
+            TypeChecker::put_trait_note(trait_def, String::from_str("#library"), note, table);
+        }
+        for mi in 0usize..tr.members.len() {
+            let TraitMemberKind::Fn(f) = &tr.members[mi].kind else { continue; };
+            let name = self.decl_ident_name(f.name);
+            let mut ti = 0usize;
+            for gi in 0usize..f.generics.len() {
+                if let GenericParamAst::Type { name: pname, .. } = &f.generics[gi] {
+                    // `P::X` of the method's own parameter number `ti` is named by its position.
+                    let param = self.span_ident(*pname);
+                    if let Option::Some(r) = &f.tail.row {
+                        for i in 0usize..r.effects.len() {
+                            let (head, x) = self.assoc_ref(&r.effects[i]);
+                            if !x.is_empty() && head.as_str() == param.as_str() {
+                                let k = TypeChecker::trait_note_key("effect", name.as_str(), ti, x.as_str());
+                                let note = self.empty_note(trait_def);
+                                TypeChecker::put_trait_note(trait_def, k, note, table);
+                            }
+                        }
+                    }
+                    let bs = self.param_bound_names(ast, &f.generics[gi]);
+                    for bi in 0usize..bs.len() {
+                        let k = TypeChecker::trait_note_key("bound", name.as_str(), ti, bs[bi].as_str());
+                        let note = self.empty_note(trait_def);
+                        TypeChecker::put_trait_note(trait_def, k, note, table);
+                    }
+                    ti += 1usize;
+                }
+            }
+            let note = self.empty_note(trait_def);
+            TypeChecker::put_trait_note(trait_def, TypeChecker::trait_note_key("arity", name.as_str(), ti, ""), note, table);
+            if f.tail.where_preds.len() > 0usize {
+                let note = self.empty_note(trait_def);
+                TypeChecker::put_trait_note(trait_def, TypeChecker::trait_note_key("where", name.as_str(), 0usize, ""), note, table);
+            }
+            if let Option::Some(l) = &f.tail.loans {
+                let k = TypeChecker::trait_note_key("from", name.as_str(), 0usize, self.loans_text(l).as_str());
+                let note = self.empty_note(trait_def);
+                TypeChecker::put_trait_note(trait_def, k, note, table);
+            }
+            let mut own: Vec<(DefId, String)> = Vec::new();
+            self.generic_marks(tr.generics.as_slice(), "T", &mut own);
+            self.generic_marks(f.generics.as_slice(), "M", &mut own);
+            let pres = self.clause_texts(ast, f, false, res_map, ext_env, &own);
+            for i in 0usize..pres.len() {
+                let note = self.empty_note(trait_def);
+                TypeChecker::put_trait_note(trait_def, TypeChecker::trait_note_key("requires", name.as_str(), 0usize, pres[i].as_str()), note, table);
+            }
+            if pres.len() > 0usize {
+                let note = self.empty_note(trait_def);
+                TypeChecker::put_trait_note(trait_def, TypeChecker::trait_note_key("demanding", name.as_str(), 0usize, ""), note, table);
+                let mut all = String::new();
+                for i in 0usize..pres.len() { all.push_str(pres[i].as_str()); all.push(';'); }
+                let note = self.empty_note(trait_def);
+                TypeChecker::put_trait_note(trait_def, TypeChecker::trait_note_key("demands", name.as_str(), 0usize, all.as_str()), note, table);
+            }
+            let posts = self.clause_texts(ast, f, true, res_map, ext_env, &own);
+            if posts.len() > 0usize {
+                let note = self.empty_note(trait_def);
+                TypeChecker::put_trait_note(trait_def, TypeChecker::trait_note_key("contracted", name.as_str(), 0usize, ""), note, table);
+                let mut all = String::new();
+                for i in 0usize..posts.len() { all.push_str(posts[i].as_str()); all.push(';'); }
+                let note = self.empty_note(trait_def);
+                TypeChecker::put_trait_note(trait_def, TypeChecker::trait_note_key("ensures", name.as_str(), 0usize, all.as_str()), note, table);
+            }
+        }
+    }
+
+    fn has_trait_note(trait_def: DefId, name: String, ext_env: &WorkspaceTypeEnv, table: &TypeTable) -> bool with Alloc {
+        let key = (trait_def, name);
+        table.trait_methods.contains_key(&key) || ext_env.trait_methods.contains_key(&key)
+    }
+
+    /// The signature `trait_methods` holds for `(trait_def, name)`, with its types in this arena.
+    fn trait_sig(&mut self, trait_def: DefId, name: &str, ext_env: &WorkspaceTypeEnv, table: &TypeTable) -> Option<FnSigTy> with Alloc {
+        let key = (trait_def, String::from_str(name));
+        let (sig, foreign) = match table.trait_methods.get(&key) {
+            Option::Some(s) => (s, false),
+            Option::None => match ext_env.trait_methods.get(&key) {
+                Option::Some(s) => (s, true),
+                Option::None => return Option::None,
+            },
+        };
+        let mut ps: Vec<TyId> = copy_tys(&sig.param_tys);
+        let mut gs: Vec<TyId> = copy_tys(&sig.ghost_ret_tys);
+        let mut flags: Vec<bool> = Vec::with_capacity(sig.param_is_ghost.len());
+        for i in 0usize..sig.param_is_ghost.len() { flags.push(sig.param_is_ghost[i]); }
+        let mut ret = sig.exec_ret_ty;
+        let mut self_ty = sig.self_param_ty;
+        if foreign {
+            let mut ips: Vec<TyId> = Vec::with_capacity(ps.len());
+            for i in 0usize..ps.len() { ips.push(self.import_ext_ty(ps[i], ext_env)); }
+            ps = ips;
+            let mut igs: Vec<TyId> = Vec::with_capacity(gs.len());
+            for i in 0usize..gs.len() { igs.push(self.import_ext_ty(gs[i], ext_env)); }
+            gs = igs;
+            ret = self.import_ext_ty(ret, ext_env);
+            if let Option::Some(s) = self_ty { self_ty = Option::Some(self.import_ext_ty(s, ext_env)); }
+        }
+        Option::Some(FnSigTy {
+            def: sig.def,
+            param_tys: ps,
+            param_is_ghost: flags,
+            exec_ret_ty: ret,
+            ghost_ret_tys: gs,
+            effect_row: EffectRow::empty(),
+            has_self_ref: sig.has_self_ref,
+            has_self_mut_ref: sig.has_self_mut_ref,
+            self_param_ty: self_ty,
+            is_ghost_fn: sig.is_ghost_fn,
+            is_law: sig.is_law,
+        })
+    }
+
+    fn assoc_name_of(&self, def: DefId, ext_env: &WorkspaceTypeEnv) -> String with Alloc {
+        let cd = ext_env.canonical_def(self.canon_def(def));
+        let found = match self.assoc_def_names.get(&def) {
+            Option::Some(n) => Option::Some(n),
+            Option::None => match self.assoc_def_names.get(&cd) {
+                Option::Some(n) => Option::Some(n),
+                Option::None => match self.def_names.get(&def) {
+                    Option::Some(n) => Option::Some(n),
+                    Option::None => ext_env.assoc_def_names.get(&cd),
+                },
+            },
+        };
+        match found {
+            Option::Some(n) => n.clone(),
+            Option::None => String::new(),
+        }
+    }
+
+    /// `ty` with a projection of the `impl`'s own associated type read as what the `impl` gives it.
+    fn sig_norm(&self, ty: TyId, env: &ImplSigEnv, ext_env: &WorkspaceTypeEnv, limit: u32) -> TyId with Alloc
+        decreases limit
+    {
+        let rty = self.resolve_ty(ty);
+        if limit == 0u32 { return rty; }
+        let Option::Some(t) = self.arena.tys.get(rty) else { return rty; };
+        let TyKind::AssocProj { self_ty, assoc_def, .. } = &t.kind else { return rty; };
+        let name = self.assoc_name_of(*assoc_def, ext_env);
+        for i in 0usize..env.assocs.len() {
+            if env.assocs[i].0 == name && self.sig_is_self(*self_ty, env, ext_env, limit - 1u32) {
+                return self.sig_norm(env.assocs[i].1, env, ext_env, limit - 1u32);
+            }
+        }
+        rty
+    }
+
+    fn sig_is_self(&self, ty: TyId, env: &ImplSigEnv, ext_env: &WorkspaceTypeEnv, limit: u32) -> bool with Alloc
+        decreases limit
+    {
+        if limit == 0u32 { return false; }
+        let rty = self.resolve_ty(ty);
+        let Option::Some(t) = self.arena.tys.get(rty) else { return false; };
+        if let TyKind::Param { index, .. } = &t.kind {
+            if *index == u32::MAX { return true; }
+        }
+        self.sig_same(env.self_ty, rty, false, env, ext_env, limit - 1u32)
+    }
+
+    /// The `(X, Y)` of each `<Self::X as ..>::Y` in the trait's type `ty`.
+    fn sig_nested(&self, ty: TyId, ext_env: &WorkspaceTypeEnv, out: &mut Vec<(String, String)>, limit: u32) with Alloc
+        decreases limit
+    {
+        if limit == 0u32 { return; }
+        let next = limit - 1u32;
+        let Option::Some(t) = self.arena.tys.get(self.resolve_ty(ty)) else { return; };
+        match &t.kind {
+            TyKind::AssocProj { self_ty, assoc_def, .. } => {
+                if let Option::Some(st) = self.arena.tys.get(self.resolve_ty(*self_ty)) {
+                    if let TyKind::AssocProj { assoc_def: outer, .. } = &st.kind {
+                        out.push((self.assoc_name_of(*outer, ext_env), self.assoc_name_of(*assoc_def, ext_env)));
+                    } else if let TyKind::Param { index, .. } = &st.kind {
+                        // `Self::Y` itself, with no `X`.
+                        if *index == u32::MAX {
+                            out.push((String::new(), self.assoc_name_of(*assoc_def, ext_env)));
+                        }
+                    }
+                }
+                self.sig_nested(*self_ty, ext_env, out, next);
+            }
+            TyKind::Ref { inner, .. } | TyKind::RawPtr { inner, .. } => { self.sig_nested(*inner, ext_env, out, next); }
+            TyKind::Slice(e) => { self.sig_nested(*e, ext_env, out, next); }
+            TyKind::Array { elem, .. } => { self.sig_nested(*elem, ext_env, out, next); }
+            TyKind::Tuple(ts) => {
+                for i in 0usize..ts.len() { self.sig_nested(ts[i], ext_env, out, next); }
+            }
+            TyKind::Adt { args, .. } => {
+                for i in 0usize..args.len() {
+                    if let GenericArgTy::Type(a) = &args[i] { self.sig_nested(*a, ext_env, out, next); }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn sig_const_same(want: &ConstVal, got: &ConstVal, in_trait: bool, env: &ImplSigEnv) -> bool {
+        match (*want, *got) {
+            (ConstVal::U64(a), ConstVal::U64(b)) => a == b,
+            (ConstVal::I64(a), ConstVal::I64(b)) => a == b,
+            (ConstVal::Bool(a), ConstVal::Bool(b)) => a == b,
+            (ConstVal::Param(a), ConstVal::Param(b)) => {
+                if !in_trait { a == b }
+                else { a >= env.trait_consts && a - env.trait_consts <= u32::MAX - env.impl_consts && b == env.impl_consts + (a - env.trait_consts) }
+            }
+            (ConstVal::Error, _) => true,
+            _ => false,
+        }
+    }
+
+    /// Whether `got`, a type of an `impl` method, is the type `want`. With `in_trait`, `want` is
+    /// read from the trait's declaration, where `Self`, the trait's parameters and its associated
+    /// types stand for the `impl`'s; else both are types of the `impl`.
+    fn sig_same(
+        &self,
+        want: TyId,
+        got: TyId,
+        in_trait: bool,
+        env: &ImplSigEnv,
+        ext_env: &WorkspaceTypeEnv,
+        limit: u32,
+    ) -> bool with Alloc
+        decreases limit
+    {
+        if limit == 0u32 { return false; }
+        let next = limit - 1u32;
+        let w = if in_trait { self.resolve_ty(want) } else { self.sig_norm(want, env, ext_env, next) };
+        let g = self.sig_norm(got, env, ext_env, next);
+        let Option::Some(wt) = self.arena.tys.get(w) else { return false; };
+        let Option::Some(gt) = self.arena.tys.get(g) else { return false; };
+        match &wt.kind {
+            TyKind::Error => true,
+            TyKind::Param { index: wi, .. } => {
+                let mut idx = *wi;
+                if in_trait {
+                    if *wi == u32::MAX { return self.sig_same(env.self_ty, g, false, env, ext_env, next); }
+                    let n = u32::truncate(env.trait_args.len());
+                    if *wi < n {
+                        return match env.trait_args[*wi as usize] {
+                            Option::Some(a) => self.sig_same(a, g, false, env, ext_env, next),
+                            Option::None => false,
+                        };
+                    }
+                    // A parameter of the method, which follows the `impl`'s own.
+                    if *wi - n > u32::MAX - env.impl_tys { return false; }
+                    idx = env.impl_tys + (*wi - n);
+                }
+                match &gt.kind { TyKind::Param { index: gi, .. } => *gi == idx, _ => false }
+            }
+            TyKind::AssocProj { self_ty: ws, assoc_def: wa, .. } => {
+                let wname = self.assoc_name_of(*wa, ext_env);
+                if in_trait {
+                    if let Option::Some(st) = self.arena.tys.get(self.resolve_ty(*ws)) {
+                        match &st.kind {
+                            TyKind::Param { index, .. } => {
+                                // `A::X` of the trait's parameter, as its argument's `impl` gives it.
+                                let pi = *index as usize;
+                                if pi < env.trait_args.len() {
+                                    if let Option::Some(a) = env.trait_args[pi] {
+                                        if let Option::Some(t) = self.proj_target(a, *wa) {
+                                            return self.sig_same(t, g, false, env, ext_env, next);
+                                        }
+                                    }
+                                }
+                                if *index == u32::MAX {
+                                    for i in 0usize..env.assocs.len() {
+                                        if env.assocs[i].0 == wname {
+                                            return self.sig_same(env.assocs[i].1, g, false, env, ext_env, next);
+                                        }
+                                    }
+                                }
+                            }
+                            TyKind::AssocProj { assoc_def: outer, .. } => {
+                                let oname = self.assoc_name_of(*outer, ext_env);
+                                for i in 0usize..env.nested.len() {
+                                    if env.nested[i].0 == oname && env.nested[i].1 == wname {
+                                        return self.sig_same(env.nested[i].2, g, false, env, ext_env, next);
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                match &gt.kind {
+                    TyKind::AssocProj { self_ty: gs, assoc_def: ga, .. } =>
+                        wname == self.assoc_name_of(*ga, ext_env) && self.sig_same(*ws, *gs, in_trait, env, ext_env, next),
+                    _ => false,
+                }
+            }
+            TyKind::Prim(p) => match &gt.kind { TyKind::Prim(q) => *p == *q, _ => false },
+            TyKind::Ref { is_mut, is_static, inner, .. } => match &gt.kind {
+                TyKind::Ref { is_mut: m, is_static: s, inner: i, .. } =>
+                    *is_mut == *m && *is_static == *s && self.sig_same(*inner, *i, in_trait, env, ext_env, next),
+                _ => false,
+            },
+            TyKind::RawPtr { is_mut, inner } => match &gt.kind {
+                TyKind::RawPtr { is_mut: m, inner: i } => *is_mut == *m && self.sig_same(*inner, *i, in_trait, env, ext_env, next),
+                _ => false,
+            },
+            TyKind::Slice(e) => match &gt.kind { TyKind::Slice(f) => self.sig_same(*e, *f, in_trait, env, ext_env, next), _ => false },
+            TyKind::Array { elem, len } => match &gt.kind {
+                TyKind::Array { elem: e, len: l } =>
+                    TypeChecker::sig_const_same(len, l, in_trait, env) && self.sig_same(*elem, *e, in_trait, env, ext_env, next),
+                _ => false,
+            },
+            TyKind::Tuple(ws) => match &gt.kind {
+                TyKind::Tuple(gs) => {
+                    if ws.len() != gs.len() { return false; }
+                    for i in 0usize..ws.len() {
+                        if !self.sig_same(ws[i], gs[i], in_trait, env, ext_env, next) { return false; }
+                    }
+                    true
+                }
+                _ => false,
+            },
+            TyKind::GhostFn { params: wp, ret: wr } => match &gt.kind {
+                TyKind::GhostFn { params: gp, ret: gr } => {
+                    if wp.len() != gp.len() { return false; }
+                    for i in 0usize..wp.len() {
+                        if !self.sig_same(wp[i], gp[i], in_trait, env, ext_env, next) { return false; }
+                    }
+                    self.sig_same(*wr, *gr, in_trait, env, ext_env, next)
+                }
+                _ => false,
+            },
+            TyKind::Adt { def: wd, args: wa } => match &gt.kind {
+                TyKind::Adt { def: gd, args: ga } => {
+                    if ext_env.canonical_def(self.canon_def(*wd)) != ext_env.canonical_def(self.canon_def(*gd))
+                        || wa.len() != ga.len()
+                    {
+                        return false;
+                    }
+                    for i in 0usize..wa.len() {
+                        match (&wa[i], &ga[i]) {
+                            (GenericArgTy::Type(a), GenericArgTy::Type(b)) => {
+                                if !self.sig_same(*a, *b, in_trait, env, ext_env, next) { return false; }
+                            }
+                            (GenericArgTy::Const(a), GenericArgTy::Const(b)) => {
+                                if !TypeChecker::sig_const_same(a, b, in_trait, env) { return false; }
+                            }
+                            (GenericArgTy::Effect(_), GenericArgTy::Effect(_)) => {}
+                            (GenericArgTy::Lifetime(a), GenericArgTy::Lifetime(b)) => { if *a != *b { return false; } }
+                            _ => return false,
+                        }
+                    }
+                    true
+                }
+                _ => false,
+            },
+            TyKind::ImplTrait { .. } => match &gt.kind { TyKind::ImplTrait { .. } => true, _ => false },
+            _ => false,
+        }
+    }
+
+    /// A `Self::X` in the trait's methods may be an associated type a supertrait's `impl` for the
+    /// same type gives.
+    fn inherit_sig_assocs(&mut self, im: &ImplItem, names: &Vec<(String, String)>, env: &mut ImplSigEnv, ast: &AstArena, res_map: &ResolveMap, ext_env: &WorkspaceTypeEnv) with Alloc {
+        let mut wanted: Vec<String> = Vec::new();
+        for i in 0usize..names.len() {
+            if names[i].0.len() != 0usize { continue; }
+            let mut given = false;
+            for a in 0usize..env.assocs.len() {
+                if env.assocs[a].0 == names[i].1 { given = true; }
+            }
+            if !given { wanted.push(names[i].1.clone()); }
+        }
+        if wanted.len() == 0usize { return; }
+        let (head, generic) = self.impl_head(im, ast);
+        for ii in 0usize..ast.items.len() {
+            let ItemKind::Impl(other) = &ast.items.as_slice()[ii].kind else { continue; };
+            if other.trait_ty.is_none() { continue; }
+            let (oh, og) = self.impl_head(other, ast);
+            if oh.as_str() != head.as_str() || og != generic { continue; }
+            let (opmap, ocmap) = self.setup_generic_bounds_with_parent(Option::None, other.generics.as_slice(), ast, res_map, ext_env);
+            let oself = self.lower_type(other.self_ty, ast, res_map, &opmap, &ocmap, ext_env, 32u32);
+            if !self.sig_same(env.self_ty, oself, false, env, ext_env, 32u32) { continue; }
+            for mi in 0usize..other.members.len() {
+                let ImplMemberKind::AssocTyDef { name, ty } = &other.members[mi].kind else { continue; };
+                let n = self.decl_ident_name(*name);
+                for w in 0usize..wanted.len() {
+                    if wanted[w] == n {
+                        let lt = self.lower_type(*ty, ast, res_map, &opmap, &ocmap, ext_env, 32u32);
+                        env.assocs.push((n.clone(), lt));
+                    }
+                }
+            }
+        }
+        // Or one a unit checked before gives.
+        let sd = match self.arena.tys.get(self.resolve_ty(env.self_ty)) {
+            Option::Some(t) => match &t.kind { TyKind::Adt { def, .. } => Option::Some(ext_env.canonical_def(*def)), _ => Option::None },
+            Option::None => Option::None,
+        };
+        let Option::Some(sd) = sd else { return; };
+        for w in 0usize..wanted.len() {
+            let mut given = false;
+            for a in 0usize..env.assocs.len() {
+                if env.assocs[a].0 == wanted[w] { given = true; }
+            }
+            if given { continue; }
+            let mut key = String::from_str("#assoc ");
+            key.push_str(wanted[w].as_str());
+            let t = match ext_env.trait_methods.get(&(sd, key)) {
+                Option::Some(note) => note.exec_ret_ty,
+                Option::None => continue,
+            };
+            let lt = self.import_ext_ty(t, ext_env);
+            env.assocs.push((wanted[w].clone(), lt));
+        }
+    }
+
+    /// The keys of the types a name of an `impl`'s header may be looked up on: `ty`, its
+    /// arguments and what each dereferences to.
+    fn note_header_keys(&mut self, ty: TyId, ext_env: &WorkspaceTypeEnv, keys: &mut Vec<DefId>, limit: u32) with Alloc
+        decreases limit
+    {
+        if limit == 0u32 { return; }
+        let cur = self.resolve_ty(ty);
+        if let Option::Some(rk) = self.ref_self_key(cur) { keys.push(rk); }
+        let mut inner: Vec<TyId> = Vec::new();
+        let mut adt: Option<DefId> = Option::None;
+        if let Option::Some(t) = self.arena.tys.get(cur) {
+            if let Option::Some(bk) = TypeChecker::builtin_self_key(&t.kind) { keys.push(bk); }
+            match &t.kind {
+                TyKind::Adt { def, args } => {
+                    adt = Option::Some(*def);
+                    for i in 0usize..args.len() {
+                        if let GenericArgTy::Type(a) = &args[i] { inner.push(*a); }
+                    }
+                }
+                TyKind::Ref { inner: r, .. } => inner.push(*r),
+                TyKind::RawPtr { inner: r, .. } => inner.push(*r),
+                TyKind::Slice(e) => {
+                    keys.push(DefId::new(CrateId::LANG, 0x7000_0000u32 + 100u32));
+                    inner.push(*e);
+                }
+                TyKind::Array { elem, .. } => {
+                    keys.push(DefId::new(CrateId::LANG, 0x7000_0000u32 + 100u32));
+                    inner.push(*elem);
+                }
+                TyKind::Tuple(ts) => for i in 0usize..ts.len() { inner.push(ts[i]); },
+                _ => {}
+            }
+        }
+        if let Option::Some(def) = adt {
+            keys.push(def);
+            if let Option::Some(target) = self.lookup_deref_target(def, ext_env) { inner.push(target); }
+        }
+        for i in 0usize..inner.len() { self.note_header_keys(inner[i], ext_env, keys, limit - 1u32); }
+    }
+
+    /// Whether an inherent method of the type keyed `key` named `mname` is the one `resolved`
+    /// found, or may be where that is not known.
+    fn takes_inherent_method(&mut self, key: DefId, mname: &str, resolved: Option<DefId>, ext_env: &WorkspaceTypeEnv, table: &TypeTable) -> bool with Alloc {
+        if !self.marked(self.note_def(key, ext_env), "#own ", mname, ext_env, table) { return false; }
+        let mut name = String::from_str(mname);
+        for _ in 0u32..64u32 {
+            let Option::Some((_, _, mdef, _, _)) = self.lookup_inherent_sig(key, name.as_str(), ext_env, table) else { return false; };
+            match resolved {
+                Option::Some(d) => if d == mdef { return true; },
+                Option::None => return true,
+            }
+            name.push('#');
+        }
+        true
+    }
+
+    /// Whether an inherent constant of the type keyed `key` may be named `name`.
+    fn may_have_inherent_const(&self, key: DefId, name: &str, ast: &AstArena, res_map: &ResolveMap, ext_env: &WorkspaceTypeEnv) -> bool with Alloc {
+        if key.krate == CrateId::LANG && key.index >= 0x7000_0000u32 {
+            return name == "MAX" || name == "MIN" || name == "BITS";
+        }
+        let Option::Some(home) = self.orphan_home else { return true; };
+        // What another crate's type has is not looked into.
+        if !self.is_home_def(home, key, res_map, ext_env) { return true; }
+        let of = match self.def_names.get(&key) {
+            Option::Some(n) => n.clone(),
+            Option::None => match self.def_names.get(&ext_env.canonical_def(self.canon_def(key))) {
+                Option::Some(n) => n.clone(),
+                Option::None => return true,
+            },
+        };
+        for ii in 0usize..ast.items.len() {
+            let ItemKind::Impl(other) = &ast.items.as_slice()[ii].kind else { continue; };
+            if other.trait_ty.is_some() { continue; }
+            let (head, _) = self.impl_head(other, ast);
+            if head != of { continue; }
+            for mi in 0usize..other.members.len() {
+                if let ImplMemberKind::AssocConstDef { name: n, .. } = &other.members[mi].kind {
+                    if self.decl_ident_name(*n).as_str() == name { return true; }
+                }
+            }
+        }
+        false
+    }
+
+    /// Whether a name written within `sp` takes an inherent item of one of `keys`: a method call,
+    /// or a `Self::` path.
+    fn takes_inherent_name(&mut self, sp: Span, keys: &Vec<DefId>, ast: &AstArena, res_map: &ResolveMap, ext_env: &WorkspaceTypeEnv, table: &TypeTable) -> bool with Alloc {
+        for i in 0usize..ast.exprs.len() {
+            let id: ExprId = Id::from_raw(u32::truncate(i));
+            let Option::Some(e) = ast.exprs.get(id) else { continue; };
+            if e.span.file.0 != sp.file.0 || e.span.lo < sp.lo || e.span.hi > sp.hi { continue; }
+            match &e.kind {
+                ExprKind::MethodCall { method, .. } => {
+                    let mname = self.span_ident(*method);
+                    let resolved = match table.resolved_method_defs.get(&id) {
+                        Option::Some(d) => Option::Some(*d),
+                        Option::None => Option::None,
+                    };
+                    for k in 0usize..keys.len() {
+                        if self.takes_inherent_method(keys[k], mname.as_str(), resolved, ext_env, table) { return true; }
+                    }
+                }
+                ExprKind::Path(p) => if TypeChecker::self_path(&p.segs) && p.segs.len() >= 2usize {
+                    let PathSegKind::Ident(last) = p.segs[p.segs.len() - 1usize].kind else { return true; };
+                    let name = self.span_ident(last);
+                    for k in 0usize..keys.len() {
+                        if self.marked(self.note_def(keys[k], ext_env), "#own ", name.as_str(), ext_env, table)
+                            || self.may_have_inherent_const(keys[k], name.as_str(), ast, res_map, ext_env)
+                        {
+                            return true;
+                        }
+                    }
+                },
+                _ => {}
+            }
+        }
+        false
+    }
+
+    /// Refuses a clause of `im` that restates the trait's method's, where a name in it means
+    /// something else here: an inherent item of one of the `impl`'s types takes its place.
+    fn check_restated_names(
+        &mut self,
+        im: &ImplItem,
+        trait_ty: TypeId,
+        trait_def: DefId,
+        self_ty: TyId,
+        ast: &AstArena,
+        res_map: &ResolveMap,
+        ext_env: &WorkspaceTypeEnv,
+        table: &TypeTable,
+    ) with Diag + Alloc {
+        if self.in_library { return; }
+        let ctd = ext_env.canonical_def(trait_def);
+        let tkey = if TypeChecker::has_trait_note(ctd, String::from_str("#params"), ext_env, table) { ctd } else { trait_def };
+        let elsewhere = match self.orphan_home {
+            Option::Some(home) => !self.is_home_def(home, trait_def, res_map, ext_env),
+            Option::None => false,
+        };
+        let outside = elsewhere || TypeChecker::has_trait_note(tkey, String::from_str("#library"), ext_env, table);
+        let (pmap, cmap) = self.setup_generic_bounds_with_parent(Option::None, im.generics.as_slice(), ast, res_map, ext_env);
+        let mut keys: Vec<DefId> = Vec::new();
+        self.note_header_keys(self_ty, ext_env, &mut keys, 16u32);
+        let lowered = self.lower_type(trait_ty, ast, res_map, &pmap, &cmap, ext_env, 32u32);
+        self.note_header_keys(lowered, ext_env, &mut keys, 16u32);
+        for mi in 0usize..im.members.len() {
+            if let ImplMemberKind::AssocTyDef { ty, .. } = &im.members[mi].kind {
+                let lt = self.lower_type(*ty, ast, res_map, &pmap, &cmap, ext_env, 32u32);
+                self.note_header_keys(lt, ext_env, &mut keys, 16u32);
+            }
+        }
+        for mi in 0usize..im.members.len() {
+            let ImplMemberKind::Fn(f) = &im.members[mi].kind else { continue; };
+            let name = self.decl_ident_name(f.name);
+            let demanding = TypeChecker::has_trait_note(tkey, TypeChecker::trait_note_key("demanding", name.as_str(), 0usize, ""), ext_env, table);
+            let contracted = TypeChecker::has_trait_note(tkey, TypeChecker::trait_note_key("contracted", name.as_str(), 0usize, ""), ext_env, table);
+            for i in 0u32..f.tail.clauses.len() {
+                let Option::Some(cl) = ast.clauses.get(f.tail.clauses.at(i)) else { continue; };
+                let (code, restated) = match cl.kind {
+                    ClauseKind::Requires => ("trait-requires", demanding || outside),
+                    ClauseKind::Ensures | ClauseKind::Exits => ("trait-ensures", contracted && outside),
+                    _ => continue,
+                };
+                if !restated { continue; }
+                let Option::Some(e) = ast.exprs.get(cl.expr) else { continue; };
+                if !self.takes_inherent_name(e.span, &keys, ast, res_map, ext_env, table) { continue; }
+                let mut msg = String::from_str("`impl` method `");
+                msg.push_str(name.as_str());
+                msg.push_str("` restates a clause of the trait's method that means something else here: an inherent item takes a name in it");
+                emit_type_diag(code, DiagSeverity::Error, msg.as_str(), Option::Some(im.members[mi].span), Option::None);
+            }
+        }
+    }
+
+    /// Compares every method of the trait `impl` `im` with the trait's method of that name.
+    fn check_impl_signatures(
+        &mut self,
+        im: &ImplItem,
+        trait_ty: TypeId,
+        trait_def: DefId,
+        self_ty: TyId,
+        impl_is_ghost: bool,
+        ast: &AstArena,
+        res_map: &ResolveMap,
+        ext_env: &WorkspaceTypeEnv,
+        table: &mut TypeTable,
+    ) with Diag + Alloc {
+        let ctd = ext_env.canonical_def(trait_def);
+        let mut tkey = ctd;
+        let mut head = self.trait_sig(ctd, "#params", ext_env, table);
+        if head.is_none() {
+            tkey = trait_def;
+            head = self.trait_sig(trait_def, "#params", ext_env, table);
+        }
+        // A trait this check has not seen: a unit on its own is checked again over the libraries.
+        let Option::Some(head) = head else { return; };
+        let (pmap, cmap) = self.setup_generic_bounds_with_parent(Option::None, im.generics.as_slice(), ast, res_map, ext_env);
+        let mut given: Vec<TyId> = Vec::new();
+        let mut given_consts: Vec<ConstVal> = Vec::new();
+        let lowered = self.lower_type(trait_ty, ast, res_map, &pmap, &cmap, ext_env, 32u32);
+        if let Option::Some(t) = self.arena.tys.get(self.resolve_ty(lowered)) {
+            if let TyKind::Adt { args, .. } = &t.kind {
+                for i in 0usize..args.len() {
+                    match &args[i] {
+                        GenericArgTy::Type(a) => given.push(*a),
+                        GenericArgTy::Const(c) => given_consts.push(*c),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        // An `impl` parameter written as the trait's `k`th argument stands for its `k`th parameter.
+        let mut stands: Vec<(DefId, String)> = Vec::new();
+        let mut params: Vec<(DefId, String)> = Vec::new();
+        self.generic_marks(im.generics.as_slice(), "I", &mut params);
+        for i in 0usize..params.len() {
+            let mine = &params[i].1;
+            for k in 0usize..given.len() {
+                let mut as_type = String::from_str("IT");
+                if let Option::Some(t) = self.arena.tys.get(self.resolve_ty(given[k])) {
+                    if let TyKind::Param { index, .. } = &t.kind { TypeChecker::push_number(&mut as_type, index.wrapping_add(1u32)); }
+                }
+                if *mine == as_type {
+                    let mut mark = String::from_str("TT");
+                    TypeChecker::push_number(&mut mark, u32::truncate(k).wrapping_add(1u32));
+                    stands.push((params[i].0, mark));
+                }
+            }
+            for k in 0usize..given_consts.len() {
+                let mut as_const = String::from_str("IC");
+                if let ConstVal::Param(index) = &given_consts[k] { TypeChecker::push_number(&mut as_const, index.wrapping_add(1u32)); }
+                if *mine == as_const {
+                    let mut mark = String::from_str("TC");
+                    TypeChecker::push_number(&mut mark, u32::truncate(k).wrapping_add(1u32));
+                    stands.push((params[i].0, mark));
+                }
+            }
+        }
+        let mut trait_args: Vec<Option<TyId>> = Vec::with_capacity(head.param_tys.len());
+        for i in 0usize..head.param_tys.len() {
+            if i < given.len() {
+                trait_args.push(Option::Some(given[i]));
+            } else if i < head.param_is_ghost.len() && head.param_is_ghost[i] {
+                trait_args.push(Option::Some(self.subst_self_only(head.param_tys[i], self_ty, 32u32)));
+            } else {
+                trait_args.push(Option::None);
+            }
+        }
+        let mut impl_tys = 0u32;
+        let mut impl_consts = 0u32;
+        for i in 0usize..im.generics.len() {
+            match &im.generics[i] {
+                GenericParamAst::Type { .. } => { impl_tys = impl_tys.wrapping_add(1u32); }
+                GenericParamAst::Const { .. } => { impl_consts = impl_consts.wrapping_add(1u32); }
+                _ => {}
+            }
+        }
+        let mut assocs: Vec<(String, TyId)> = Vec::new();
+        for mi in 0usize..im.members.len() {
+            if let ImplMemberKind::AssocTyDef { name, ty } = &im.members[mi].kind {
+                let lt = self.lower_type(*ty, ast, res_map, &pmap, &cmap, ext_env, 32u32);
+                assocs.push((self.decl_ident_name(*name), lt));
+            }
+        }
+        let mut names: Vec<(String, String)> = Vec::new();
+        for mi in 0usize..im.members.len() {
+            let ImplMemberKind::Fn(f) = &im.members[mi].kind else { continue; };
+            let Option::Some(want) = self.trait_sig(tkey, self.decl_ident_name(f.name).as_str(), ext_env, table) else { continue; };
+            for i in 0usize..want.param_tys.len() { self.sig_nested(want.param_tys[i], ext_env, &mut names, 16u32); }
+            self.sig_nested(want.exec_ret_ty, ext_env, &mut names, 16u32);
+        }
+        let mut nested: Vec<(String, String, TyId)> = Vec::new();
+        for i in 0usize..names.len() {
+            for a in 0usize..assocs.len() {
+                if assocs[a].0 != names[i].0 { continue; }
+                let def = match self.arena.tys.get(self.resolve_ty(assocs[a].1)) {
+                    Option::Some(t) => match &t.kind { TyKind::Adt { def, .. } => *def, _ => continue },
+                    Option::None => continue,
+                };
+                let mut key = String::from_str("#assoc ");
+                key.push_str(names[i].1.as_str());
+                if let Option::Some(note) = self.trait_sig(def, key.as_str(), ext_env, table) {
+                    nested.push((names[i].0.clone(), names[i].1.clone(), note.exec_ret_ty));
+                }
+            }
+        }
+        let mut env = ImplSigEnv {
+            self_ty,
+            assocs,
+            nested,
+            trait_args,
+            impl_tys,
+            impl_consts,
+            trait_consts: u32::truncate(head.ghost_ret_tys.len()),
+        };
+        self.inherit_sig_assocs(im, &names, &mut env, ast, res_map, ext_env);
+        // The `impl` of a ghost type is all ghost, and no executable caller can name that type.
+        let ghost_self = self.ty_is_ghost(self_ty, ext_env);
+        // The `effect X = ..` of this `impl` and of the other `impl`s of the same type: a trait's
+        // `Self::X` may be what a supertrait's `impl` defines.
+        let mut defs: Vec<(String, EffectRow)> = Vec::new();
+        let (head, generic_head) = self.impl_head(im, ast);
+        for ii in 0usize..ast.items.len() {
+            let ItemKind::Impl(other) = &ast.items.as_slice()[ii].kind else { continue; };
+            let (oh, og) = self.impl_head(other, ast);
+            if oh.as_str() != head.as_str() || og != generic_head {
+                continue;
+            }
+            for mi in 0usize..other.members.len() {
+                if let ImplMemberKind::AssocEffDef { name, effects, .. } = &other.members[mi].kind {
+                    let mut members = EffectRow::empty();
+                    for i in 0usize..effects.len() {
+                        let mut one = EffectRow::empty();
+                        self.push_effect_ref(&mut one, &effects[i]);
+                        // `::~X` with its `P`, which the trait's row does not tell.
+                        let (p, _) = self.assoc_ref(&effects[i]);
+                        for j in 0usize..one.atoms.len() {
+                            if let EffectAtom::Written(n) = &one.atoms[j] {
+                                members.push_unique(EffectAtom::Written(TypeChecker::effect_of_param(n.as_str(), p.as_str())));
+                            }
+                        }
+                    }
+                    defs.push((self.decl_ident_name(*name), members));
+                }
+            }
+        }
+        if !impl_is_ghost && !ghost_self {
+            for mi in 0usize..im.members.len() {
+                let ImplMemberKind::Fn(f) = &im.members[mi].kind else { continue; };
+                let name = self.decl_ident_name(f.name);
+                let key = (tkey, name.clone());
+                let want = match table.trait_methods.get(&key) {
+                    Option::Some(sig) => sig.effect_row.clone_row(),
+                    Option::None => match ext_env.trait_methods.get(&key) {
+                        Option::Some(sig) => sig.effect_row.clone_row(),
+                        Option::None => continue,
+                    },
+                };
+                let Option::Some(r) = &f.tail.row else { continue; };
+                let mut over = String::new();
+                for i in 0usize..r.effects.len() {
+                    let mut one = EffectRow::empty();
+                    self.push_effect_ref(&mut one, &r.effects[i]);
+                    let (p, x) = self.assoc_ref(&r.effects[i]);
+                    for j in 0usize..one.atoms.len() {
+                        let EffectAtom::Written(n) = &one.atoms[j] else { continue; };
+                        let mut own_param = false;
+                        for g in 0usize..f.generics.len() {
+                            if let GenericParamAst::Effect { name: ename, .. } = &f.generics[g] {
+                                if self.span_ident(*ename).as_str() == n.as_str() { own_param = true; }
+                            }
+                        }
+                        let w = if own_param { "!" } else { n.as_str() };
+                        if w.starts_with("::~") && self.trait_method_effect(tkey, name.as_str(), f, p.as_str(), x.as_str(), ext_env, table) {
+                            continue;
+                        }
+                        let of_param = TypeChecker::effect_of_param(w, p.as_str());
+                        // In `impl<P: ..> Tr for P`, `Self::X` is `P::X`.
+                        let self_assoc = generic_head && w.starts_with("::~")
+                            && self.effect_ref_head(&r.effects[i]).as_str() == head.as_str()
+                            && TypeChecker::row_has_self_assoc(&want, w);
+                        if over.is_empty() && !self_assoc && !TypeChecker::row_covers(&want, &defs, of_param.as_str(), 4u32) {
+                            over.push_str(w);
+                        }
+                    }
+                }
+                if !over.is_empty() {
+                    let mut msg = String::from_str("`impl` method `");
+                    msg.push_str(name.as_str());
+                    msg.push_str("` declares an effect that the trait's method does not: `");
+                    msg.push_str(over.as_str());
+                    msg.push_str("`");
+                    emit_type_diag("row-outgrows-boundary", DiagSeverity::Error, msg.as_str(), Option::Some(im.members[mi].span), Option::None);
+                }
+            }
+        }
+        for mi in 0usize..im.members.len() {
+            let ImplMemberKind::Fn(f) = &im.members[mi].kind else { continue; };
+            let name = self.decl_ident_name(f.name);
+            let Option::Some(want) = self.trait_sig(tkey, name.as_str(), ext_env, table) else { continue; };
+            let md = match self.decl_ident_def(f.name) {
+                Option::Some(d) => {
+                    let _ = table.impl_trait_methods.insert(d, want.def);
+                    d
+                }
+                Option::None => DefId::new(CrateId::LOCAL, 0u32),
+            };
+            let (mpmap, mcmap) = self.setup_generic_bounds_with_parent(
+                Option::Some(im.generics.as_slice()),
+                f.generics.as_slice(),
+                ast,
+                res_map,
+                ext_env,
+            );
+            let mg = impl_is_ghost || im.members[mi].mods.ghost_span.is_some();
+            let got = self.build_fn_sig(md, f, mg, false, ast, res_map, &mpmap, &mcmap, ext_env);
+            let mut why = "";
+            if want.self_param_ty.is_some() != f.params.self_param.is_some() || want.has_self_ref != got.has_self_ref
+                || want.has_self_mut_ref != got.has_self_mut_ref
+            {
+                why = "takes `self` differently";
+            } else if let Option::Some(sp) = f.params.self_param {
+                if sp.label.is_some() { why = "names a lifetime on `self`"; }
+            }
+            if why.is_empty() && !ghost_self && want.is_ghost_fn != got.is_ghost_fn {
+                why = "differs in being `ghost`";
+            }
+            if why.is_empty() && want.param_tys.len() != got.param_tys.len() {
+                why = "takes another number of parameters";
+            }
+            if why.is_empty() {
+                for i in 0usize..want.param_tys.len() {
+                    if (!ghost_self && want.param_is_ghost[i] != got.param_is_ghost[i])
+                        || !self.sig_same(want.param_tys[i], got.param_tys[i], true, &env, ext_env, 32u32)
+                    {
+                        why = "takes a parameter of another type or mode";
+                        break;
+                    }
+                }
+            }
+            if why.is_empty() {
+                if !self.sig_same(want.exec_ret_ty, got.exec_ret_ty, true, &env, ext_env, 32u32)
+                    || want.ghost_ret_tys.len() != got.ghost_ret_tys.len()
+                {
+                    why = "returns another type";
+                } else {
+                    for i in 0usize..want.ghost_ret_tys.len() {
+                        if !self.sig_same(want.ghost_ret_tys[i], got.ghost_ret_tys[i], true, &env, ext_env, 32u32) {
+                            why = "returns another type";
+                        }
+                    }
+                }
+            }
+            if why.is_empty() {
+                let mut ti = 0usize;
+                for gi in 0usize..f.generics.len() {
+                    if let GenericParamAst::Type { .. } = &f.generics[gi] {
+                        let bs = self.param_bound_names(ast, &f.generics[gi]);
+                        for bi in 0usize..bs.len() {
+                            let b = bs[bi].as_bytes();
+                            if b.len() > 0usize && b[0usize] == b'?' { continue; }
+                            let k = TypeChecker::trait_note_key("bound", name.as_str(), ti, bs[bi].as_str());
+                            if !TypeChecker::has_trait_note(tkey, k, ext_env, table) {
+                                why = "bounds a parameter of its own more than the trait does";
+                            }
+                        }
+                        for ri in 0usize..2usize {
+                            let relaxed = if ri == 0usize { "?Sized" } else { "?Discard" };
+                            let k = TypeChecker::trait_note_key("bound", name.as_str(), ti, relaxed);
+                            if !TypeChecker::has_trait_note(tkey, k, ext_env, table) { continue; }
+                            let mut kept = false;
+                            for bi in 0usize..bs.len() {
+                                if bs[bi].as_str() == relaxed { kept = true; }
+                            }
+                            if !kept { why = "bounds a parameter of its own more than the trait does"; }
+                        }
+                        ti += 1usize;
+                    }
+                }
+                let k = TypeChecker::trait_note_key("arity", name.as_str(), ti, "");
+                if !TypeChecker::has_trait_note(tkey, k, ext_env, table) {
+                    why = "has another number of type parameters";
+                }
+            }
+            if why.is_empty() && f.tail.where_preds.len() > 0usize {
+                let k = TypeChecker::trait_note_key("where", name.as_str(), 0usize, "");
+                if !TypeChecker::has_trait_note(tkey, k, ext_env, table) { why = "adds a `where` clause"; }
+            }
+            if why.is_empty() {
+                if let Option::Some(l) = &f.tail.loans {
+                    let k = TypeChecker::trait_note_key("from", name.as_str(), 0usize, self.loans_text(l).as_str());
+                    if !TypeChecker::has_trait_note(tkey, k, ext_env, table) { why = "declares another `from`"; }
+                }
+            }
+            // Generic code proven elsewhere, in the libraries or in another crate, is proven against
+            // the trait's method alone: it checks no `requires` an `impl` adds. The libraries
+            // themselves are trusted, and a generic call in a unit or its workspace is refused where
+            // an `impl` it may mean has one.
+            let mut narrowed = false;
+            let mut own: Vec<(DefId, String)> = Vec::new();
+            for i in 0usize..stands.len() { own.push((stands[i].0, stands[i].1.clone())); }
+            self.generic_marks(im.generics.as_slice(), "I", &mut own);
+            self.generic_marks(f.generics.as_slice(), "M", &mut own);
+            let elsewhere = match self.orphan_home {
+                Option::Some(home) => !self.is_home_def(home, trait_def, res_map, ext_env),
+                Option::None => false,
+            };
+            let outside = !self.in_library
+                && (elsewhere || TypeChecker::has_trait_note(tkey, String::from_str("#library"), ext_env, table));
+            if why.is_empty() && outside {
+                let pres = self.clause_texts(ast, f, false, res_map, ext_env, &own);
+                for i in 0usize..pres.len() {
+                    let k = TypeChecker::trait_note_key("requires", name.as_str(), 0usize, pres[i].as_str());
+                    if !TypeChecker::has_trait_note(tkey, k, ext_env, table) { narrowed = true; }
+                }
+            }
+            // Code proven against such a trait assumes its `ensures` of every `impl`, which is
+            // proven only where the `impl` writes it.
+            let mut unstated = false;
+            if why.is_empty() && outside
+                && TypeChecker::has_trait_note(tkey, TypeChecker::trait_note_key("contracted", name.as_str(), 0usize, ""), ext_env, table)
+            {
+                let posts = self.clause_texts(ast, f, true, res_map, ext_env, &own);
+                let mut all = String::new();
+                let mut restated = false;
+                for i in 0usize..posts.len() {
+                    all.push_str(posts[i].as_str());
+                    all.push(';');
+                    let k = TypeChecker::trait_note_key("ensures", name.as_str(), 0usize, all.as_str());
+                    if TypeChecker::has_trait_note(tkey, k, ext_env, table) { restated = true; }
+                }
+                if !restated { unstated = true; }
+            }
+            // A call of the `impl`'s method checks the `impl`'s `requires`, so the trait's holds of
+            // such a call only where the `impl` writes it.
+            let mut unchecked = false;
+            if why.is_empty() && !self.in_library
+                && TypeChecker::has_trait_note(tkey, TypeChecker::trait_note_key("demanding", name.as_str(), 0usize, ""), ext_env, table)
+            {
+                let pres = self.clause_texts(ast, f, false, res_map, ext_env, &own);
+                let mut all = String::new();
+                let mut restated = false;
+                for i in 0usize..pres.len() {
+                    all.push_str(pres[i].as_str());
+                    all.push(';');
+                    let k = TypeChecker::trait_note_key("demands", name.as_str(), 0usize, all.as_str());
+                    if TypeChecker::has_trait_note(tkey, k, ext_env, table) { restated = true; }
+                }
+                if !restated { unchecked = true; }
+            }
+            if !why.is_empty() {
+                let mut msg = String::from_str("`impl` method `");
+                msg.push_str(name.as_str());
+                msg.push_str("` differs from the trait's method: it ");
+                msg.push_str(why);
+                emit_type_diag("trait-signature", DiagSeverity::Error, msg.as_str(), Option::Some(im.members[mi].span), Option::None);
+            }
+            if narrowed {
+                let mut msg = String::from_str("`impl` method `");
+                msg.push_str(name.as_str());
+                msg.push_str("` has a `requires` that the trait's method does not, which generic callers never check");
+                emit_type_diag("trait-requires", DiagSeverity::Error, msg.as_str(), Option::Some(im.members[mi].span), Option::None);
+            }
+            if unstated {
+                let mut msg = String::from_str("`impl` method `");
+                msg.push_str(name.as_str());
+                msg.push_str("` does not begin by restating the `ensures` of the trait's method, which generic callers assume");
+                emit_type_diag("trait-ensures", DiagSeverity::Error, msg.as_str(), Option::Some(im.members[mi].span), Option::None);
+            }
+            if unchecked {
+                let mut msg = String::from_str("`impl` method `");
+                msg.push_str(name.as_str());
+                msg.push_str("` does not begin by restating the `requires` of the trait's method, which no call of it would check");
+                emit_type_diag("trait-requires", DiagSeverity::Error, msg.as_str(), Option::Some(im.members[mi].span), Option::None);
+            }
+        }
+    }
+
+    /// The name of the type `im` is for, and whether that is a generic parameter of `im`.
+    fn impl_head(&self, im: &ImplItem, ast: &AstArena) -> (String, bool) with Alloc {
+        let mut ty = im.self_ty;
+        for _ in 0usize..4usize {
+            if let Option::Some(t) = ast.types.get(ty) {
+                if let TypeKind::Ref { inner, .. } = &t.kind { ty = *inner; }
+            }
+        }
+        let mut head = String::new();
+        if let Option::Some(t) = ast.types.get(ty) {
+            if let TypeKind::Path { path, .. } = &t.kind {
+                let n = path.segs.len();
+                if n > 0usize {
+                    if let PathSegKind::Ident(sp) = path.segs[n - 1usize].kind {
+                        head = self.span_ident(sp);
+                    }
+                }
+            }
+            if head.is_empty() {
+                head = self.span_ident(t.span);
+            }
+        }
+        let mut generic = false;
+        for i in 0usize..im.generics.len() {
+            if let GenericParamAst::Type { name, .. } = &im.generics[i] {
+                if self.span_ident(*name) == head {
+                    generic = true;
+                }
+            }
+        }
+        (head, generic)
+    }
+
+    /// The first parameter of `f` declared `name`, `&name` or `&mut name`.
+    fn param_of_type(&self, f: &FnItem, name: &str, ast: &AstArena) -> Option<usize> with Alloc {
+        for i in 0usize..f.params.params.len() {
+            let mut ty = f.params.params[i].ty;
+            if let Option::Some(t) = ast.types.get(ty) {
+                if let TypeKind::Ref { inner, .. } = &t.kind { ty = *inner; }
+            }
+            let Option::Some(t) = ast.types.get(ty) else { continue; };
+            let TypeKind::Path { path, .. } = &t.kind else { continue; };
+            if path.segs.len() != 1usize { continue; }
+            let PathSegKind::Ident(sp) = path.segs[0usize].kind else { continue; };
+            if self.span_ident(sp).as_str() == name {
+                return Option::Some(i);
+            }
+        }
+        Option::None
+    }
+
+    /// Notes, for an `impl` method whose row names `T::E` only of `impl` type parameters that occur
+    /// in `Self`, those parameters: a call by method syntax finds each `T` in the receiver's type.
+    /// The note's row names parameter `k` by `k + 1` `#`s.
+    fn note_recv_effect_heads(&mut self, md: DefId, f: &FnItem, generics: &[GenericParamAst], self_ty: TyId, ast: &AstArena, table: &mut TypeTable) with Alloc {
+        let Option::Some(r) = &f.tail.row else { return; };
+        let mut heads = EffectRow::empty();
+        for i in 0usize..r.effects.len() {
+            let mut one = EffectRow::empty();
+            self.push_effect_ref(&mut one, &r.effects[i]);
+            let mut other = false;
+            for j in 0usize..one.atoms.len() {
+                if let EffectAtom::Written(n) = &one.atoms[j] {
+                    if n.starts_with("::~") { other = true; }
+                }
+            }
+            if !other {
+                continue;
+            }
+            let head = self.effect_ref_head(&r.effects[i]);
+            let mut own_generic = false;
+            for g in 0usize..f.generics.len() {
+                if let GenericParamAst::Type { name, .. } = &f.generics[g] {
+                    if self.span_ident(*name).as_str() == head.as_str() {
+                        own_generic = true;
+                    }
+                }
+            }
+            // A method type parameter is found in the type of the argument passed for it.
+            if own_generic {
+                let Option::Some(at) = self.param_of_type(f, head.as_str(), ast) else { return; };
+                let mut mark = String::from_str("@");
+                for _ in 0usize..at {
+                    mark.push('@');
+                }
+                heads.push_unique(EffectAtom::Written(mark));
+                continue;
+            }
+            let mut found = false;
+            let mut k = 0u32;
+            for g in 0usize..generics.len() {
+                if let GenericParamAst::Type { name, .. } = &generics[g] {
+                    if self.span_ident(*name).as_str() == head.as_str() && self.ty_has_param(self_ty, k, 8u32) {
+                        let mut mark = String::from_str("#");
+                        for _ in 0u32..k {
+                            mark.push('#');
+                        }
+                        heads.push_unique(EffectAtom::Written(mark));
+                        found = true;
+                    }
+                    k = k.wrapping_add(1u32);
+                }
+            }
+            if !found {
+                return;
+            }
+        }
+        if heads.atoms.len() == 0usize {
+            return;
+        }
+        let mut note = self.empty_note(md);
+        note.effect_row = heads;
+        TypeChecker::put_trait_note(md, String::from_str("#recv-eff"), note, table);
+    }
+
+    /// Whether type parameter `k` occurs in `ty`.
+    fn ty_has_param(&self, ty: TyId, k: u32, fuel: u32) -> bool
+        decreases fuel
+    {
+        if fuel == 0u32 {
+            return false;
+        }
+        let Option::Some(t) = self.arena.tys.get(self.resolve_ty(ty)) else { return false; };
+        match &t.kind {
+            TyKind::Param { index, .. } => *index == k,
+            TyKind::Ref { inner, .. } => self.ty_has_param(*inner, k, fuel - 1u32),
+            TyKind::Slice(e) => self.ty_has_param(*e, k, fuel - 1u32),
+            TyKind::Array { elem, .. } => self.ty_has_param(*elem, k, fuel - 1u32),
+            TyKind::Adt { args, .. } => {
+                let mut has = false;
+                for i in 0usize..args.len() {
+                    if let GenericArgTy::Type(a) = &args[i] {
+                        if self.ty_has_param(*a, k, fuel - 1u32) { has = true; }
+                    }
+                }
+                has
+            }
+            _ => false,
+        }
+    }
+
+    /// The receiver's types for the `impl` parameters whose `E` the row of method `mdef` names.
+    fn find_recv_heads(&mut self, mdef: DefId, subst: &HashMap<u32, TyId>, ext_env: &WorkspaceTypeEnv, table: &TypeTable) with Alloc {
+        let mut args: Vec<(u32, TyId)> = Vec::new();
+        subst.for_each(|k, v| { args.push((*k, *v)); });
+        self.method_subst = args;
+        // Read the note where it is: `trait_sig` leaves the row out.
+        let key = (mdef, String::from_str("#recv-eff"));
+        let ckey = (ext_env.canonical_def(mdef), String::from_str("#recv-eff"));
+        let note = match table.trait_methods.get(&key) {
+            Option::Some(s) => s,
+            Option::None => match ext_env.trait_methods.get(&ckey) {
+                Option::Some(s) => s,
+                Option::None => return,
+            },
+        };
+        let mut tys: Vec<TyId> = Vec::new();
+        let mut late: Vec<usize> = Vec::new();
+        for i in 0usize..note.effect_row.atoms.len() {
+            let EffectAtom::Written(n) = &note.effect_row.atoms[i] else { return; };
+            if n.len() == 0usize {
+                return;
+            }
+            if n.starts_with("@") {
+                late.push(n.len() - 1usize);
+            } else {
+                let Option::Some(t) = subst.get(&u32::truncate(n.len() - 1usize)) else { return; };
+                tys.push(*t);
+            }
+        }
+        if tys.len() > 0usize || late.len() > 0usize {
+            self.recv_heads = Option::Some(tys);
+            self.late_heads = late;
+        }
+    }
+
+    /// What the `a` of `ty`, a type argument of a callee, adds to a caller's row: the atoms, and
+    /// whether it is also the caller's own `a` (`ty` is or holds one of its type parameters).
+    /// `Option::None` when that cannot be told.
+    fn head_effects(&mut self, ty: TyId, a: &str, seen: &mut Vec<DefId>, params: &mut Vec<u32>, ext_env: &WorkspaceTypeEnv, table: &TypeTable, fuel: u32) -> Option<(Vec<EffectAtom>, bool)> with Alloc
+        decreases fuel
+    {
+        if fuel == 0u32 {
+            return Option::None;
+        }
+        let mut t = self.resolve_ty(ty);
+        for _ in 0u32..4u32 {
+            let inner = match self.arena.tys.get(t) {
+                Option::Some(x) => match &x.kind { TyKind::Ref { inner, .. } => Option::Some(*inner), _ => Option::None },
+                Option::None => Option::None,
+            };
+            let Option::Some(inner) = inner else { break; };
+            t = self.resolve_ty(inner);
+        }
+        let mut out: Vec<EffectAtom> = Vec::new();
+        let mut own = false;
+        let mut prim = String::new();
+        // The component types whose `a` is part of that of `ty`.
+        let mut parts: Vec<TyId> = Vec::new();
+        let mut adt: Option<DefId> = Option::None;
+        let mut args: Vec<GenericArgTy> = Vec::new();
+        {
+            let Option::Some(x) = self.arena.tys.get(t) else { return Option::None; };
+            match &x.kind {
+                TyKind::Param { index, .. } => {
+                    params.push(*index);
+                    return Option::Some((out, true));
+                }
+                // Nothing derives an `impl` for a primitive, so `assoc_rows` has every `E` a
+                // written `impl` of one defines: with none, the `impl` leaves `E` empty.
+                TyKind::Prim(p) => prim = String::from_str(TypeChecker::prim_name(*p)),
+                TyKind::Adt { def, args: xs } => {
+                    adt = Option::Some(*def);
+                    for i in 0usize..xs.len() {
+                        args.push(clone_generic_arg(&xs[i], 16u32));
+                    }
+                }
+                _ => return Option::None,
+            }
+        }
+        if let Option::Some(def) = adt {
+            let cd = self.note_def(def, ext_env);
+            let derived = TypeChecker::has_trait_note(cd, String::from_str("#derived-clone"), ext_env, table);
+            let plain = TypeChecker::has_trait_note(cd, String::from_str("#no-derived-effect"), ext_env, table);
+            // The declaration is seen, so a derived `Clone` is not missed.
+            if !derived && !plain {
+                return Option::None;
+            }
+            let mut key = String::from_str("#effect ");
+            key.push_str(a);
+            let note = match table.trait_methods.get(&(cd, key.clone())) {
+                Option::Some(n) => Option::Some(n),
+                Option::None => ext_env.trait_methods.get(&(cd, key)),
+            };
+            let mut written = false;
+            let mut of_arg = false;
+            if let Option::Some(n) = note {
+                written = true;
+                for i in 0usize..n.effect_row.atoms.len() {
+                    if let EffectAtom::Written(w) = &n.effect_row.atoms[i] {
+                        // `T::a` of the type's one parameter; others are not told apart here.
+                        if w.starts_with("::~") {
+                            if w.get(3usize, w.len()) != Option::Some(a) { return Option::None; }
+                            of_arg = true;
+                            continue;
+                        }
+                        if w.starts_with("::") { return Option::None; }
+                    }
+                    out.push(clone_effect_atom(&n.effect_row.atoms[i], 32u32));
+                }
+            }
+            if of_arg {
+                let mut one: Option<TyId> = Option::None;
+                let mut types = 0usize;
+                for i in 0usize..args.len() {
+                    if let GenericArgTy::Type(x) = &args[i] { one = Option::Some(*x); types += 1usize; }
+                }
+                let Option::Some(x) = one else { return Option::None; };
+                if types != 1usize { return Option::None; }
+                parts.push(x);
+            }
+            // A derived `Clone` has the `E` of each field's `Clone`.
+            if derived && a == "E" {
+                written = true;
+                let mut again = false;
+                for i in 0usize..seen.len() {
+                    if seen[i] == def { again = true; }
+                }
+                if !again {
+                    seen.push(def);
+                    // An enum's fields are those of all its variants.
+                    let local = self.field_tys_of(def, ext_env);
+                    let found = match local {
+                        Option::Some(f) => Option::Some(f),
+                        Option::None => self.field_tys_of(cd, ext_env),
+                    };
+                    let Option::Some(fields) = found else { return Option::None; };
+                    for i in 0usize..fields.len() {
+                        parts.push(self.subst_ty(fields[i], args.as_slice()));
+                    }
+                } else if args.len() > 0usize {
+                    return Option::None;
+                }
+            }
+            if !written {
+                return Option::None;
+            }
+        }
+        // And every written `impl` not known by name. An expansion may write more.
+        for k in 0usize..self.assoc_rows.len() {
+            if self.assoc_rows[k].0.as_str() == "!expands" { return Option::None; }
+            let by_name = prim.len() > 0usize && self.assoc_rows[k].0.as_str() == prim.as_str();
+            if (!by_name && self.assoc_rows[k].0.as_str() != "*") || self.assoc_rows[k].1.as_str() != a {
+                continue;
+            }
+            let Option::Some(ms) = &self.assoc_rows[k].2 else { return Option::None; };
+            for m in 0usize..ms.len() {
+                out.push(EffectAtom::Written(ms[m].clone()));
+            }
+        }
+        for i in 0usize..parts.len() {
+            let (atoms, theirs) = self.head_effects(parts[i], a, seen, params, ext_env, table, fuel - 1u32)?;
+            if theirs { own = true; }
+            for m in 0usize..atoms.len() {
+                out.push(clone_effect_atom(&atoms[m], 32u32));
+            }
+        }
+        Option::Some((out, own))
+    }
+
+    /// The name `prim_by_name` reads as `p`, or empty.
+    fn prim_name(p: PrimTy) -> &str {
+        if p == PrimTy::Int(IntTy::U8) { "u8" }
+        else if p == PrimTy::Int(IntTy::U16) { "u16" }
+        else if p == PrimTy::Int(IntTy::U32) { "u32" }
+        else if p == PrimTy::Int(IntTy::U64) { "u64" }
+        else if p == PrimTy::Int(IntTy::Usize) { "usize" }
+        else if p == PrimTy::Int(IntTy::I8) { "i8" }
+        else if p == PrimTy::Int(IntTy::I16) { "i16" }
+        else if p == PrimTy::Int(IntTy::I32) { "i32" }
+        else if p == PrimTy::Int(IntTy::I64) { "i64" }
+        else if p == PrimTy::Int(IntTy::Isize) { "isize" }
+        else if p == PrimTy::Bool { "bool" }
+        else if p == PrimTy::Char { "char" }
+        else if p == PrimTy::Str { "str" }
+        else { "" }
+    }
+
+    /// The first segment of the effect path `eref`.
+    fn effect_ref_head(&self, eref: &EffectRefAst) -> String with Alloc {
+        if let EffectRefAst::Path(tp) = eref {
+            if tp.segs.len() > 0usize {
+                if let PathSegKind::Ident(sp) = tp.segs[0usize].kind {
+                    return self.span_ident(sp);
+                }
+            }
+        }
+        String::new()
+    }
+
+    /// The row atom `n` of an `impl`, `::~X` with its `P`: `P::X` of one parameter is not
+    /// another's.
+    fn effect_of_param(n: &str, p: &str) -> String with Alloc {
+        let mut out = String::from_str(n);
+        if n.starts_with("::~") {
+            out.push('@');
+            out.push_str(if p.is_empty() { "?" } else { p });
+        }
+        out
+    }
+
+    /// Whether `p` is a type parameter of the `impl` method `f` whose `x` the row of the method
+    /// `name` of trait `tkey` names for its own parameter in that position.
+    fn trait_method_effect(&self, tkey: DefId, name: &str, f: &FnItem, p: &str, x: &str, ext_env: &WorkspaceTypeEnv, table: &TypeTable) -> bool with Alloc {
+        let mut ti = 0usize;
+        for gi in 0usize..f.generics.len() {
+            if let GenericParamAst::Type { name: pname, .. } = &f.generics[gi] {
+                if self.span_ident(*pname).as_str() == p {
+                    let k = TypeChecker::trait_note_key("effect", name, ti, x);
+                    return TypeChecker::has_trait_note(tkey, k, ext_env, table);
+                }
+                ti += 1usize;
+            }
+        }
+        false
+    }
+
+    /// Whether `want` has `Self::X` for the `T::X` that `n` (`::~X`) is.
+    fn row_has_self_assoc(want: &EffectRow, n: &str) -> bool with Alloc {
+        let Option::Some(x) = n.get(3usize, n.len()) else { return false; };
+        let mut own = String::from_str("::");
+        own.push_str(x);
+        for i in 0usize..want.atoms.len() {
+            if let EffectAtom::Written(w) = &want.atoms[i] {
+                if w.as_str() == own.as_str() {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Whether a trait method's row `want` allows effect `n` of an `impl` method, whose associated
+    /// effects are `defs`: `Self::E` in either row stands for what the `impl` defines `E` as.
+    fn row_covers(want: &EffectRow, defs: &Vec<(String, EffectRow)>, n: &str, fuel: u32) -> bool with Alloc
+        decreases fuel
+    {
+        for i in 0usize..want.atoms.len() {
+            let EffectAtom::Written(w) = &want.atoms[i] else { continue; };
+            if w.as_str() == n {
+                return true;
+            }
+            if w.starts_with("::") && !w.starts_with("::~") {
+                for d in 0usize..defs.len() {
+                    let mut own = String::from_str("::");
+                    own.push_str(defs[d].0.as_str());
+                    if own.as_str() != w.as_str() {
+                        continue;
+                    }
+                    for k in 0usize..defs[d].1.atoms.len() {
+                        if let EffectAtom::Written(m) = &defs[d].1.atoms[k] {
+                            if m.as_str() == n {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if fuel == 0u32 || !n.starts_with("::") || n.starts_with("::~") {
+            return false;
+        }
+        for d in 0usize..defs.len() {
+            let mut own = String::from_str("::");
+            own.push_str(defs[d].0.as_str());
+            if own.as_str() != n {
+                continue;
+            }
+            for k in 0usize..defs[d].1.atoms.len() {
+                if let EffectAtom::Written(m) = &defs[d].1.atoms[k] {
+                    if !TypeChecker::row_covers(want, defs, m.as_str(), fuel - 1u32) {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        }
+        false
+    }
+
+    fn has_drop_impl(&self, def: DefId, ext_env: &WorkspaceTypeEnv) -> bool with Alloc {
+        let dkey = String::from_str("drop");
+        if let Option::Some(ds) = self.local_lang_defs.get(&dkey) {
+            for i in 0usize..ds.len() {
+                if self.has_trait_impl_pair(def, ds[i], ext_env) { return true; }
+            }
+        }
+        if let Option::Some(ds) = ext_env.lang_defs.get(&dkey) {
+            for i in 0usize..ds.len() {
+                if self.has_trait_impl_pair(def, ds[i], ext_env) { return true; }
+            }
+        }
+        false
+    }
+
+    /// Whether `ty` was walked already; adds it where it was not.
+    fn walked(&self, ty: TyId, seen: &mut Vec<TyId>) -> bool with Alloc {
+        for i in 0usize..seen.len() {
+            if self.same_shape(seen[i], ty, 16u32) { return true; }
+        }
+        seen.push(ty);
+        false
+    }
+
+    /// Whether `a` and `b` are written the same, const arguments and lengths aside. `false` where
+    /// that is not decided.
+    fn same_shape(&self, a: TyId, b: TyId, fuel: u32) -> bool
+        decreases fuel
+    {
+        if a == b { return true; }
+        if fuel == 0u32 { return false; }
+        let f = fuel - 1u32;
+        let Option::Some(x) = self.arena.tys.get(a) else { return false; };
+        let Option::Some(y) = self.arena.tys.get(b) else { return false; };
+        match &x.kind {
+            TyKind::Prim(p) => match &y.kind { TyKind::Prim(q) => *p == *q, _ => false },
+            TyKind::Param { index, .. } => match &y.kind { TyKind::Param { index: j, .. } => *index == *j, _ => false },
+            TyKind::Adt { def, args } => match &y.kind {
+                TyKind::Adt { def: d, args: bs } => {
+                    if *def != *d || args.len() != bs.len() { return false; }
+                    for i in 0usize..args.len() {
+                        if let GenericArgTy::Type(s) = &args[i] {
+                            let GenericArgTy::Type(u) = &bs[i] else { return false; };
+                            if !self.same_shape(*s, *u, f) { return false; }
+                        }
+                    }
+                    true
+                }
+                _ => false,
+            },
+            TyKind::Tuple(xs) => match &y.kind {
+                TyKind::Tuple(ys) => {
+                    if xs.len() != ys.len() { return false; }
+                    for i in 0usize..xs.len() {
+                        if !self.same_shape(xs[i], ys[i], f) { return false; }
+                    }
+                    true
+                }
+                _ => false,
+            },
+            TyKind::Slice(s) => match &y.kind { TyKind::Slice(u) => self.same_shape(*s, *u, f), _ => false },
+            TyKind::Array { elem, .. } => match &y.kind { TyKind::Array { elem: u, .. } => self.same_shape(*elem, *u, f), _ => false },
+            _ => false,
+        }
+    }
+
+    /// The field types of the struct or enum `def`, every variant's: `None` where none are
+    /// known.
+    fn member_field_tys(&mut self, def: DefId, ext_env: &WorkspaceTypeEnv) -> Option<Vec<TyId>> with Alloc {
+        let cd = self.note_def(def, ext_env);
+        let mut found = match self.field_tys_of(def, ext_env) {
+            Option::Some(fs) => Option::Some(fs),
+            Option::None => self.field_tys_of(cd, ext_env),
+        };
+        let mut variants: Vec<DefId> = Vec::new();
+        match self.enum_variants.get(&def) {
+            Option::Some(vs) => { for i in 0usize..vs.len() { variants.push(vs[i]); } }
+            Option::None => if let Option::Some(vs) = ext_env.enum_variants.get(&cd) {
+                for i in 0usize..vs.len() { variants.push(vs[i]); }
+            }
+        }
+        for i in 0usize..variants.len() {
+            let mut fields: Vec<TyId> = Vec::new();
+            match self.variant_tuple_fields.get(&variants[i]) {
+                Option::Some(fs) => for k in 0usize..fs.len() { fields.push(fs[k]); },
+                Option::None => if let Option::Some(fs) = ext_env.variant_tuple_fields.get(&variants[i]) {
+                    for k in 0usize..fs.len() { fields.push(self.import_ext_ty(fs[k], ext_env)); }
+                },
+            }
+            if fields.len() == 0usize { continue; }
+            let mut all = match found { Option::Some(fs) => fs, Option::None => Vec::new() };
+            for k in 0usize..fields.len() { all.push(fields[k]); }
+            found = Option::Some(all);
+        }
+        found
+    }
+
+    /// The executable field types of `def`, imported when another crate declares it.
+    fn field_tys_of(&mut self, def: DefId, ext_env: &WorkspaceTypeEnv) -> Option<Vec<TyId>> with Alloc {
+        let mut out: Vec<TyId> = Vec::new();
+        if let Option::Some(fs) = self.adt_fields.get(&def) {
+            for i in 0usize..fs.len() { out.push(fs[i]); }
+            return Option::Some(out);
+        }
+        let Option::Some(fs) = ext_env.adt_fields.get(&def) else { return Option::None; };
+        for i in 0usize..fs.len() { out.push(self.import_ext_ty(fs[i], ext_env)); }
+        Option::Some(out)
+    }
+
+    /// Whether a field of a `Copy` type may have type `ty`: duplicating it duplicates nothing owned.
+    /// `params_copy` says whether the type parameters stand for `Copy` types. A type not declared
+    /// `Copy` still qualifies when it is plain data, as the TCB's enums and digest words are.
+    fn ty_may_be_copied(&mut self, ty: TyId, params_copy: bool, ext_env: &WorkspaceTypeEnv, table: &TypeTable, limit: u32) -> bool with Alloc
+        decreases limit
+    {
+        if limit == 0u32 { return false; }
+        // A `where` clause on the `impl` may say this type, as it is written, is `Copy`.
+        let mut binds: HashMap<u32, TyId> = HashMap::new();
+        for w in 0usize..self.caller_wheres.len() {
+            if self.trait_implies(self.caller_wheres[w].1.as_str(), "Copy", ext_env, table)
+                && self.impl_takes(self.caller_wheres[w].0, ty, true, &mut binds, ext_env, 32u32)
+            {
+                return true;
+            }
+        }
+        let mut parts: Vec<TyId> = Vec::new();
+        let mut adt: Option<DefId> = Option::None;
+        {
+            let Option::Some(t) = self.arena.tys.get(self.resolve_ty(ty)) else { return false; };
+            match &t.kind {
+                TyKind::Prim(_) | TyKind::RawPtr { .. } | TyKind::GhostFn { .. } | TyKind::Proof { .. } | TyKind::Error => { return true; }
+                TyKind::Ref { is_mut, .. } => { return !*is_mut; }
+                TyKind::Param { index, .. } => { return params_copy || self.param_is_copy(*index, ext_env, table); }
+                // A conditional `impl`'s bounds speak for a projection as for a parameter.
+                TyKind::AssocProj { assoc_def, .. } => {
+                    if params_copy { return true; }
+                    let names = self.bounds_of_assoc(*assoc_def, ext_env);
+                    for i in 0usize..names.len() {
+                        if self.trait_implies(names[i].as_str(), "Copy", ext_env, table) { return true; }
+                    }
+                    return false;
+                }
+                TyKind::Tuple(es) => {
+                    for i in 0usize..es.len() { parts.push(es[i]); }
+                }
+                TyKind::Array { elem, .. } => { parts.push(*elem); }
+                TyKind::Slice(elem) => { parts.push(*elem); }
+                TyKind::Adt { def, args } => {
+                    adt = Option::Some(*def);
+                    for i in 0usize..args.len() {
+                        if let GenericArgTy::Type(a) = &args[i] { parts.push(*a); }
+                    }
+                }
+                _ => { return false; }
+            }
+        }
+        if let Option::Some(d) = adt {
+            if self.is_linear_def(d, ext_env) { return false; }
+            if self.is_ghost_def(d, ext_env) { return true; }
+            if self.is_copy_def(d, ext_env) && (TypeChecker::has_trait_note(d, String::from_str("#uncond-copy"), ext_env, table)
+                || TypeChecker::has_trait_note(ext_env.canonical_def(d), String::from_str("#uncond-copy"), ext_env, table))
+            {
+                return true;
+            }
+        }
+        for i in 0usize..parts.len() {
+            if !self.ty_may_be_copied(parts[i], params_copy, ext_env, table, limit - 1u32) { return false; }
+        }
+        let Option::Some(d) = adt else { return true; };
+        if self.is_copy_def(d, ext_env) { return true; }
+        // A unit is first checked without the libraries' declarations, where their types cannot be
+        // judged: the check over the libraries does.
+        if self.def_names.get(&d).is_none() && ext_env.def_names.get(&d).is_none() { return true; }
+        if self.has_drop_impl(d, ext_env) { return false; }
+        let Option::Some(fields) = self.field_tys_of(d, ext_env) else { return false; };
+        for i in 0usize..fields.len() {
+            if !self.ty_may_be_copied(fields[i], true, ext_env, table, limit - 1u32) { return false; }
+        }
+        true
+    }
+
+    /// Whether a bound or `where` clause here makes the type parameter number `i` `Copy`.
+    fn param_is_copy(&self, i: u32, ext_env: &WorkspaceTypeEnv, table: &TypeTable) -> bool with Alloc {
+        for c in 0usize..self.caller_bounds.len() {
+            if self.caller_bounds[c].0 == i && self.trait_implies(self.caller_bounds[c].1.as_str(), "Copy", ext_env, table) { return true; }
+        }
+        for w in 0usize..self.caller_wheres.len() {
+            let on = match self.arena.tys.get(self.resolve_ty(self.caller_wheres[w].0)) {
+                Option::Some(x) => match &x.kind { TyKind::Param { index, .. } => *index == i, _ => false },
+                Option::None => false,
+            };
+            if on && self.trait_implies(self.caller_wheres[w].1.as_str(), "Copy", ext_env, table) { return true; }
+        }
+        false
+    }
+
+    /// Whether some field of `def`, `ghost` ones too, may hold a linear value. With
+    /// `params_copy`, type parameters stand for `Copy` types, which are not linear.
+    fn has_linear_field(&mut self, def: DefId, args: &Vec<GenericArgTy>, params_copy: bool, ext_env: &WorkspaceTypeEnv, table: &TypeTable) -> bool with Alloc {
+        let owners = match self.enum_variants.get(&def) {
+            Option::Some(vs) => copy_defs(vs),
+            Option::None => {
+                let mut own: Vec<DefId> = Vec::new();
+                own.push(def);
+                own
+            }
+        };
+        let mut fields: Vec<TyId> = Vec::new();
+        for o in 0usize..owners.len() {
+            if let Option::Some(fs) = self.variant_tuple_fields.get(&owners[o]) {
+                for k in 0usize..fs.len() { fields.push(fs[k]); }
+            }
+            if let Option::Some(fs) = self.struct_tuple_fields.get(&owners[o]) {
+                for k in 0usize..fs.len() { fields.push(fs[k]); }
+            }
+            for k in 0usize..self.adt_named_field_keys.len() {
+                if self.adt_named_field_keys[k].0 != owners[o] { continue; }
+                if let Option::Some(t) = self.adt_named_fields.get(&self.adt_named_field_keys[k]) { fields.push(*t); }
+            }
+        }
+        let mut caller: Vec<(u32, String)> = Vec::new();
+        for c in 0usize..self.caller_bounds.len() {
+            caller.push((self.caller_bounds[c].0, self.caller_bounds[c].1.clone()));
+        }
+        if params_copy {
+            for i in 0usize..self.generic_names.len() {
+                caller.push((u32::truncate(i), String::from_str("Copy")));
+            }
+        }
+        for i in 0usize..fields.len() {
+            let t = self.subst_ty(fields[i], args.as_slice());
+            if self.may_be_linear(t, &caller, "", ext_env, table, 16u32) { return true; }
+        }
+        false
+    }
+
+    /// `impl Copy for` `self_ty`: every field, with the arguments `self_ty` gives, must be
+    /// duplicable under the bounds here, of a type this group declares or not.
+    fn check_copy_impl(&mut self, self_ty: TyId, span: Span, ext_env: &WorkspaceTypeEnv, table: &TypeTable) with Diag + Alloc {
+        let mut args: Vec<GenericArgTy> = Vec::new();
+        let def = match self.arena.tys.get(self.resolve_ty(self_ty)) {
+            Option::Some(x) => match &x.kind {
+                TyKind::Adt { def, args: xs } => {
+                    for i in 0usize..xs.len() { args.push(clone_generic_arg(&xs[i], 16u32)); }
+                    *def
+                }
+                _ => return,
+            },
+            Option::None => return,
+        };
+        if self.refuse_copy_of_linear(def, &args, false, span, ext_env, table) || self.is_ghost_def(def, ext_env) { return; }
+        if self.has_drop_impl(def, ext_env) {
+            emit_type_diag("copy-drop", DiagSeverity::Error, "a `Copy` type cannot implement `Drop`: each copy would drop what it holds", Option::Some(span), Option::None);
+            return;
+        }
+        let Option::Some(fields) = self.field_tys_of(def, ext_env) else { return; };
+        for i in 0usize..fields.len() {
+            let t = self.subst_ty(fields[i], args.as_slice());
+            if !self.ty_may_be_copied(t, false, ext_env, table, 32u32) {
+                emit_type_diag("copy-field", DiagSeverity::Error, "a `Copy` type has a field that is not `Copy` under the `impl`'s bounds", Option::Some(span), Option::None);
+                return;
+            }
+        }
+    }
+
+    /// Reports a `Copy` type that is linear or holds a linear field: a copy would make a second
+    /// value that must be consumed only once. Returns whether it did.
+    fn refuse_copy_of_linear(&mut self, def: DefId, args: &Vec<GenericArgTy>, params_copy: bool, span: Span, ext_env: &WorkspaceTypeEnv, table: &TypeTable) -> bool with Diag + Alloc {
+        if !self.is_linear_def(def, ext_env) && !self.has_linear_field(def, args, params_copy, ext_env, table) {
+            return false;
+        }
+        emit_type_diag("copy-linear", DiagSeverity::Error, "a `Copy` type cannot be linear or hold a linear value: a copy would be consumed twice", Option::Some(span), Option::None);
+        true
+    }
+
+    /// A `Copy` value is duplicated without running `Drop` or any `clone`, so the type may have no
+    /// `Drop` and each of its fields must be duplicable in turn. Checks a `derive`d or bounded
+    /// `impl` where `def` is declared, its type parameters standing for `Copy` types.
+    fn check_copy_def(&mut self, def: DefId, is_ghost: bool, span: Span, ext_env: &WorkspaceTypeEnv, table: &TypeTable) with Diag + Alloc {
+        let mut args: Vec<GenericArgTy> = Vec::new();
+        for i in 0usize..self.generic_names.len() {
+            args.push(GenericArgTy::Type(self.alloc_ty(TyKind::Param { index: u32::truncate(i), span })));
+        }
+        // A ghost type is `Copy` by being ghost; a linear one is kept to one use by the borrow checker.
+        if is_ghost || self.is_ghost_def(def, ext_env) || self.refuse_copy_of_linear(def, &args, true, span, ext_env, table) { return; }
+        if self.has_drop_impl(def, ext_env) {
+            emit_type_diag("copy-drop", DiagSeverity::Error, "a `Copy` type cannot implement `Drop`: each copy would drop what it holds", Option::Some(span), Option::None);
+            return;
+        }
+        let Option::Some(fields) = self.field_tys_of(def, ext_env) else { return; };
+        for i in 0usize..fields.len() {
+            if !self.ty_may_be_copied(fields[i], true, ext_env, table, 32u32) {
+                emit_type_diag("copy-field", DiagSeverity::Error, "a `Copy` type has a field that is not `Copy`", Option::Some(span), Option::None);
+                return;
+            }
         }
     }
 
@@ -11503,6 +26477,10 @@ impl TypeChecker {
             res_map,
             ext_env,
         );
+        let wheres = self.where_bounds(f.tail.where_preds.as_slice(), ast, res_map, &pmap, &cmap, ext_env);
+        for i in 0usize..wheres.len() { self.caller_wheres.push((wheres[i].0, wheres[i].1.clone())); }
+        self.record_param_fn_sigs(parent_generics, f.generics.as_slice(), f.tail.where_preds.as_slice(), ast, res_map, &pmap, &cmap, ext_env);
+        self.note_where_bound_args(f.tail.where_preds.as_slice(), ast, res_map, &pmap, &cmap, ext_env);
         if let Option::Some(bid) = f.body {
             self.record_fn_param_trait_bounds(
                 bid,
@@ -11517,11 +26495,27 @@ impl TypeChecker {
                 table,
             );
         }
+        let saved_allowed = self.take_eff_allowed(&f.tail.row);
         let saved_self_param = self.current_self_param_ty;
         let saved_exec_ret = self.current_exec_ret_ty;
         self.current_self_param_ty = self.compute_self_param_ty(f);
+        // The borrow checker needs the type of a `self` the body never mentions.
+        if let Option::Some(bid) = f.body {
+            if let Option::Some(lid) = res_map.self_locals.get(&bid) {
+                if let Option::Some(st) = self.current_self_param_ty {
+                    let _ = table.local_tys.insert(*lid, st);
+                }
+            }
+        }
+        if let Option::Some(sp) = f.params.self_param {
+            if (is_ghost_fn || sp.is_ghost) && sp.is_mut && !sp.is_ref {
+                if let Option::Some(st) = self.current_self_param_ty {
+                    self.refuse_ghost_mut(st, sp.span, ext_env, table);
+                }
+            }
+        }
         for i in 0usize..f.params.params.len() {
-            let pty = self.lower_type(f.params.params[i].ty, ast, res_map, &pmap, &cmap, ext_env, limit - 1u32);
+            let pty = self.lower_type(f.params.params[i].ty, ast, res_map, &pmap, &cmap, ext_env, 64u32);
             let pg = is_ghost_fn || f.params.params[i].is_ghost;
             if !pg {
                 self.require_sized(pty, f.params.params[i].span);
@@ -11549,7 +26543,7 @@ impl TypeChecker {
             for pi in 0usize..parts.len() {
                 let rname = self.span_ident(parts[pi].name);
                 if !rname.is_empty() {
-                    let rty = self.lower_type(parts[pi].ty, ast, res_map, &pmap, &cmap, ext_env, limit - 1u32);
+                    let rty = self.lower_type(parts[pi].ty, ast, res_map, &pmap, &cmap, ext_env, 64u32);
                     let _ = self.shorthand_field_tys.insert(rname, rty);
                 }
             }
@@ -11577,6 +26571,7 @@ impl TypeChecker {
         }
         self.current_self_param_ty = saved_self_param;
         self.current_exec_ret_ty = saved_exec_ret;
+        self.eff_allowed = saved_allowed;
     }
 
     fn check_law_item(
@@ -11605,7 +26600,7 @@ impl TypeChecker {
             ext_env,
         );
         for i in 0usize..l.params.params.len() {
-            let pty = self.lower_type(l.params.params[i].ty, ast, res_map, &pmap, &cmap, ext_env, limit - 1u32);
+            let pty = self.lower_type(l.params.params[i].ty, ast, res_map, &pmap, &cmap, ext_env, 64u32);
             self.check_pat(l.params.params[i].pat, pty, true, ast, res_map, ext_env, table, limit - 1u32);
         }
         let enclosing = EnclosingRetCtx {
@@ -11618,6 +26613,7 @@ impl TypeChecker {
         self.check_clauses(l.clauses, enclosing, ast, res_map, &pmap, &cmap, ext_env, table, limit - 1u32);
         match &l.body {
             LawBody::Block(bid) => {
+                self.spec_depth = self.spec_depth.wrapping_add(1u32);
                 let _ = self.check_block(
                     *bid,
                     Option::None,
@@ -11631,6 +26627,7 @@ impl TypeChecker {
                     table,
                     limit - 1u32,
                 );
+                self.spec_depth = self.spec_depth.wrapping_sub(1u32);
             }
             LawBody::None | LawBody::ByCall(_) => {}
         }
@@ -11650,13 +26647,17 @@ impl TypeChecker {
         if limit == 0u32 {
             return;
         }
+        self.current_trait_name = String::new();
         match ast.items.get(iid) {
             Option::None => {}
             Option::Some(it) => {
                 let is_ghost = it.mods.ghost_span.is_some();
                 match &it.kind {
                     ItemKind::Fn(f) => {
+                        let saved = self.compares_param;
+                        self.compares_param = false;
                         self.check_fn_item(f, Option::None, is_ghost, it.span, ast, res_map, ext_env, table, limit - 1u32);
+                        self.note_param_comparison(f.name, saved);
                     }
                     ItemKind::Law(l) => {
                         self.check_law_item(l, Option::None, it.span, ast, res_map, ext_env, table, limit - 1u32);
@@ -11715,6 +26716,9 @@ impl TypeChecker {
                             let sty = self.alloc_ty(TyKind::Adt { def: *sdef, args: sargs });
                             self.current_self_ty = Option::Some(sty);
                             self.current_self_param_ty = Option::Some(sty);
+                            if self.is_copy_def(*sdef, ext_env) && !TypeChecker::has_trait_note(*sdef, String::from_str("#uncond-copy"), ext_env, table) {
+                                self.check_copy_def(*sdef, is_ghost, it.span, ext_env, table);
+                            }
                         }
                         let enclosing = EnclosingRetCtx {
                             is_closure: false,
@@ -11723,8 +26727,9 @@ impl TypeChecker {
                             ret_try_shape: Option::None,
                             header_span: it.span,
                         };
+                        self.spec_depth = self.spec_depth.wrapping_add(1u32);
                         for i in 0usize..s.invariants.len() {
-                            let _ = self.check_block(
+                            let t = self.check_block(
                                 s.invariants[i].body,
                                 Option::None,
                                 true,
@@ -11737,14 +26742,36 @@ impl TypeChecker {
                                 table,
                                 limit - 1u32,
                             );
+                            self.conditions.push((t, s.invariants[i].span));
                         }
+                        self.spec_depth = self.spec_depth.wrapping_sub(1u32);
                         self.current_self_ty = saved_self_ty;
                         self.current_self_param_ty = saved_self_param;
+                    }
+                    ItemKind::Enum(_) => {
+                        if let Option::Some(edef) = res_map.item_defs.get(&iid) {
+                            if self.is_copy_def(*edef, ext_env) && !TypeChecker::has_trait_note(*edef, String::from_str("#uncond-copy"), ext_env, table) {
+                                self.check_copy_def(*edef, is_ghost, it.span, ext_env, table);
+                            }
+                        }
                     }
                     ItemKind::Trait(tr) => {
                         let saved_self = self.current_self_ty;
                         self.current_self_ty = Option::Some(self.alloc_ty(TyKind::Param { index: u32::MAX, span: it.span }));
                         self.setup_trait_header_context(tr, false, ast, res_map, ext_env);
+                        self.current_trait_name = self.declared_trait_ident(tr.name, ext_env);
+                        // `Self` has the trait at the trait's own parameters.
+                        let mut own: Vec<TyId> = Vec::new();
+                        for i in 0usize..tr.generics.len() {
+                            if let GenericParamAst::Type { span, .. } = &tr.generics[i] {
+                                let index = u32::truncate(own.len());
+                                own.push(self.alloc_ty(TyKind::Param { index, span: *span }));
+                            }
+                        }
+                        if own.len() > 0usize {
+                            let st = self.alloc_ty(TyKind::Param { index: u32::MAX, span: it.span });
+                            self.outer_bound_args.push((st, self.current_trait_name.clone(), own));
+                        }
                         for i in 0usize..tr.members.len() {
                             match &tr.members[i].kind {
                                 TraitMemberKind::Fn(f) => {
@@ -11779,6 +26806,7 @@ impl TypeChecker {
                         self.current_trait_assoc_defs.clear();
                         self.current_trait_supertrait_names.clear();
                         self.self_assoc_eq_bounds.clear();
+                        self.outer_bound_args = Vec::new();
                         self.current_self_ty = saved_self;
                     }
                     ItemKind::Impl(im) => {
@@ -11791,19 +26819,38 @@ impl TypeChecker {
                         );
                         let self_ty = self.lower_type(im.self_ty, ast, res_map, &pmap, &cmap, ext_env, limit - 1u32);
                         let saved_self = self.current_self_ty;
+                        let saved_effects = self.take_impl_self_effects(im, ast);
                         self.current_self_ty = Option::Some(self_ty);
                         let mut impl_is_ghost = is_ghost || self.ty_is_ghost(self_ty, ext_env);
+                        let wheres = self.where_bounds(im.where_preds.as_slice(), ast, res_map, &pmap, &cmap, ext_env);
                         if let Option::Some(tt) = im.trait_ty {
                             if let Option::Some(Resolution::Def(_, td)) = res_map.type_res.get(&tt) {
                                 if self.is_ghost_def(ext_env.canonical_def(*td), ext_env) {
                                     impl_is_ghost = true;
                                 }
+                                if self.is_lang_def("copy", ext_env.canonical_def(*td), ext_env) {
+                                    for i in 0usize..wheres.len() {
+                                        self.caller_wheres.push((wheres[i].0, wheres[i].1.clone()));
+                                    }
+                                    self.check_copy_impl(self_ty, it.span, ext_env, table);
+                                }
+                                self.check_impl_signatures(im, tt, *td, self_ty, impl_is_ghost, ast, res_map, ext_env, table);
                             }
+                        }
+                        self.outer_wheres = wheres;
+                        let start = self.bound_args.len();
+                        self.note_where_bound_args(im.where_preds.as_slice(), ast, res_map, &pmap, &cmap, ext_env);
+                        self.outer_bound_args = Vec::new();
+                        for i in start..self.bound_args.len() {
+                            let (s, n, a) = (self.bound_args[i].0, self.bound_args[i].1.clone(), copy_tys(&self.bound_args[i].2));
+                            self.outer_bound_args.push((s, n, a));
                         }
                         for i in 0usize..im.members.len() {
                             match &im.members[i].kind {
                                 ImplMemberKind::Fn(f) => {
                                     let mg = impl_is_ghost || im.members[i].mods.ghost_span.is_some();
+                                    let saved = self.compares_param;
+                                    self.compares_param = false;
                                     self.check_fn_item(
                                         f,
                                         Option::Some(im.generics.as_slice()),
@@ -11815,6 +26862,7 @@ impl TypeChecker {
                                         table,
                                         limit - 1u32,
                                     );
+                                    self.note_param_comparison(f.name, saved);
                                 }
                                 ImplMemberKind::Law(l) => {
                                     self.check_law_item(
@@ -11828,9 +26876,41 @@ impl TypeChecker {
                                         limit - 1u32,
                                     );
                                 }
+                                ImplMemberKind::AssocConstDef { ty, value, .. } => {
+                                    let ct = self.lower_type(*ty, ast, res_map, &pmap, &cmap, ext_env, limit - 1u32);
+                                    let enclosing = EnclosingRetCtx {
+                                        is_closure: false,
+                                        ret_is_open_infer: false,
+                                        has_ghost_ret_parts: false,
+                                        ret_try_shape: Option::None,
+                                        header_span: im.members[i].span,
+                                    };
+                                    let _ = self.check_expr(
+                                        *value,
+                                        Option::Some(ct),
+                                        impl_is_ghost || im.members[i].mods.ghost_span.is_some(),
+                                        false,
+                                        enclosing,
+                                        ast,
+                                        res_map,
+                                        &pmap,
+                                        &cmap,
+                                        ext_env,
+                                        table,
+                                        limit - 1u32,
+                                    );
+                                }
                                 _ => {}
                             }
                         }
+                        if let Option::Some(tt) = im.trait_ty {
+                            if let Option::Some(Resolution::Def(_, td)) = res_map.type_res.get(&tt) {
+                                self.check_restated_names(im, tt, *td, self_ty, ast, res_map, ext_env, table);
+                            }
+                        }
+                        self.outer_wheres = Vec::new();
+                        self.outer_bound_args = Vec::new();
+                        self.impl_self_effects = saved_effects;
                         self.current_self_ty = saved_self;
                     }
                     ItemKind::Effect(ef) => {
@@ -11878,6 +26958,9 @@ impl TypeChecker {
                             table,
                             limit - 1u32,
                         );
+                        if !is_ghost {
+                            self.check_const_range(ct, c.value, it.span, ast, res_map, ext_env);
+                        }
                     }
                     ItemKind::Mod(m) => match &m.inline_body {
                         Option::Some(ib) => {
@@ -12187,9 +27270,20 @@ impl TypeChecker {
             try_decisions: HashMap::new(),
             resolved_pat_variants: HashMap::new(),
             drop_rows: HashMap::new(),
+            unbounded_fns: Vec::new(),
+            copy_assocs: HashMap::new(),
+            callee_defs: HashMap::new(),
+            unbounded_calls: HashMap::new(),
+            downgraded: HashMap::new(),
             copy_defs: HashMap::new(),
             ghost_defs: HashMap::new(),
             linear_defs: HashMap::new(),
+            linear_assocs: HashMap::new(),
+            token_owners: HashMap::new(),
+            drop_bodies: HashMap::new(),
+            enum_variant_lists: HashMap::new(),
+            variant_all_fields: HashMap::new(),
+            full_bases: HashMap::new(),
             fn_sig_keys: Vec::new(),
             copy_def_keys: Vec::new(),
             ghost_def_keys: Vec::new(),
@@ -12198,7 +27292,6 @@ impl TypeChecker {
             type_alias_keys: Vec::new(),
             adt_arity: HashMap::new(),
             adt_arity_keys: Vec::new(),
-            adt_param_is_const: HashMap::new(),
             adt_fields: HashMap::new(),
             adt_field_keys: Vec::new(),
             struct_tuple_fields: HashMap::new(),
@@ -12227,6 +27320,8 @@ impl TypeChecker {
             def_name_keys: Vec::new(),
             adt_named_fields: HashMap::new(),
             adt_named_field_keys: Vec::new(),
+            struct_field_order: HashMap::new(),
+            struct_field_order_keys: Vec::new(),
             adt_index_output: HashMap::new(),
             adt_index_output_keys: Vec::new(),
             adt_deref_target: HashMap::new(),
@@ -12237,14 +27332,42 @@ impl TypeChecker {
             assoc_def_name_keys: Vec::new(),
             trait_name_assoc: HashMap::new(),
             trait_name_assoc_keys: Vec::new(),
+            pending_binds: Vec::new(),
+            pending_supers: Vec::new(),
             fn_param_kinds: HashMap::new(),
             fn_param_kind_keys: Vec::new(),
             resolved_method_defs: HashMap::new(),
+            default_methods: HashMap::new(),
+            impl_trait_methods: HashMap::new(),
             method_self_passing: HashMap::new(),
+            maybe_mut_self_calls: HashMap::new(),
+            place_paths: HashMap::new(),
+            ghost_method_calls: HashMap::new(),
+            call_insts: HashMap::new(),
+            call_rows: HashMap::new(),
+            effect_aliases: Vec::new(),
+            shared_effects: Vec::new(),
+            assoc_call_rows: HashMap::new(),
+            impl_trait_rows: Vec::new(),
+            assoc_names: Vec::new(),
+            absorbed: HashMap::new(),
+            field_ids: HashMap::new(),
             fn_copy_params: HashMap::new(),
             fn_borrow_callable_params: HashMap::new(),
+            fn_once_params: HashMap::new(),
+            fn_mut_params: HashMap::new(),
             shorthand_field_locals: HashMap::new(),
+            array_len_vals: HashMap::new(),
+            array_len_keys: Vec::new(),
+            pat_const_vals: HashMap::new(),
+            expr_const_vals: HashMap::new(),
+            vec_for_iters: HashMap::new(),
+            assoc_consts: HashMap::new(),
+            assoc_const_keys: Vec::new(),
         };
+
+        self.index_names(ast);
+        if self.orphan_home.is_some() { self.check_by_name_marks(ext_env); }
 
         // Pass 1a: Pre-collect all `ItemKind::TypeAlias` declarations across files and inline `mod`s
         // before Pass 1b lowers signatures, running twice so reverse-ordered alias chains expand cleanly.
@@ -12257,6 +27380,32 @@ impl TypeChecker {
             }
         }
 
+        // What earlier units' `impl`s give associated types, for the projections of this one.
+        for i in 0usize..ext_env.assoc_ty_binding_keys.len() {
+            let k = ext_env.assoc_ty_binding_keys[i];
+            if let Option::Some(t) = ext_env.assoc_ty_bindings.get(&k) {
+                let lt = self.import_ext_ty(*t, ext_env);
+                let _ = self.assoc_ty_bindings.insert(k, lt);
+            }
+        }
+
+        self.bind_pending(ext_env);
+
+        // Pass 1a': Evaluate constants first so array lengths and constant patterns see them whatever
+        // the declaration order (repeated while a round learns a new value).
+        for _cv_pass in 0u32..8u32 {
+            let before = self.const_val_keys.len();
+            for fi in 0usize..files.len() {
+                let items = files[fi].items;
+                for i in 0u32..items.len() {
+                    self.collect_item_const_vals(items.at(i), ast, res_map, ext_env, 64u32);
+                }
+            }
+            if self.const_val_keys.len() == before {
+                break;
+            }
+        }
+
         // Pass 1b: Collect consts, structs, enums, traits, effects, trait impls, and fn/method/law signatures.
         for fi in 0usize..files.len() {
             let items = files[fi].items;
@@ -12266,15 +27415,47 @@ impl TypeChecker {
         }
 
         // Pass 2: Bidirectional type checking across all item bodies, contracts, closures, and patterns.
+        let body_depth = ast.depth_bound();
         for fi in 0usize..files.len() {
             let items = files[fi].items;
             for i in 0u32..items.len() {
-                self.check_item_body(items.at(i), ast, res_map, ext_env, &mut table, 64u32);
+                self.check_item_body(items.at(i), ast, res_map, ext_env, &mut table, body_depth);
             }
         }
 
+        self.check_const_semantics(ast, res_map, ext_env);
+
         // Pass 3: Finalize integer literal variables (`Nat` in ghost, `u32` on shift RHS, error elsewhere).
+        self.report_projs();
         self.finalize_int_vars();
+        self.check_int_lit_ranges();
+        for i in 0usize..self.pending_casts.len() {
+            let c = self.pending_casts[i];
+            self.check_cast(c.from_ty, c.to, false, c.inner, c.span);
+        }
+
+        self.check_impls(res_map, ext_env, &mut table);
+        self.check_by_name(ext_env, &mut table);
+        self.check_ghost_owners(ext_env);
+        self.check_bound_uses(ext_env, &mut table);
+        self.check_impl_discards(ext_env, &table);
+        self.check_token_owners(ext_env);
+        self.check_unknown_results();
+        self.check_recv_fits(ext_env);
+        if let Option::Some(sp) = self.depth_exceeded {
+            emit_type_diag(
+                "nesting-too-deep",
+                DiagSeverity::Error,
+                "code here is nested too deeply to type-check",
+                Option::Some(sp),
+                Option::Some("split it into helper functions or intermediate `let`s"),
+            );
+        }
+        self.check_unknown_uses(ext_env, &table);
+        self.check_conditions(ext_env);
+        self.check_ghost_values(ext_env);
+        self.check_unnamed_tys();
+        self.note_pattern_enums(ext_env, &mut table);
 
         // Pass 4: Verify deferred trait & `Sized` obligations.
         for i in 0usize..self.obligations.len() {
@@ -12314,6 +27495,20 @@ impl TypeChecker {
                 let _ = table.expr_tys.insert(expr_pairs[i].0, resolved);
             }
         }
+        let mut calls: Vec<ExprId> = Vec::new();
+        table.call_insts.for_each(|eid, _| {
+            calls.push(*eid);
+        });
+        for i in 0usize..calls.len() {
+            let mut tys: Vec<TyId> = Vec::new();
+            if let Option::Some(found) = table.call_insts.get(&calls[i]) {
+                for j in 0usize..found.len() { tys.push(found[j]); }
+            }
+            let mut resolved: Vec<TyId> = Vec::with_capacity(tys.len());
+            for j in 0usize..tys.len() { resolved.push(self.resolve_ty(tys[j])); }
+            let _ = table.call_insts.insert(calls[i], resolved);
+        }
+        self.settle_place_paths(ast, ext_env, &mut table);
         let mut pat_pairs: Vec<(PatId, TyId)> = Vec::new();
         table.pat_tys.for_each(|pid, tid| {
             pat_pairs.push((*pid, *tid));
@@ -12356,13 +27551,37 @@ impl TypeChecker {
         for i in 0usize..ext_linear_hits.len() {
             self.mark_linear_def(ext_linear_hits[i]);
         }
+        self.note_unbounded_calls(ext_env, &mut table);
+        for i in 0usize..self.downgraded.len() {
+            let _ = table.downgraded.insert(self.downgraded[i], true);
+        }
+        for i in 0usize..self.unbounded_fns.len() {
+            let d = self.unbounded_fns[i];
+            if !self.comparing_fns.contains_key(&d) { table.unbounded_fns.push(d); }
+        }
+        self.import_foreign_drop_rows(ext_env);
         for idx in 0usize..n_tys {
             let tid: TyId = Id::from_raw(u32::truncate(idx));
             let row = self.compute_drop_row(tid);
             let _ = table.drop_rows.insert(tid, row);
         }
 
+        self.note_linear_assocs(ext_env, &mut table);
+
         // Transfer populated tables into `TypeTable` without copying.
+        for i in 0u32..u32::truncate(self.arena.tys.len()) {
+            let ad = match self.arena.tys.get(Id::from_raw(i)) {
+                Option::Some(t) => match &t.kind { TyKind::AssocProj { assoc_def, .. } => *assoc_def, _ => continue },
+                Option::None => continue,
+            };
+            if table.copy_assocs.contains_key(&ad) { continue; }
+            let names = self.bounds_of_assoc(ad, ext_env);
+            for j in 0usize..names.len() {
+                if self.trait_implies(names[j].as_str(), "Copy", ext_env, &table) {
+                    let _ = table.copy_assocs.insert(ad, true);
+                }
+            }
+        }
         table.arena = replace(&mut self.arena, TyArena::new());
         table.copy_defs = replace(&mut self.copy_defs, HashMap::new());
         table.copy_def_keys = replace(&mut self.copy_def_keys, Vec::new());
@@ -12398,6 +27617,8 @@ impl TypeChecker {
         table.def_name_keys = replace(&mut self.def_name_keys, Vec::new());
         table.adt_named_fields = replace(&mut self.adt_named_fields, HashMap::new());
         table.adt_named_field_keys = replace(&mut self.adt_named_field_keys, Vec::new());
+        table.struct_field_order = replace(&mut self.struct_field_order, HashMap::new());
+        table.struct_field_order_keys = replace(&mut self.struct_field_order_keys, Vec::new());
         table.adt_index_output = replace(&mut self.adt_index_output, HashMap::new());
         table.adt_index_output_keys = replace(&mut self.adt_index_output_keys, Vec::new());
         table.adt_deref_target = replace(&mut self.adt_deref_target, HashMap::new());
@@ -12408,9 +27629,52 @@ impl TypeChecker {
         table.assoc_def_name_keys = replace(&mut self.assoc_def_name_keys, Vec::new());
         table.trait_name_assoc = replace(&mut self.trait_name_assoc, HashMap::new());
         table.trait_name_assoc_keys = replace(&mut self.trait_name_assoc_keys, Vec::new());
+        table.pending_binds = replace(&mut self.pending_binds, Vec::new());
         table.fn_param_kinds = replace(&mut self.fn_param_kinds, HashMap::new());
         table.fn_param_kind_keys = replace(&mut self.fn_param_kind_keys, Vec::new());
+        table.array_len_vals = replace(&mut self.array_len_vals, HashMap::new());
+        table.array_len_keys = replace(&mut self.array_len_keys, Vec::new());
+        self.mark_maybe_mut_calls(ext_env, &mut table);
         table
+    }
+
+    /// Marks each method call that resolved to no method but whose name a `&mut self` method has,
+    /// so that `mutability.tl` checks its receiver as that of such a call.
+    fn mark_maybe_mut_calls(&self, ext_env: &WorkspaceTypeEnv, table: &mut TypeTable) with Alloc {
+        if self.unresolved_calls.len() == 0usize {
+            return;
+        }
+        let mut names: HashMap<String, bool> = HashMap::new();
+        for i in 0usize..table.inherent_method_keys.len() {
+            let k = &table.inherent_method_keys[i];
+            if let Option::Some(sig) = table.inherent_methods.get(k) {
+                if sig.has_self_mut_ref { let _ = names.insert(k.1.clone(), true); }
+            }
+        }
+        for i in 0usize..table.trait_method_keys.len() {
+            let k = &table.trait_method_keys[i];
+            if let Option::Some(sig) = table.trait_methods.get(k) {
+                if sig.has_self_mut_ref { let _ = names.insert(k.1.clone(), true); }
+            }
+        }
+        ext_env.inherent_methods.for_each(|k, sig| {
+            if sig.has_self_mut_ref { let _ = names.insert(k.1.clone(), true); }
+        });
+        ext_env.trait_methods.for_each(|k, sig| {
+            if sig.has_self_mut_ref { let _ = names.insert(k.1.clone(), true); }
+        });
+        for i in 0usize..self.unresolved_calls.len() {
+            let (eid, name) = &self.unresolved_calls[i];
+            // A second inherent method of a name is kept under the name with `#`.
+            let mut key = name.clone();
+            for _ in 0u32..4u32 {
+                if names.contains_key(&key) || self.name_index.mut_self.contains_key(&key) {
+                    let _ = table.maybe_mut_self_calls.insert(*eid, true);
+                    break;
+                }
+                key.push('#');
+            }
+        }
     }
 
     /// Runs full type inference, trait/associated-type unification, `?` residual checking,

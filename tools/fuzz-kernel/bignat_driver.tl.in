@@ -1,0 +1,172 @@
+//! Differential driver for `kernel/bignat.tl` (`tools/fuzz-kernel/bignat.py`).
+//!
+//! Reads the case file named by argv[1] and writes one result line per case. A case is
+//! `op na a_0 .. a_{na-1} nb b_0 .. b_{nb-1}` in decimal, limbs little-endian. Results are printed
+//! as raw limbs, so a non-canonical representation is visible to the harness.
+
+use kernel::bignat::BigNat;
+use lang::bool::bool;
+use lang::int::{u8, u32, u64, usize};
+use lang::option::Option;
+use lang::ordering::Ordering;
+use lang::result::Result;
+use lang::world::World;
+use std::alloc::alloc::Alloc;
+use std::alloc::string::String;
+use std::alloc::vec::Vec;
+use std::os::env::args_str;
+use std::os::fs::read;
+use std::os::io::{STDOUT, write_all};
+
+fn next_tok(data: &[u8], pos: &mut usize) -> Option<u64> with div {
+    let mut p = *pos;
+    while p < data.len() && (data[p] == 32u8 || data[p] == 10u8) { p += 1usize; }
+    if p >= data.len() { *pos = p; return Option::None; }
+    let mut v: u64 = 0u64;
+    while p < data.len() && data[p] >= 48u8 && data[p] <= 57u8 {
+        v = v.wrapping_mul(10u64).wrapping_add((data[p] - 48u8) as u64);
+        p += 1usize;
+    }
+    *pos = p;
+    Option::Some(v)
+}
+
+fn tok(data: &[u8], pos: &mut usize) -> u64 with div {
+    match next_tok(data, pos) { Option::Some(v) => v, Option::None => 0u64 }
+}
+
+fn read_limbs(data: &[u8], pos: &mut usize) -> Vec<u32> with Alloc + div {
+    let n = tok(data, pos);
+    let mut out: Vec<u32> = Vec::new();
+    let mut i: u64 = 0u64;
+    while i < n {
+        out.push(u32::truncate(tok(data, pos)));
+        i += 1u64;
+    }
+    out
+}
+
+fn push_dec(out: &mut Vec<u8>, v: u64) with Alloc + div {
+    let mut buf: [u8; 24usize] = [48u8; 24usize];
+    let mut x = v;
+    let mut n: usize = 0usize;
+    while n == 0usize || x > 0u64 {
+        buf[n] = 48u8 + u8::truncate(x % 10u64);
+        x /= 10u64;
+        n += 1usize;
+    }
+    while n > 0usize { n -= 1usize; out.push(buf[n]); }
+}
+
+fn push_str(out: &mut Vec<u8>, s: &[u8]) with Alloc + div { out.extend_from_slice(s); }
+
+fn push_limbs(out: &mut Vec<u8>, a: &BigNat) with Alloc + div {
+    push_dec(out, a.limbs.len() as u64);
+    for i in 0usize..a.limbs.len() { out.push(32u8); push_dec(out, a.limbs[i] as u64); }
+}
+
+fn emit_nat(out: &mut Vec<u8>, a: &BigNat) with Alloc + div {
+    push_str(out, b"V ");
+    push_limbs(out, a);
+    out.push(10u8);
+}
+
+fn emit_opt(out: &mut Vec<u8>, a: Option<BigNat>) with Alloc + div {
+    match a {
+        Option::Some(v) => emit_nat(out, &v),
+        Option::None => push_str(out, b"NONE\n"),
+    }
+}
+
+fn emit_bool(out: &mut Vec<u8>, v: bool) with Alloc + div {
+    if v { push_str(out, b"B 1\n"); } else { push_str(out, b"B 0\n"); }
+}
+
+fn run_case(out: &mut Vec<u8>, op: u64, al: Vec<u32>, bl: Vec<u32>) with Alloc + div {
+    if op == 19u64 {
+        let mut s: Vec<u8> = Vec::new();
+        for i in 0usize..al.len() { s.push(u8::truncate(al[i])); }
+        emit_opt(out, BigNat::from_dec_bytes(s.as_slice()));
+        return;
+    }
+    if op == 21u64 {
+        let lo: u64 = if al.len() > 0usize { al[0usize] as u64 } else { 0u64 };
+        let hi: u64 = if al.len() > 1usize { al[1usize] as u64 } else { 0u64 };
+        let v = lo | (hi << 32u32);
+        let r = BigNat::from_u64(v);
+        emit_nat(out, &r);
+        return;
+    }
+    let a = BigNat { limbs: al };
+    let b = BigNat { limbs: bl };
+    if op == 0u64 { let r = BigNat::add(&a, &b); emit_nat(out, &r); }
+    else if op == 1u64 { let r = BigNat::sub(&a, &b); emit_nat(out, &r); }
+    else if op == 2u64 { emit_opt(out, BigNat::mul(&a, &b)); }
+    else if op == 3u64 { emit_opt(out, BigNat::div(&a, &b)); }
+    else if op == 4u64 { emit_opt(out, BigNat::rem(&a, &b)); }
+    else if op == 5u64 { emit_opt(out, BigNat::gcd(&a, &b)); }
+    else if op == 6u64 { let r = BigNat::land(&a, &b); emit_nat(out, &r); }
+    else if op == 7u64 { let r = BigNat::lor(&a, &b); emit_nat(out, &r); }
+    else if op == 8u64 { let r = BigNat::lxor(&a, &b); emit_nat(out, &r); }
+    else if op == 9u64 { emit_opt(out, BigNat::shl(&a, &b)); }
+    else if op == 10u64 { let r = BigNat::shr(&a, &b); emit_nat(out, &r); }
+    else if op == 11u64 { emit_opt(out, BigNat::pow(&a, &b)); }
+    else if op == 12u64 {
+        match BigNat::cmp_bn(&a, &b) {
+            Ordering::Less => push_str(out, b"O -1\n"),
+            Ordering::Equal => push_str(out, b"O 0\n"),
+            Ordering::Greater => push_str(out, b"O 1\n"),
+        }
+    }
+    else if op == 13u64 { emit_bool(out, BigNat::eq_bn(&a, &b)); }
+    else if op == 14u64 { emit_bool(out, BigNat::le_bn(&a, &b)); }
+    else if op == 15u64 { emit_bool(out, BigNat::lt_bn(&a, &b)); }
+    else if op == 16u64 { let r = a.succ(); emit_nat(out, &r); }
+    else if op == 17u64 { let r = a.pred(); emit_nat(out, &r); }
+    else if op == 18u64 {
+        let s = a.to_dec_string();
+        push_str(out, b"S ");
+        push_str(out, s.as_bytes());
+        out.push(10u8);
+    }
+    else if op == 20u64 {
+        match a.to_u64_opt() {
+            Option::Some(v) => { push_str(out, b"U "); push_dec(out, v); out.push(10u8); }
+            Option::None => push_str(out, b"NONE\n"),
+        }
+    }
+    else if op == 22u64 {
+        match BigNat::div_rem(&a, &b) {
+            Option::Some((q, r)) => {
+                push_str(out, b"P ");
+                push_limbs(out, &q);
+                out.push(32u8);
+                push_limbs(out, &r);
+                out.push(10u8);
+            }
+            Option::None => push_str(out, b"NONE\n"),
+        }
+    }
+    else if op == 23u64 { emit_bool(out, a.is_zero()); }
+    else { push_str(out, b"BADOP\n"); }
+}
+
+pub fn main() -> (code: u8) with World + Alloc + div {
+    let args = match args_str() { Result::Ok(a) => a, Result::Err(_) => return 2u8 };
+    if args.len() != 2usize { return 2u8; }
+    let data = match read(args[1usize].as_str()) { Result::Ok(d) => d, Result::Err(_) => return 3u8 };
+    let mut out: Vec<u8> = Vec::new();
+    let mut pos: usize = 0usize;
+    loop {
+        let op = match next_tok(data.as_slice(), &mut pos) { Option::Some(v) => v, Option::None => break };
+        let al = read_limbs(data.as_slice(), &mut pos);
+        let bl = read_limbs(data.as_slice(), &mut pos);
+        run_case(&mut out, op, al, bl);
+        if out.len() > 65536usize {
+            match write_all(STDOUT, out.as_slice()) { Result::Ok(_) => {} Result::Err(_) => return 4u8 }
+            out.truncate(0usize);
+        }
+    }
+    match write_all(STDOUT, out.as_slice()) { Result::Ok(_) => {} Result::Err(_) => return 4u8 }
+    0u8
+}

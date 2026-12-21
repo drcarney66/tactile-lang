@@ -1332,7 +1332,7 @@ impl LspServer {
                     .params
                     .get_field("textDocument")
                     .and_then(|td| td.get_field("uri"))
-                    .and_then(|v| v.as_str())
+                    .and_then(|v: &JsonValue| v.as_str())
                 else {
                     return JsonRpcResponse::err(
                         req_id,
@@ -1383,7 +1383,7 @@ impl LspServer {
                     .params
                     .get_field("textDocument")
                     .and_then(|td| td.get_field("uri"))
-                    .and_then(|v| v.as_str())
+                    .and_then(|v: &JsonValue| v.as_str())
                 else {
                     return JsonRpcResponse::err(
                         req_id,

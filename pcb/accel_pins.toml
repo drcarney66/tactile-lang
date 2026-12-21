@@ -11,7 +11,7 @@
 
 schema_version = 1
 domain_tag = "tactile.accel.ref-pins.v1"
-combined_sha256 = "b6706c41a97accd6e08ca480a94027b11fafabd2e21b669f05bbaaf8008371dd"
+combined_sha256 = "c0a34e6ecd64c8df9be129f697c795f9d7e047db6ad7f963a5df05f0bf443a33"
 
 [lean_refs]
 "pcb/lean/Inst.lean" = "468feea49bbeb2f3cfc6242cdf818060a9cea30c2637f15477c9f32792cf4629"
@@ -19,11 +19,11 @@ combined_sha256 = "b6706c41a97accd6e08ca480a94027b11fafabd2e21b669f05bbaaf800837
 "pcb/lean/Link.lean" = "2c2befe13ba4611b07e2fee1d8a2f487b9d8cf7908a2032ea9f6f24305df49ca"
 "pcb/lean/Data.lean" = "a5305da4e6b879ecbd48ecac5f547768ef3cd4c16120aa16b9d5322b8449f9dc"
 "machine/lean/CoreMir.lean" = "fe0619ef2c1244e94555efa4e4c94bff828e8c3ef3bae3d212742b14a3c5f8a6"
-"machine/lean/MirA64.lean" = "21644154fae61f668902c73bc50a6c10fc05b5bb9e1418a374901debee18ce7a"
-"machine/lean/AccelEquiv.lean" = "66c17a3ddcbe133c37a1ecd5786c616e004cd96ef84138759eddc2d95dedfa8b"
+"machine/lean/MirA64.lean" = "89cc8ee3d93e75fb560ce83c2a4221d5b71639bc821ad6bc13568202a7bd8953"
+"machine/lean/AccelEquiv.lean" = "07a6554a93a9138b93ab4ae1e2d92169953ee2aa77406957a9f7e68bcd0984ed"
 
 [tactile_refs]
-"compiler/driver/accel_core.tl" = "2f8acbc9f27894190d7bcc48e190a90ccce0ed7669a478828bf27a9c08782b39"
+"compiler/driver/accel_core.tl" = "3c110c5b2063118a90e88bfda6c8fc8c48dd566884a8dd312d4e6407dba9fc68"
 "tactics/reflect/lia_check.tl" = "fea1ff71e28284d4ea03d62a9ec1e229fb7326a7e701586dc2b3d633f24d3fe4"
 "tactics/reflect/bv_check.tl" = "1ad2366f2bc501c2bd41e98a41f17017843faccbeffef98f41a79f608773c6eb"
 "tactics/reflect/ring_check.tl" = "f21805bb68abbdebfe27dd15a3328e85e84e842ef229a6d24ffdf67090b80f54"
@@ -50,24 +50,24 @@ sha256 = "862b7a3e658d4cb5bcaf7cff68a0e3ce94c44cd8bc265f6ceb3b10bd9e2ce2f8"
 
 [pairings.inst_check]
 refs = ["pcb/lean/Inst.lean", "machine/lean/AccelEquiv.lean"]
-sha256 = "0e80663ef4e663742cafd9709443fd0324488acbcb3d7a640fee6dfbfcf8ed66"
+sha256 = "a7853f7e77997efd6f94c473f0bf8878a8c878e522215af933ce074a26337b58"
 
 [pairings.sim_core_mir]
 refs = ["machine/lean/CoreMir.lean", "machine/lean/AccelEquiv.lean"]
-sha256 = "d9599ca448ab4f253b81cc62a0abc06310781cc582de11a51c891262943c89bc"
+sha256 = "4f2df9570ae274aca5fa08f34d715e1c52ea3f26d14fecb5db81baa25eee21e7"
 
 [pairings.sim_mir_a64]
 refs = ["machine/lean/MirA64.lean", "machine/lean/AccelEquiv.lean"]
-sha256 = "999fffecef4f85f2f5746fed8ff8ec048ce38995ecd1051653d811ca9542140f"
+sha256 = "bb2e90901f2f0dec018f78ebf05ddbc36e2c7defffaeac8b8de989dca4e2502c"
 
 [pairings.a64_layout_decode]
 refs = ["machine/lean/MirA64.lean", "machine/lean/AccelEquiv.lean"]
-sha256 = "cdf753d8fc0c3bbcc1d433cd1f8cf1055dbd380bbf2487d36d9224439265e6c0"
+sha256 = "6cee3fe10f7146c224c109a5580fdeaf6e61a0e3ed38cd6db88386006174618d"
 
 [pairings.pcb_wf_link_data]
 refs = ["pcb/lean/Wf.lean", "pcb/lean/Link.lean", "pcb/lean/Data.lean", "machine/lean/AccelEquiv.lean"]
-sha256 = "50063a401d968d0a788d0f4c8cf05195159d6cbf9fab7bdc89602e66c78dcdfe"
+sha256 = "1fbcab04345defb797759c2ea5b21d672587bf55c101b5264ebd6cd2e2ff21de"
 
 [cic_core]
 path = "compiler/driver/accel_core.tl"
-sha256 = "2f8acbc9f27894190d7bcc48e190a90ccce0ed7669a478828bf27a9c08782b39"
+sha256 = "3c110c5b2063118a90e88bfda6c8fc8c48dd566884a8dd312d4e6407dba9fc68"

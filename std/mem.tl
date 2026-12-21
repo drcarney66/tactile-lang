@@ -381,7 +381,7 @@ impl Attribute for Cold {
 pub struct MustUse(pub Option<&str>);
 
 impl Copy for MustUse {
-    open(pub) fn copy(&self) -> (r: MustUse) from *self ensures r == *self { MustUse(self.0.copy()) }
+    open(pub) fn copy(&self) -> (r: MustUse) from *self ensures r == *self { MustUse(self.0) }
 }
 
 impl Eq for MustUse {

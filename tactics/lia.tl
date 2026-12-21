@@ -503,13 +503,15 @@ fn reify_normalized_lia(
             let n_lo = push_lia_node(&mut prob, LiaNode::Lit(kind.copy().min_i64()))?;
             let n_atom_lo = push_lia_node(&mut prob, LiaNode::Atom(fact.atom_idx))?;
             let n_ge_lo = push_lia_node(&mut prob, LiaNode::Le(n_lo, n_atom_lo))?;
-            prob.hyps = push_lia_node(&mut prob, LiaNode::And(prob.hyps, n_ge_lo))?;
+            let hyps = prob.hyps;
+            prob.hyps = push_lia_node(&mut prob, LiaNode::And(hyps, n_ge_lo))?;
 
             if let Option::Some(hi) = kind.copy().max_i64() {
                 let n_atom_hi = push_lia_node(&mut prob, LiaNode::Atom(fact.atom_idx))?;
                 let n_hi = push_lia_node(&mut prob, LiaNode::Lit(hi))?;
                 let n_le_hi = push_lia_node(&mut prob, LiaNode::Le(n_atom_hi, n_hi))?;
-                prob.hyps = push_lia_node(&mut prob, LiaNode::And(prob.hyps, n_le_hi))?;
+                let hyps = prob.hyps;
+                prob.hyps = push_lia_node(&mut prob, LiaNode::And(hyps, n_le_hi))?;
             }
 
             // Record the bridge metadata if not already present.

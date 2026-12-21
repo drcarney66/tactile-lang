@@ -7,7 +7,7 @@ use derive::copy::derive;
 use lang::bool::bool;
 use lang::cmp::Eq;
 use lang::copy::Copy;
-use lang::ghost_num::Int;
+use lang::ghost_num::{Int, Nat};
 use lang::int::{u8, u32, usize};
 use lang::option::Option;
 
@@ -87,8 +87,8 @@ pub fn decode_coord(opt: Option<Point>, use_y: bool) -> (val: u32)
 
 /// Shifting `x` then computing Manhattan distance increases the norm by `dx`.
 pub law shift_x_adds_manhattan(p: Point, dx: u32)
-    requires p.x + p.y + dx <= u32::MAX
-    ensures p.shift_x(dx).manhattan().0 == p.manhattan().0 + dx
+    requires (p.x as Nat) + (p.y as Nat) + (dx as Nat) <= u32::MAX as Nat
+    ensures p.shift_x(dx).manhattan().0 as Nat == (p.manhattan().0 as Nat) + (dx as Nat)
     by crush([Point::shift_x, Point::manhattan]);
 
 /// Exercises structs, enums, fixed arrays, `let .. else`, and `if .. && let`, returning `17u8`.

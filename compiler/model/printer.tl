@@ -837,7 +837,7 @@ pub fn fun_model_to_string(
 pub fn print_proof_comment<W: Write>(
     comment: &ProofComment,
     out: &mut W,
-) -> (r: Result<(), FmtError>) with W::E
+) -> (r: Result<(), FmtError>) with W::E + Alloc
     requires comment.labels.len() >= 1usize
     requires forall i in 0usize..comment.labels.len() {
         has_no_hash_ordinal(ob_label_text_spec(&comment.labels[i]))
@@ -899,7 +899,7 @@ pub fn print_main_model<W: Write>(
 pub fn format_leaves_listing<W: Write>(
     rows: &[LeafRow],
     out: &mut W,
-) -> (r: Result<(), FmtError>) with W::E
+) -> (r: Result<(), FmtError>) with W::E + Alloc
     requires forall i in 0usize..rows.len() {
         has_no_hash_ordinal(ob_label_text_spec(&rows[i].label))
     }

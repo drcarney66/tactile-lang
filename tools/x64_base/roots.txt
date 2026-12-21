@@ -1,0 +1,29 @@
+# Roots of the x86_64 base: `MODULE CONSTANT` per line. The base holds the closure of
+# these over the pinned Init base. A line starting with `?` is skipped while MODULE has no
+# source (packages that are still landing).
+
+# the certificate check
+machine.lean.X64.Sound X64.Chk.check_sound
+machine.lean.X64.Sound X64.Chk.check_sound_core
+
+# the specification
+SumSpec SumSpec.sumList
+SumSpec SumSpec.sumPrefix
+
+# the M1 statement, and what a proof needs to take its entry states apart
+machine.lean.X64.M1Statement X64.M1.Statement
+machine.lean.X64.M1Statement X64.M1.AtEntry.running
+machine.lean.X64.M1Statement X64.M1.AtEntry.rip
+machine.lean.X64.M1Statement X64.M1.AtEntry.quiet
+machine.lean.X64.M1Statement X64.M1.AtEntry.regs
+machine.lean.X64.M1Statement X64.M1.AtEntry.bound
+machine.lean.X64.M1Statement X64.M1.AtEntry.loaded
+machine.lean.X64.M1Statement X64.M1.AtEntry.stack
+machine.lean.X64.M1Statement X64.M1.AtEntry.slot
+machine.lean.X64.M1Statement X64.M1.AtEntry.len
+machine.lean.X64.M1Statement X64.M1.AtEntry.fits
+machine.lean.X64.M1Statement X64.M1.AtEntry.data
+machine.lean.X64.M1Statement X64.M1.AtEntry.access
+
+# the verification-condition soundness theorem (P3)
+?pcb.lean.VC Pcb.vc_sound

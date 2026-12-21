@@ -711,8 +711,8 @@ fn write_short_digest<W: Write>(
     d: &Digest,
     short_len: usize,
     out: &mut W,
-) -> (r: Result<(), FmtError>) with W::E {
-    let hex = d.to_hex_buf();
+) -> (r: Result<(), FmtError>) with W::E + Alloc {
+    let hex = d.to_hex_string();
     let n = if short_len == 0usize {
         SHORT_HASH_HEX_LEN
     } else if short_len > 64usize {

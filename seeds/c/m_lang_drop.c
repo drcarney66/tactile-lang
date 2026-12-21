@@ -28,6 +28,7 @@ void tl_lang_drop__drop__52e68d43(const u8 *p0);
 void tl_lang_drop__drop__537d74c1(u64 p0);
 void tl_lang_drop__drop__82746151(const u8 *p0);
 void tl_lang_drop__drop__a63edbf1(u32 p0);
+void tl_lang_drop__drop__bf3880b7(u8 p0);
 
 /* lang::drop::drop<(u64, u64)> */
 void tl_lang_drop__drop__52e68d43(const u8 *p0){
@@ -48,6 +49,11 @@ void tl_lang_drop__drop__82746151(const u8 *p0){
 }
 /* lang::drop::drop<u32> */
 void tl_lang_drop__drop__a63edbf1(u32 p0){
+ (void)p0;
+ return;
+}
+/* lang::drop::drop<u8> */
+void tl_lang_drop__drop__bf3880b7(u8 p0){
  (void)p0;
  return;
 }

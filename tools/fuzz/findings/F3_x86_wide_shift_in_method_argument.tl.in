@@ -1,0 +1,11 @@
+// x86_64: f(5) is 5 by the machine's semantics and the C back end. The x86_64 binary traps
+// (SIGILL): a u64 shift by 32 or more inside a `wrapping_*` argument that itself calls one.
+// Shifts by 31, and the same shift under the operator `+`, are right.
+use lang::int::{u64};
+fn f(a: u64) -> u64 {
+    a.wrapping_add((a.wrapping_add(a) >> 32u32))
+}
+pub fn main() -> u8 {
+    if f(5u64) != 5u64 { return 1u8; }
+    0u8
+}

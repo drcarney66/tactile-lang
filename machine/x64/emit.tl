@@ -794,7 +794,7 @@ fn normalize_x64_w(w: W) -> W {
 }
 
 /// Emits `cmp lhs, rhs` (`[rex] 39 /r`, `reg = rhs, rm = lhs`).
-fn emit_cmp_reg_reg(buf: &mut Vec<u8>, w: W, lhs: u32, rhs: u32) -> Result<(), EmitErr> with Alloc {
+pub fn emit_cmp_reg_reg(buf: &mut Vec<u8>, w: W, lhs: u32, rhs: u32) -> Result<(), EmitErr> with Alloc {
     if lhs >= 16u32 {
         return Result::Err(EmitErr::InvalidRegister(lhs));
     }
@@ -815,7 +815,7 @@ fn emit_cmp_reg_reg(buf: &mut Vec<u8>, w: W, lhs: u32, rhs: u32) -> Result<(), E
 }
 
 /// Emits `test a, b` (`[rex] 85 /r`, `reg = b, rm = a`).
-fn emit_test_reg_reg(buf: &mut Vec<u8>, w: W, a: u32, b: u32) -> Result<(), EmitErr> with Alloc {
+pub fn emit_test_reg_reg(buf: &mut Vec<u8>, w: W, a: u32, b: u32) -> Result<(), EmitErr> with Alloc {
     if a >= 16u32 {
         return Result::Err(EmitErr::InvalidRegister(a));
     }
@@ -836,7 +836,7 @@ fn emit_test_reg_reg(buf: &mut Vec<u8>, w: W, a: u32, b: u32) -> Result<(), Emit
 }
 
 /// Emits immediate ALU op `dst op= imm32` (`[rex] 83 /ext imm8` or `[rex] 81 /ext imm32`).
-fn emit_alu_reg_imm(
+pub fn emit_alu_reg_imm(
     buf: &mut Vec<u8>,
     w: W,
     alu_ext: u32,
@@ -885,7 +885,7 @@ fn emit_not_reg(buf: &mut Vec<u8>, w: W, dst: u32) -> Result<(), EmitErr> with A
 }
 
 /// Emits single-operand `mul src` (`f7 /4`) or `imul src` (`f7 /5`) computing `rdx:rax = rax * src`.
-fn emit_mul1_reg(buf: &mut Vec<u8>, w: W, sg: Sg, src: u32) -> Result<(), EmitErr> with Alloc {
+pub fn emit_mul1_reg(buf: &mut Vec<u8>, w: W, sg: Sg, src: u32) -> Result<(), EmitErr> with Alloc {
     if src >= 16u32 {
         return Result::Err(EmitErr::InvalidRegister(src));
     }
@@ -907,7 +907,7 @@ fn emit_mul1_reg(buf: &mut Vec<u8>, w: W, sg: Sg, src: u32) -> Result<(), EmitEr
 }
 
 /// Emits immediate-count shift `c1 /{4=shl, 5=shr, 7=sar} imm8`.
-fn emit_shift_imm8(
+pub fn emit_shift_imm8(
     buf: &mut Vec<u8>,
     w: W,
     op: Bin,
@@ -939,7 +939,7 @@ fn emit_shift_imm8(
 }
 
 /// Emits `setcc dst8` (`[rex] 0f (90 + cc) /0`) with REX whenever `dst >= 4` (`ok_reg8`).
-fn emit_setcc_reg8(buf: &mut Vec<u8>, cond: X64CondX, dst: u32) -> Result<(), EmitErr> with Alloc {
+pub fn emit_setcc_reg8(buf: &mut Vec<u8>, cond: X64CondX, dst: u32) -> Result<(), EmitErr> with Alloc {
     if dst >= 16u32 {
         return Result::Err(EmitErr::InvalidRegister(dst));
     }
@@ -953,7 +953,7 @@ fn emit_setcc_reg8(buf: &mut Vec<u8>, cond: X64CondX, dst: u32) -> Result<(), Em
 }
 
 /// Emits `movzx dst32, src8` (`[rex] 0f b6 /r`), zero-extending into 64-bit `dst`.
-fn emit_movzx_b8(buf: &mut Vec<u8>, dst: u32, src: u32) -> Result<(), EmitErr> with Alloc {
+pub fn emit_movzx_b8(buf: &mut Vec<u8>, dst: u32, src: u32) -> Result<(), EmitErr> with Alloc {
     if dst >= 16u32 {
         return Result::Err(EmitErr::InvalidRegister(dst));
     }

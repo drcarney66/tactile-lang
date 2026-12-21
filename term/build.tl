@@ -1002,6 +1002,12 @@ impl Build for TermArena {
     fn has_level_param(&self, id: TermId) -> bool {
         TermArena::has_level_param(self, id)
     }
+
+    fn has_bvar(&self, id: TermId) -> (b: bool)
+        ensures b <==> (self.loose_bvar_bound(id) > 0u32)
+    {
+        TermArena::has_bvar(self, id)
+    }
 }
 
 // ---- Non-Dependent Arrow & Telescope Destructors ----------------------------------------------------

@@ -350,7 +350,7 @@ fn prune_unreachable_fun_and_witness<Wo: Oracle, X: Exts>(
     out: &FunArena<MirD<Wo, X>>,
     w: &SimWitness,
     reachable: &[u32],
-) -> (res: (FunArena<MirD<Wo, X>>, SimWitness)) with Alloc
+) -> (res: (FunArena<MirD<Wo, X>>, SimWitness)) from *out, *w with Alloc
     requires tree_entries_sorted(out.blocks.view())
     ensures tree_entries_sorted(res.0.blocks.view())
 {

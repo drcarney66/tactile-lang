@@ -826,7 +826,7 @@ impl ConstEvalState {
             return false;
         }
         let top = self.frames.len() - 1usize;
-        self.frames.update(top, |f| {
+        self.frames.update(top, |f: &mut ConstFrame| {
             let mut i = f.bindings.len();
             while i > 0usize
                 decreases i
@@ -1868,7 +1868,7 @@ fn match_const_pat_bounded(
                 ok
             }
         }
-        HirPatKind::Error => false,
+        HirPatKind::Error | HirPatKind::Range { .. } => false,
     }
 }
 

@@ -3,7 +3,7 @@
 //! Connects the canonical normalized atom representation and arena operations in `crate::level`
 //! (`LevelArena`, `LevelNode`, `merge_atoms`, `atoms_eq`, `atoms_leq_fast`, `is_leq`, `is_eq`)
 //! to the declarative `lean4lean` specification in `crate::spec::level` (`VLevel`, `nat_max`,
-//! `VLevel::eval`, `VLevel::le`, `VLevel::equiv`).
+//! `VLevel::eval`, `VLevel::LE`, `VLevel::equiv`).
 //!
 //! 100% ghost-only: zero executable items and zero upward crate dependencies.
 
@@ -56,24 +56,24 @@ pub open(pub) ghost fn denote_level_fuel(fuel: Nat, nodes: Seq<LevelNode>, id: N
     decreases fuel
 {
     if fuel == 0 {
-        VLevel::Zero
+        VLevel::zero
     } else if id >= nodes.len() {
-        VLevel::Zero
+        VLevel::zero
     } else {
         match nodes.index_at(id) {
-            LevelNode::Zero => VLevel::Zero,
-            LevelNode::Succ(a) => VLevel::Succ(denote_level_fuel(fuel - 1, nodes, a as Nat)),
+            LevelNode::Zero => VLevel::zero,
+            LevelNode::Succ(a) => VLevel::succ(denote_level_fuel(fuel - 1, nodes, a as Nat)),
             LevelNode::Max(a, b) =>
-                VLevel::Max(
+                VLevel::max(
                     denote_level_fuel(fuel - 1, nodes, a as Nat),
                     denote_level_fuel(fuel - 1, nodes, b as Nat),
                 ),
             LevelNode::IMax(a, b) =>
-                VLevel::IMax(
+                VLevel::imax(
                     denote_level_fuel(fuel - 1, nodes, a as Nat),
                     denote_level_fuel(fuel - 1, nodes, b as Nat),
                 ),
-            LevelNode::Param(nid) => VLevel::Param(nid as Nat),
+            LevelNode::Param(nid) => VLevel::param(nid as Nat),
         }
     }
 }
@@ -224,7 +224,7 @@ pub open(pub) ghost fn bump_atoms_spec(atoms: Seq<(u32, u32)>) -> Seq<(u32, u32)
         Seq::empty()
     } else {
         let hd: (u32, u32) = atoms.index_at(0);
-        let bhd: (u32, u32) = (hd.0, hd.1 + 1u32);
+        let bhd: (u32, u32) = (hd.0, hd.1.saturating_add(1u32));
         Seq::cons(bhd, bump_atoms_spec(atoms.subrange(1, atoms.len())))
     }
 }
@@ -417,16 +417,18 @@ pub open(pub) ghost fn eval_atom_zero_bridge(x: (u32, u32)) -> (r: Nat)
     if x.0 == LVL_ZERO { 0 } else { 0 }
 }
 
-/// Pass-2 bridge: same-base atoms are monotone in their offset.
+/// Pass-2 bridge for same-base atoms; their monotonicity is the law `eval_atom_mono`.
 pub open(pub) ghost fn eval_atom_mono_bridge(base: u32, kx: u32, ky: u32) -> (r: Nat)
     ensures r == 0
-        && (kx <= ky ==>
-            forall nodes: Seq<LevelNode>, ls: Seq<Nat> {
-                eval_atom((base, kx), nodes, ls) <= eval_atom((base, ky), nodes, ls)
-            })
 {
     0
 }
+
+/// Same-base atoms are monotone in their offset.
+pub law eval_atom_mono(base: u32, kx: u32, ky: u32, nodes: Seq<LevelNode>, ls: Seq<Nat>)
+    requires kx <= ky
+    ensures eval_atom((base, kx), nodes, ls) <= eval_atom((base, ky), nodes, ls)
+    by crush([eval_atom]);
 
 /// Pass-2 algebraic bridge for `nat_max` 3-variable identities (used to derive acyclic 4-variable
 /// merge identities inside `nat_max_alg_hint`).
@@ -767,7 +769,7 @@ pub law exec_level_leq_sound(arena: LevelArena, u: u32, v: u32)
         && (u as Nat) < arena.nodes.view().len()
         && (v as Nat) < arena.nodes.view().len()
         && arena_is_leq_spec(arena, u, v)
-    ensures denote_level(arena.nodes.view(), u as Nat).le(denote_level(arena.nodes.view(), v as Nat))
+    ensures denote_level(arena.nodes.view(), u as Nat).LE(denote_level(arena.nodes.view(), v as Nat))
 {
     forall ls: Seq<Nat> {
         norm_atoms_sound(arena, u as Nat, ls);
@@ -803,15 +805,15 @@ pub law exec_level_eq_sound(arena: LevelArena, u: u32, v: u32)
         && (u as Nat) < arena.nodes.view().len()
         && (v as Nat) < arena.nodes.view().len()
         && arena_is_eq_spec(arena, u, v)
-    ensures denote_level(arena.nodes.view(), u as Nat).equiv(denote_level(arena.nodes.view(), v as Nat))
+    ensures denote_level(arena.nodes.view(), u as Nat).Equiv(denote_level(arena.nodes.view(), v as Nat))
 {
-    assert((u == v) ==> denote_level(arena.nodes.view(), u as Nat).equiv(denote_level(arena.nodes.view(), v as Nat))) by {
-        by crush([VLevel::equiv])
+    assert((u == v) ==> denote_level(arena.nodes.view(), u as Nat).Equiv(denote_level(arena.nodes.view(), v as Nat))) by {
+        by crush([VLevel::Equiv])
     };
     assert(atoms_eq_spec(
         arena.norm_atoms.view().index_at(u as Nat).view(),
         arena.norm_atoms.view().index_at(v as Nat).view(),
-    ) ==> denote_level(arena.nodes.view(), u as Nat).equiv(denote_level(arena.nodes.view(), v as Nat))) by {
+    ) ==> denote_level(arena.nodes.view(), u as Nat).Equiv(denote_level(arena.nodes.view(), v as Nat))) by {
         forall ls: Seq<Nat> {
             norm_atoms_sound(arena, u as Nat, ls);
             norm_atoms_sound(arena, v as Nat, ls);
@@ -829,7 +831,7 @@ pub law exec_level_eq_sound(arena: LevelArena, u: u32, v: u32)
         }
     };
     assert((arena_is_leq_spec(arena, u, v) && arena_is_leq_spec(arena, v, u))
-        ==> denote_level(arena.nodes.view(), u as Nat).equiv(denote_level(arena.nodes.view(), v as Nat))) by {
+        ==> denote_level(arena.nodes.view(), u as Nat).Equiv(denote_level(arena.nodes.view(), v as Nat))) by {
         exec_level_leq_sound(arena, u, v);
         exec_level_leq_sound(arena, v, u);
         level_equiv_antisymm(
@@ -953,33 +955,33 @@ pub law level_arena_nodes_acyclic(arena: LevelArena)
 /// One-step unfolding of `denote_level_fuel` on `LevelNode::Zero`.
 pub law denote_level_fuel_zero(f: Nat, nodes: Seq<LevelNode>, id: Nat)
     requires id < nodes.len() && nodes.index_at(id) == LevelNode::Zero
-    ensures denote_level_fuel(f + 1, nodes, id) == VLevel::Zero
+    ensures denote_level_fuel(f + 1, nodes, id) == VLevel::zero
     by crush([denote_level_fuel]);
 
 /// One-step unfolding of `denote_level_fuel` on `LevelNode::Param(nid)`.
 pub law denote_level_fuel_param(f: Nat, nodes: Seq<LevelNode>, id: Nat, nid: u32)
     requires id < nodes.len() && nodes.index_at(id) == LevelNode::Param(nid)
-    ensures denote_level_fuel(f + 1, nodes, id) == VLevel::Param(nid as Nat)
+    ensures denote_level_fuel(f + 1, nodes, id) == VLevel::param(nid as Nat)
     by crush([denote_level_fuel]);
 
 /// One-step unfolding of `denote_level_fuel` on `LevelNode::Succ(a)`.
 pub law denote_level_fuel_succ(f: Nat, nodes: Seq<LevelNode>, id: Nat, a: u32)
     requires id < nodes.len() && nodes.index_at(id) == LevelNode::Succ(a)
-    ensures denote_level_fuel(f + 1, nodes, id) == VLevel::Succ(denote_level_fuel(f, nodes, a as Nat))
+    ensures denote_level_fuel(f + 1, nodes, id) == VLevel::succ(denote_level_fuel(f, nodes, a as Nat))
     by crush([denote_level_fuel]);
 
 /// One-step unfolding of `denote_level_fuel` on `LevelNode::Max(a, b)`.
 pub law denote_level_fuel_max(f: Nat, nodes: Seq<LevelNode>, id: Nat, a: u32, b: u32)
     requires id < nodes.len() && nodes.index_at(id) == LevelNode::Max(a, b)
     ensures denote_level_fuel(f + 1, nodes, id)
-        == VLevel::Max(denote_level_fuel(f, nodes, a as Nat), denote_level_fuel(f, nodes, b as Nat))
+        == VLevel::max(denote_level_fuel(f, nodes, a as Nat), denote_level_fuel(f, nodes, b as Nat))
     by crush([denote_level_fuel]);
 
 /// One-step unfolding of `denote_level_fuel` on `LevelNode::IMax(a, b)`.
 pub law denote_level_fuel_imax(f: Nat, nodes: Seq<LevelNode>, id: Nat, a: u32, b: u32)
     requires id < nodes.len() && nodes.index_at(id) == LevelNode::IMax(a, b)
     ensures denote_level_fuel(f + 1, nodes, id)
-        == VLevel::IMax(denote_level_fuel(f, nodes, a as Nat), denote_level_fuel(f, nodes, b as Nat))
+        == VLevel::imax(denote_level_fuel(f, nodes, a as Nat), denote_level_fuel(f, nodes, b as Nat))
     by crush([denote_level_fuel]);
 
 /// Fuel irrelevance for `denote_level_fuel`: on acyclic `nodes`, any `fuel1, fuel2 > id` yield identical `VLevel`s.
@@ -1039,7 +1041,7 @@ pub law denote_level_fuel_ge(fuel1: Nat, fuel2: Nat, nodes: Seq<LevelNode>, id: 
 /// Unfolding law for `denote_level` on `LevelNode::Zero`.
 pub law denote_level_zero(nodes: Seq<LevelNode>, id: Nat)
     requires level_nodes_acyclic(nodes) && id < nodes.len() && nodes.index_at(id) == LevelNode::Zero
-    ensures denote_level(nodes, id) == VLevel::Zero
+    ensures denote_level(nodes, id) == VLevel::zero
 {
     denote_level_fuel_ge(1 + id, id + 1, nodes, id);
     denote_level_fuel_zero(id, nodes, id);
@@ -1049,7 +1051,7 @@ pub law denote_level_zero(nodes: Seq<LevelNode>, id: Nat)
 /// Unfolding law for `denote_level` on `LevelNode::Param(nid)`.
 pub law denote_level_param(nodes: Seq<LevelNode>, id: Nat, nid: u32)
     requires level_nodes_acyclic(nodes) && id < nodes.len() && nodes.index_at(id) == LevelNode::Param(nid)
-    ensures denote_level(nodes, id) == VLevel::Param(nid as Nat)
+    ensures denote_level(nodes, id) == VLevel::param(nid as Nat)
 {
     denote_level_fuel_ge(1 + id, id + 1, nodes, id);
     denote_level_fuel_param(id, nodes, id, nid);
@@ -1059,7 +1061,7 @@ pub law denote_level_param(nodes: Seq<LevelNode>, id: Nat, nid: u32)
 /// Unfolding law for `denote_level` on `LevelNode::Succ(a)`.
 pub law denote_level_succ(nodes: Seq<LevelNode>, id: Nat, a: u32)
     requires level_nodes_acyclic(nodes) && id < nodes.len() && nodes.index_at(id) == LevelNode::Succ(a)
-    ensures denote_level(nodes, id) == VLevel::Succ(denote_level(nodes, a as Nat))
+    ensures denote_level(nodes, id) == VLevel::succ(denote_level(nodes, a as Nat))
 {
     level_acyclic_succ(nodes, id, a);
     denote_level_fuel_ge(1 + id, id + 1, nodes, id);
@@ -1071,7 +1073,7 @@ pub law denote_level_succ(nodes: Seq<LevelNode>, id: Nat, a: u32)
 /// Unfolding law for `denote_level` on `LevelNode::Max(a, b)`.
 pub law denote_level_max(nodes: Seq<LevelNode>, id: Nat, a: u32, b: u32)
     requires level_nodes_acyclic(nodes) && id < nodes.len() && nodes.index_at(id) == LevelNode::Max(a, b)
-    ensures denote_level(nodes, id) == VLevel::Max(denote_level(nodes, a as Nat), denote_level(nodes, b as Nat))
+    ensures denote_level(nodes, id) == VLevel::max(denote_level(nodes, a as Nat), denote_level(nodes, b as Nat))
 {
     level_acyclic_max(nodes, id, a, b);
     denote_level_fuel_ge(1 + id, id + 1, nodes, id);
@@ -1084,7 +1086,7 @@ pub law denote_level_max(nodes: Seq<LevelNode>, id: Nat, a: u32, b: u32)
 /// Unfolding law for `denote_level` on `LevelNode::IMax(a, b)`.
 pub law denote_level_imax(nodes: Seq<LevelNode>, id: Nat, a: u32, b: u32)
     requires level_nodes_acyclic(nodes) && id < nodes.len() && nodes.index_at(id) == LevelNode::IMax(a, b)
-    ensures denote_level(nodes, id) == VLevel::IMax(denote_level(nodes, a as Nat), denote_level(nodes, b as Nat))
+    ensures denote_level(nodes, id) == VLevel::imax(denote_level(nodes, a as Nat), denote_level(nodes, b as Nat))
 {
     level_acyclic_imax(nodes, id, a, b);
     denote_level_fuel_ge(1 + id, id + 1, nodes, id);
@@ -1211,6 +1213,25 @@ pub law arena_is_nonzero_sound(arena: LevelArena, id: u32, ls: Seq<Nat>)
     by crush([arena_is_nonzero_spec])
 }
 
+/// Every atom offset is bounded above by `max_offset_spec`.
+pub law max_offset_upper(atoms: Seq<(u32, u32)>, j: Nat)
+    requires j < atoms.len()
+    ensures (atoms.index_at(j).1 as Nat) <= max_offset_spec(atoms)
+    decreases atoms.len()
+{
+    if atoms.len() == 0 {
+        by crush
+    } else {
+        if j == 0 {
+            by crush([max_offset_spec, nat_max])
+        } else {
+            let tl: Seq<(u32, u32)> = atoms.subrange(1, atoms.len());
+            max_offset_upper(tl, j - 1);
+            by crush([max_offset_spec, nat_max, Seq::subrange])
+        }
+    }
+}
+
 /// `bump_atoms_spec` preserves sequence length.
 pub law bump_atoms_len(atoms: Seq<(u32, u32)>)
     ensures bump_atoms_spec(atoms).len() == atoms.len()
@@ -1225,9 +1246,10 @@ pub law bump_atoms_len(atoms: Seq<(u32, u32)>)
     }
 }
 
-/// `bump_atoms_spec` preserves base and increments offset at every valid index `i`.
+/// `bump_atoms_spec` preserves base and increments offset at every valid index `i` whose offset
+/// is below `u32::MAX` (the executable `mk_succ` traps on overflow).
 pub law bump_atoms_index(atoms: Seq<(u32, u32)>, i: Nat)
-    requires i < atoms.len()
+    requires i < atoms.len() && atoms.index_at(i).1 < u32::MAX
     ensures bump_atoms_spec(atoms).index_at(i).0 == atoms.index_at(i).0
         && bump_atoms_spec(atoms).index_at(i).1 == atoms.index_at(i).1 + 1u32
     decreases atoms.len()
@@ -1247,6 +1269,7 @@ pub law bump_atoms_index(atoms: Seq<(u32, u32)>, i: Nat)
 
 /// Bumping a single atom's offset adds `1` to `eval_atom`.
 pub law eval_atom_bump(atom: (u32, u32), nodes: Seq<LevelNode>, ls: Seq<Nat>)
+    requires atom.1 < u32::MAX
     ensures eval_atom((atom.0, atom.1 + 1u32), nodes, ls) == eval_atom(atom, nodes, ls) + 1
 {
     if atom.0 == LVL_ZERO {
@@ -1278,7 +1301,7 @@ pub law nat_max_zero_r(x: Nat)
 
 /// Bumping a non-empty atom sequence adds `1` to `eval_atoms`.
 pub law eval_atoms_bump_nonempty(atoms: Seq<(u32, u32)>, nodes: Seq<LevelNode>, ls: Seq<Nat>)
-    requires atoms.len() > 0
+    requires atoms.len() > 0 && max_offset_spec(atoms) < (u32::MAX as Nat)
     ensures eval_atoms(bump_atoms_spec(atoms), nodes, ls) == eval_atoms(atoms, nodes, ls) + 1
     decreases atoms.len()
 {
@@ -1288,6 +1311,8 @@ pub law eval_atoms_bump_nonempty(atoms: Seq<(u32, u32)>, nodes: Seq<LevelNode>, 
         let hd: (u32, u32) = atoms.index_at(0);
         let tl: Seq<(u32, u32)> = atoms.subrange(1, atoms.len());
         let bhd: (u32, u32) = (hd.0, hd.1 + 1u32);
+        max_offset_upper(atoms, 0);
+        assert(max_offset_spec(tl) <= max_offset_spec(atoms)) by crush([max_offset_spec, nat_max]);
         eval_atom_bump(hd, nodes, ls);
         eval_atoms_cons(bhd, bump_atoms_spec(tl), nodes, ls);
         assert(bump_atoms_spec(atoms) == Seq::cons(bhd, bump_atoms_spec(tl))) by crush([bump_atoms_spec]);
@@ -1333,7 +1358,7 @@ pub law atoms_sorted_canon_const(atoms: Seq<(u32, u32)>, bound: Nat, i: Nat, j: 
 
 /// Bumping every atom offset by `1` preserves `atoms_sorted_canon`.
 pub law atoms_sorted_canon_bump(atoms: Seq<(u32, u32)>, bound: Nat)
-    requires atoms_sorted_canon(atoms, bound)
+    requires atoms_sorted_canon(atoms, bound) && max_offset_spec(atoms) < (u32::MAX as Nat)
     ensures atoms_sorted_canon(bump_atoms_spec(atoms), bound)
 {
     let bumped: Seq<(u32, u32)> = bump_atoms_spec(atoms);
@@ -1342,6 +1367,7 @@ pub law atoms_sorted_canon_bump(atoms: Seq<(u32, u32)>, bound: Nat)
         forall i: Nat {
             if i < bumped.len() {
                 nat_lt_rw_r(i, bumped.len(), atoms.len());
+                max_offset_upper(atoms, i);
                 bump_atoms_index(atoms, i);
                 atoms_sorted_canon_bound(atoms, bound, i);
                 by crush
@@ -1357,7 +1383,9 @@ pub law atoms_sorted_canon_bump(atoms: Seq<(u32, u32)>, bound: Nat)
             if i < j && j < bumped.len() {
                 nat_lt_rw_r(j, bumped.len(), atoms.len());
                 assert(i < atoms.len());
+                max_offset_upper(atoms, i);
                 bump_atoms_index(atoms, i);
+                max_offset_upper(atoms, j);
                 bump_atoms_index(atoms, j);
                 atoms_sorted_canon_lt(atoms, bound, i, j);
                 by crush
@@ -1376,7 +1404,9 @@ pub law atoms_sorted_canon_bump(atoms: Seq<(u32, u32)>, bound: Nat)
             if i < bumped.len() && j < bumped.len() {
                 nat_lt_rw_r(i, bumped.len(), atoms.len());
                 nat_lt_rw_r(j, bumped.len(), atoms.len());
+                max_offset_upper(atoms, i);
                 bump_atoms_index(atoms, i);
+                max_offset_upper(atoms, j);
                 bump_atoms_index(atoms, j);
                 if bumped.index_at(i).0 == LVL_ZERO && bumped.index_at(j).0 != LVL_ZERO {
                     assert(atoms.index_at(i).0 == LVL_ZERO && atoms.index_at(j).0 != LVL_ZERO);
@@ -1761,25 +1791,6 @@ pub law merge_atoms_sorted_strict(a: Seq<(u32, u32)>, b: Seq<(u32, u32)>, bound:
             by crush([merge_atoms_spec]);
         atoms_sorted_strict_rw(merge_atom_into(ha, merge_atoms_spec(ta, b)), merge_atoms_spec(a, b), bound);
         by crush
-    }
-}
-
-/// Every atom offset is bounded above by `max_offset_spec`.
-pub law max_offset_upper(atoms: Seq<(u32, u32)>, j: Nat)
-    requires j < atoms.len()
-    ensures (atoms.index_at(j).1 as Nat) <= max_offset_spec(atoms)
-    decreases atoms.len()
-{
-    if atoms.len() == 0 {
-        by crush
-    } else {
-        if j == 0 {
-            by crush([max_offset_spec, nat_max])
-        } else {
-            let tl: Seq<(u32, u32)> = atoms.subrange(1, atoms.len());
-            max_offset_upper(tl, j - 1);
-            by crush([max_offset_spec, nat_max, Seq::subrange])
-        }
     }
 }
 
@@ -2501,7 +2512,6 @@ pub law level_arena_push_wf(
     assert(forall id: Nat { id < next.nodes.view().len() ==> level_node_acyclic(next.nodes.view(), id) }) by {
         forall id: Nat {
             if id < next.nodes.view().len() {
-                level_nodes_acyclic_at(next.nodes.view(), id);
                 by crush([level_node_acyclic])
             } else { by crush }
         }
@@ -2734,10 +2744,10 @@ pub law level_arena_new_wf(arena: LevelArena)
     by crush([level_arena_wf])
 }
 
-/// `LVL_ZERO` in any `level_arena_wf` arena denotes `VLevel::Zero` and evaluates its atoms to `0`.
+/// `LVL_ZERO` in any `level_arena_wf` arena denotes `VLevel::zero` and evaluates its atoms to `0`.
 pub law level_arena_mk_zero_sound(arena: LevelArena)
     requires level_arena_wf(arena)
-    ensures denote_level(arena.nodes.view(), LVL_ZERO as Nat) == VLevel::Zero
+    ensures denote_level(arena.nodes.view(), LVL_ZERO as Nat) == VLevel::zero
         && (forall ls: Seq<Nat> {
             eval_atoms(arena.norm_atoms.view().index_at(LVL_ZERO as Nat).view(), arena.nodes.view(), ls) == 0
         })
@@ -2774,7 +2784,7 @@ pub law level_arena_push_param_wf(
             eval_atoms(atoms_vec.view(), next.nodes.view(), ls)
                 == denote_level(next.nodes.view(), new_id as Nat).eval(ls)
                 && denote_level(next.nodes.view(), new_id as Nat).eval(ls)
-                    == VLevel::Param(nid as Nat).eval(ls)
+                    == VLevel::param(nid as Nat).eval(ls)
         })
 {
     let n: Nat = arena.nodes.view().len();
@@ -2791,8 +2801,8 @@ pub law level_arena_push_param_wf(
     atoms_sorted_canon_single(new_id, 0u32, n + 1);
     atoms_sorted_canon_rw(Seq::singleton((new_id, 0u32)), atoms_vec.view(), n + 1);
     denote_level_param(pnodes, n, nid);
-    assert(denote_level(next.nodes.view(), n) == VLevel::Param(nid as Nat)) by crush;
-    assert(denote_level(next.nodes.view(), new_id as Nat) == VLevel::Param(nid as Nat)) by crush;
+    assert(denote_level(next.nodes.view(), n) == VLevel::param(nid as Nat)) by crush;
+    assert(denote_level(next.nodes.view(), new_id as Nat) == VLevel::param(nid as Nat)) by crush;
     assert(forall ls: Seq<Nat> {
         eval_atoms(atoms_vec.view(), next.nodes.view(), ls)
             == denote_level(next.nodes.view(), n).eval(ls)
@@ -2811,7 +2821,7 @@ pub law level_arena_push_param_wf(
         eval_atoms(atoms_vec.view(), next.nodes.view(), ls)
             == denote_level(next.nodes.view(), new_id as Nat).eval(ls)
             && denote_level(next.nodes.view(), new_id as Nat).eval(ls)
-                == VLevel::Param(nid as Nat).eval(ls)
+                == VLevel::param(nid as Nat).eval(ls)
     }) by {
         forall ls: Seq<Nat> { by crush }
     };
@@ -2831,6 +2841,7 @@ pub law level_arena_push_succ_wf(
         && next.nodes.view() == arena.nodes.view().push(LevelNode::Succ(a))
         && next.norm_atoms.view() == arena.norm_atoms.view().push(atoms_vec)
         && atoms_vec.view() == bump_atoms_spec(arena.norm_atoms.view().index_at(a as Nat).view())
+        && max_offset_spec(arena.norm_atoms.view().index_at(a as Nat).view()) < (u32::MAX as Nat)
     ensures level_arena_wf(next)
         && (forall ls: Seq<Nat> {
             eval_atoms(atoms_vec.view(), next.nodes.view(), ls)
@@ -2857,7 +2868,7 @@ pub law level_arena_push_succ_wf(
     atoms_sorted_canon_weaken(atoms_vec.view(), n, n + 1);
     denote_level_extend(arena.nodes.view(), LevelNode::Succ(a), a as Nat);
     denote_level_succ(pnodes, n, a);
-    assert(denote_level(next.nodes.view(), n) == VLevel::Succ(denote_level(arena.nodes.view(), a as Nat))) by crush;
+    assert(denote_level(next.nodes.view(), n) == VLevel::succ(denote_level(arena.nodes.view(), a as Nat))) by crush;
     assert(forall ls: Seq<Nat> {
         eval_atoms(atoms_vec.view(), next.nodes.view(), ls)
             == denote_level(next.nodes.view(), n).eval(ls)
@@ -2881,8 +2892,8 @@ pub law level_arena_push_succ_wf(
             assert(eval_atoms(atoms_vec.view(), next.nodes.view(), ls)
                 == denote_level(arena.nodes.view(), a as Nat).eval(ls) + 1) by crush;
             assert(denote_level(next.nodes.view(), n).eval(ls)
-                == VLevel::Succ(denote_level(arena.nodes.view(), a as Nat)).eval(ls)) by crush;
-            assert(VLevel::Succ(denote_level(arena.nodes.view(), a as Nat)).eval(ls)
+                == VLevel::succ(denote_level(arena.nodes.view(), a as Nat)).eval(ls)) by crush;
+            assert(VLevel::succ(denote_level(arena.nodes.view(), a as Nat)).eval(ls)
                 == denote_level(arena.nodes.view(), a as Nat).eval(ls) + 1) by crush([VLevel::eval]);
             by crush
         }
@@ -2896,8 +2907,8 @@ pub law level_arena_push_succ_wf(
     }) by {
         forall ls: Seq<Nat> {
             assert(denote_level(next.nodes.view(), n).eval(ls)
-                == VLevel::Succ(denote_level(arena.nodes.view(), a as Nat)).eval(ls)) by crush;
-            assert(VLevel::Succ(denote_level(arena.nodes.view(), a as Nat)).eval(ls)
+                == VLevel::succ(denote_level(arena.nodes.view(), a as Nat)).eval(ls)) by crush;
+            assert(VLevel::succ(denote_level(arena.nodes.view(), a as Nat)).eval(ls)
                 == denote_level(arena.nodes.view(), a as Nat).eval(ls) + 1) by crush([VLevel::eval]);
             by crush
         }
@@ -2931,7 +2942,7 @@ pub law level_arena_push_max_wf(
             eval_atoms(atoms_vec.view(), next.nodes.view(), ls)
                 == denote_level(next.nodes.view(), arena.nodes.view().len()).eval(ls)
                 && denote_level(next.nodes.view(), arena.nodes.view().len()).eval(ls)
-                    == VLevel::Max(
+                    == VLevel::max(
                         denote_level(arena.nodes.view(), a as Nat),
                         denote_level(arena.nodes.view(), b as Nat),
                     ).eval(ls)
@@ -2952,7 +2963,7 @@ pub law level_arena_push_max_wf(
     denote_level_extend(arena.nodes.view(), LevelNode::Max(a, b), b as Nat);
     denote_level_max(pnodes, n, a, b);
     assert(denote_level(next.nodes.view(), n)
-        == VLevel::Max(denote_level(arena.nodes.view(), a as Nat), denote_level(arena.nodes.view(), b as Nat)))
+        == VLevel::max(denote_level(arena.nodes.view(), a as Nat), denote_level(arena.nodes.view(), b as Nat)))
         by crush;
     assert(forall ls: Seq<Nat> {
         eval_atoms(atoms_vec.view(), next.nodes.view(), ls)
@@ -2978,11 +2989,11 @@ pub law level_arena_push_max_wf(
                     denote_level(arena.nodes.view(), b as Nat).eval(ls),
                 )) by crush;
             assert(denote_level(next.nodes.view(), n).eval(ls)
-                == VLevel::Max(
+                == VLevel::max(
                     denote_level(arena.nodes.view(), a as Nat),
                     denote_level(arena.nodes.view(), b as Nat),
                 ).eval(ls)) by crush;
-            assert(VLevel::Max(
+            assert(VLevel::max(
                 denote_level(arena.nodes.view(), a as Nat),
                 denote_level(arena.nodes.view(), b as Nat),
             ).eval(ls)
@@ -2998,7 +3009,7 @@ pub law level_arena_push_max_wf(
         eval_atoms(atoms_vec.view(), next.nodes.view(), ls)
             == denote_level(next.nodes.view(), n).eval(ls)
             && denote_level(next.nodes.view(), n).eval(ls)
-                == VLevel::Max(
+                == VLevel::max(
                     denote_level(arena.nodes.view(), a as Nat),
                     denote_level(arena.nodes.view(), b as Nat),
                 ).eval(ls)
@@ -3082,7 +3093,7 @@ pub law level_arena_push_imax_zero_rhs_wf(
     denote_level_extend(arena.nodes.view(), LevelNode::IMax(a, b), b as Nat);
     denote_level_imax(pnodes, n, a, b);
     assert(denote_level(next.nodes.view(), n)
-        == VLevel::IMax(denote_level(arena.nodes.view(), a as Nat), denote_level(arena.nodes.view(), b as Nat)))
+        == VLevel::imax(denote_level(arena.nodes.view(), a as Nat), denote_level(arena.nodes.view(), b as Nat)))
         by crush;
     assert(forall ls: Seq<Nat> {
         eval_atoms(atoms_vec.view(), next.nodes.view(), ls)
@@ -3093,11 +3104,11 @@ pub law level_arena_push_imax_zero_rhs_wf(
             assert(eval_atoms(atoms_vec.view(), next.nodes.view(), ls) == 0) by crush([eval_atom]);
             arena_is_zero_sound(arena, b, ls);
             assert(denote_level(next.nodes.view(), n).eval(ls)
-                == VLevel::IMax(
+                == VLevel::imax(
                     denote_level(arena.nodes.view(), a as Nat),
                     denote_level(arena.nodes.view(), b as Nat),
                 ).eval(ls)) by crush;
-            assert(VLevel::IMax(
+            assert(VLevel::imax(
                 denote_level(arena.nodes.view(), a as Nat),
                 denote_level(arena.nodes.view(), b as Nat),
             ).eval(ls)
@@ -3156,7 +3167,7 @@ pub law level_arena_push_imax_nonzero_rhs_wf(
     denote_level_extend(arena.nodes.view(), LevelNode::IMax(a, b), a as Nat);
     denote_level_extend(arena.nodes.view(), LevelNode::IMax(a, b), b as Nat);
     denote_level_imax(pnodes, n, a, b);
-    assert(denote_level(next.nodes.view(), n) == VLevel::IMax(da, db)) by crush;
+    assert(denote_level(next.nodes.view(), n) == VLevel::imax(da, db)) by crush;
     assert(forall ls: Seq<Nat> {
         eval_atoms(atoms_vec.view(), next.nodes.view(), ls)
             == denote_level(next.nodes.view(), n).eval(ls)
@@ -3178,8 +3189,8 @@ pub law level_arena_push_imax_nonzero_rhs_wf(
                 == eval_atoms(atoms_vec.view(), arena.nodes.view(), ls)) by crush;
             assert(eval_atoms(atoms_vec.view(), next.nodes.view(), ls)
                 == nat_max(da.eval(ls), db.eval(ls))) by crush;
-            assert(denote_level(next.nodes.view(), n).eval(ls) == VLevel::IMax(da, db).eval(ls)) by crush;
-            assert(VLevel::IMax(da, db).eval(ls) == nat_imax(da.eval(ls), db.eval(ls))) by crush([VLevel::eval]);
+            assert(denote_level(next.nodes.view(), n).eval(ls) == VLevel::imax(da, db).eval(ls)) by crush;
+            assert(VLevel::imax(da, db).eval(ls) == nat_imax(da.eval(ls), db.eval(ls))) by crush([VLevel::eval]);
             assert(nat_imax(da.eval(ls), db.eval(ls)) == nat_max(da.eval(ls), db.eval(ls))) by crush([nat_imax]);
             by crush
         }
@@ -3235,7 +3246,7 @@ pub law level_arena_push_imax_zero_lhs_wf(
     denote_level_extend(arena.nodes.view(), LevelNode::IMax(a, b), a as Nat);
     denote_level_extend(arena.nodes.view(), LevelNode::IMax(a, b), b as Nat);
     denote_level_imax(pnodes, n, a, b);
-    assert(denote_level(next.nodes.view(), n) == VLevel::IMax(da, db)) by crush;
+    assert(denote_level(next.nodes.view(), n) == VLevel::imax(da, db)) by crush;
     assert(forall ls: Seq<Nat> {
         eval_atoms(atoms_vec.view(), next.nodes.view(), ls)
             == denote_level(next.nodes.view(), n).eval(ls)
@@ -3254,8 +3265,8 @@ pub law level_arena_push_imax_zero_lhs_wf(
             assert(eval_atoms(atoms_vec.view(), next.nodes.view(), ls) == eval_atoms(ba, pnodes, ls)) by crush;
             assert(eval_atoms(atoms_vec.view(), next.nodes.view(), ls) == eval_atoms(ba, arena.nodes.view(), ls)) by crush;
             assert(eval_atoms(atoms_vec.view(), next.nodes.view(), ls) == db.eval(ls)) by crush;
-            assert(denote_level(next.nodes.view(), n).eval(ls) == VLevel::IMax(da, db).eval(ls)) by crush;
-            assert(VLevel::IMax(da, db).eval(ls) == nat_imax(da.eval(ls), db.eval(ls))) by crush([VLevel::eval]);
+            assert(denote_level(next.nodes.view(), n).eval(ls) == VLevel::imax(da, db).eval(ls)) by crush;
+            assert(VLevel::imax(da, db).eval(ls) == nat_imax(da.eval(ls), db.eval(ls))) by crush([VLevel::eval]);
             arena_is_zero_sound(arena, a, ls);
             assert(nat_imax(da.eval(ls), db.eval(ls)) == nat_imax(0, db.eval(ls))) by crush;
             nat_imax_zero_l(db.eval(ls));
@@ -3307,7 +3318,7 @@ pub law level_arena_push_imax_eq_wf(
     denote_level_extend(arena.nodes.view(), LevelNode::IMax(a, b), a as Nat);
     denote_level_extend(arena.nodes.view(), LevelNode::IMax(a, b), b as Nat);
     denote_level_imax(pnodes, n, a, b);
-    assert(denote_level(next.nodes.view(), n) == VLevel::IMax(da, db)) by crush;
+    assert(denote_level(next.nodes.view(), n) == VLevel::imax(da, db)) by crush;
     assert(forall ls: Seq<Nat> {
         eval_atoms(atoms_vec.view(), next.nodes.view(), ls)
             == denote_level(next.nodes.view(), n).eval(ls)
@@ -3336,8 +3347,8 @@ pub law level_arena_push_imax_eq_wf(
             assert(eval_atoms(arena.norm_atoms.view().index_at(a as Nat).view(), arena.nodes.view(), ls) == db.eval(ls))
                 by crush;
             assert(da.eval(ls) == db.eval(ls)) by crush;
-            assert(denote_level(next.nodes.view(), n).eval(ls) == VLevel::IMax(da, db).eval(ls)) by crush;
-            assert(VLevel::IMax(da, db).eval(ls) == nat_imax(da.eval(ls), db.eval(ls))) by crush([VLevel::eval]);
+            assert(denote_level(next.nodes.view(), n).eval(ls) == VLevel::imax(da, db).eval(ls)) by crush;
+            assert(VLevel::imax(da, db).eval(ls) == nat_imax(da.eval(ls), db.eval(ls))) by crush([VLevel::eval]);
             assert(nat_imax(da.eval(ls), db.eval(ls)) == nat_imax(db.eval(ls), db.eval(ls))) by crush;
             nat_imax_self(db.eval(ls));
             by crush
@@ -3423,7 +3434,7 @@ pub law level_arena_push_imax_eval_summary(
         eval_atoms(atoms_vec.view(), next.nodes.view(), ls)
             == denote_level(next.nodes.view(), arena.nodes.view().len()).eval(ls)
             && denote_level(next.nodes.view(), arena.nodes.view().len()).eval(ls)
-                == VLevel::IMax(
+                == VLevel::imax(
                     denote_level(arena.nodes.view(), a as Nat),
                     denote_level(arena.nodes.view(), b as Nat),
                 ).eval(ls)
@@ -3448,7 +3459,7 @@ pub law level_arena_push_imax_eval_summary(
     denote_level_extend(arena.nodes.view(), LevelNode::IMax(a, b), b as Nat);
     denote_level_imax(pnodes, n, a, b);
     assert(denote_level(next.nodes.view(), n)
-        == VLevel::IMax(denote_level(arena.nodes.view(), a as Nat), denote_level(arena.nodes.view(), b as Nat)))
+        == VLevel::imax(denote_level(arena.nodes.view(), a as Nat), denote_level(arena.nodes.view(), b as Nat)))
         by crush;
     forall ls: Seq<Nat> {
         norm_atoms_sound(next, n, ls);
@@ -3504,7 +3515,7 @@ pub law level_arena_push_imax_wf(
             eval_atoms(atoms_vec.view(), next.nodes.view(), ls)
                 == denote_level(next.nodes.view(), arena.nodes.view().len()).eval(ls)
                 && denote_level(next.nodes.view(), arena.nodes.view().len()).eval(ls)
-                    == VLevel::IMax(
+                    == VLevel::imax(
                         denote_level(arena.nodes.view(), a as Nat),
                         denote_level(arena.nodes.view(), b as Nat),
                     ).eval(ls)
@@ -3560,16 +3571,16 @@ pub law level_arena_push_imax_wf(
 //
 // Directly invoke the real executable functions in `crate::level` (whose Pass-2b `ensures` theorems
 // are machine-checked above) and compose them with `level_arena_wf` to obtain end-to-end semantic
-// theorems on `denote_level` / `VLevel::eval` / `VLevel::le` / `VLevel::equiv`.
+// theorems on `denote_level` / `VLevel::eval` / `VLevel::LE` / `VLevel::equiv`.
 
 /// Executable `atoms_eq` establishes `atoms_eq_spec`.
-pub law exec_atoms_eq_spec(a: Vec<(u32, u32)>, b: Vec<(u32, u32)>)
+pub(crate) law exec_atoms_eq_spec(a: Vec<(u32, u32)>, b: Vec<(u32, u32)>)
     requires crate::level::atoms_eq(a.as_slice(), b.as_slice())
     ensures crate::level::atoms_eq(a.as_slice(), b.as_slice()) && atoms_eq_spec(a.view(), b.view())
     by crush;
 
 /// Executable `atoms_eq` implies equal atom-sequence evaluation for every `(nodes, ls)`.
-pub law exec_atoms_eq_sound(
+pub(crate) law exec_atoms_eq_sound(
     a: Vec<(u32, u32)>,
     b: Vec<(u32, u32)>,
     nodes: Seq<LevelNode>,
@@ -3584,13 +3595,13 @@ pub law exec_atoms_eq_sound(
 }
 
 /// Executable `atoms_leq_fast` establishes `atoms_leq_fast_spec`.
-pub law exec_atoms_leq_fast_spec(a: Vec<(u32, u32)>, b: Vec<(u32, u32)>)
+pub(crate) law exec_atoms_leq_fast_spec(a: Vec<(u32, u32)>, b: Vec<(u32, u32)>)
     requires crate::level::atoms_leq_fast(a.as_slice(), b.as_slice())
     ensures crate::level::atoms_leq_fast(a.as_slice(), b.as_slice()) && atoms_leq_fast_spec(a.view(), b.view())
     by crush;
 
 /// Executable `atoms_leq_fast` implies `eval_atoms(a) <= eval_atoms(b)` for every `(nodes, ls)`.
-pub law exec_atoms_leq_fast_sound(
+pub(crate) law exec_atoms_leq_fast_sound(
     a: Vec<(u32, u32)>,
     b: Vec<(u32, u32)>,
     nodes: Seq<LevelNode>,
@@ -3646,14 +3657,14 @@ pub law exec_is_leq_fast_spec(arena: LevelArena, a: u32, b: u32)
     ensures arena.is_leq_fast(a, b) && arena_is_leq_spec(arena, a, b)
     by crush;
 
-/// Executable `LevelArena::is_leq_fast` implies `denote_level(a).le(denote_level(b))`.
+/// Executable `LevelArena::is_leq_fast` implies `denote_level(a).LE(denote_level(b))`.
 pub law exec_is_leq_fast_sound(arena: LevelArena, a: u32, b: u32)
     requires level_arena_wf(arena)
         && (a as Nat) < arena.nodes.view().len()
         && (b as Nat) < arena.nodes.view().len()
         && arena.is_leq_fast(a, b)
     ensures denote_level(arena.nodes.view(), a as Nat)
-        .le(denote_level(arena.nodes.view(), b as Nat))
+        .LE(denote_level(arena.nodes.view(), b as Nat))
 {
     exec_is_leq_fast_spec(arena, a, b);
     exec_level_leq_sound(arena, a, b);
@@ -3666,14 +3677,14 @@ pub law exec_is_eq_fast_spec(arena: LevelArena, a: u32, b: u32)
     ensures arena.is_eq_fast(a, b) && arena_is_eq_spec(arena, a, b)
     by crush;
 
-/// Executable `LevelArena::is_eq_fast` implies `denote_level(a).equiv(denote_level(b))`.
+/// Executable `LevelArena::is_eq_fast` implies `denote_level(a).Equiv(denote_level(b))`.
 pub law exec_is_eq_fast_sound(arena: LevelArena, a: u32, b: u32)
     requires level_arena_wf(arena)
         && (a as Nat) < arena.nodes.view().len()
         && (b as Nat) < arena.nodes.view().len()
         && arena.is_eq_fast(a, b)
     ensures denote_level(arena.nodes.view(), a as Nat)
-        .equiv(denote_level(arena.nodes.view(), b as Nat))
+        .Equiv(denote_level(arena.nodes.view(), b as Nat))
 {
     exec_is_eq_fast_spec(arena, a, b);
     exec_level_eq_sound(arena, a, b);

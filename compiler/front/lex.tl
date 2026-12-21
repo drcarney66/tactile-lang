@@ -3119,6 +3119,126 @@ pub fn parse_cost_line(
     })
 }
 
+/// The decoded bytes of the string, raw-string or byte-string literal token `src[sp.lo..sp.hi]`
+/// (prefixes and quotes included); `None` if the span does not hold such a literal.
+pub fn decode_str_literal(src: &[u8], sp: Span) -> Option<Vec<u8>> with Alloc {
+    let lo = sp.lo as usize;
+    let hi = sp.hi as usize;
+    if lo >= hi || hi > src.len() {
+        return Option::None;
+    }
+    let mut p = lo;
+    if src[p] == b'b' { p += 1usize; }
+    let raw = p < hi && src[p] == b'r';
+    let mut hashes: usize = 0usize;
+    if raw {
+        p += 1usize;
+        while p < hi && src[p] == b'#'
+            decreases hi - p
+        {
+            p += 1usize;
+            hashes += 1usize;
+        }
+    }
+    if p >= hi || src[p] != b'"' || hi - p < 2usize + hashes || src[hi - 1usize - hashes] != b'"' {
+        return Option::None;
+    }
+    let body_lo = p + 1usize;
+    let body_hi = hi - 1usize - hashes;
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = body_lo;
+    while i < body_hi
+        decreases body_hi - i
+    {
+        let b = src[i];
+        if raw || b != b'\\' {
+            out.push(b);
+            i += 1usize;
+            continue;
+        }
+        if i + 1usize >= body_hi {
+            return Option::None;
+        }
+        let e = src[i + 1usize];
+        i += 2usize;
+        if e == b'n' {
+            out.push(b'\n');
+        } else if e == b'r' {
+            out.push(b'\r');
+        } else if e == b't' {
+            out.push(b'\t');
+        } else if e == b'0' {
+            out.push(0u8);
+        } else if e == b'\\' || e == b'"' || e == b'\'' {
+            out.push(e);
+        } else if e == b'x' {
+            if i + 2usize > body_hi {
+                return Option::None;
+            }
+            let h = match hex_digit_val(src[i]) { Option::Some(v) => v, Option::None => return Option::None };
+            let l = match hex_digit_val(src[i + 1usize]) { Option::Some(v) => v, Option::None => return Option::None };
+            out.push(u8::truncate((h << 4u32) | l));
+            i += 2usize;
+        } else if e == b'u' {
+            if i >= body_hi || src[i] != b'{' {
+                return Option::None;
+            }
+            i += 1usize;
+            let mut cp: u32 = 0u32;
+            let mut digits: u32 = 0u32;
+            while i < body_hi && src[i] != b'}'
+                decreases body_hi - i
+            {
+                let d = match hex_digit_val(src[i]) { Option::Some(v) => v, Option::None => return Option::None };
+                if digits >= 6u32 {
+                    return Option::None;
+                }
+                cp = (cp << 4u32) | d;
+                digits += 1u32;
+                i += 1usize;
+            }
+            if i >= body_hi || digits == 0u32 || !push_utf8(&mut out, cp) {
+                return Option::None;
+            }
+            i += 1usize;
+        } else if e == b'\n' || e == b'\r' {
+            // Line continuation: the newline and leading blanks of the next line are skipped.
+            while i < body_hi && (src[i] == b' ' || src[i] == b'\t' || src[i] == b'\n' || src[i] == b'\r')
+                decreases body_hi - i
+            {
+                i += 1usize;
+            }
+        } else {
+            return Option::None;
+        }
+    }
+    Option::Some(out)
+}
+
+/// Appends the UTF-8 encoding of scalar value `cp`; `false` if `cp` is not one.
+fn push_utf8(out: &mut Vec<u8>, cp: u32) -> bool with Alloc {
+    if cp <= 0x7fu32 {
+        out.push(u8::truncate(cp));
+    } else if cp <= 0x7ffu32 {
+        out.push(u8::truncate(0xc0u32 | (cp >> 6u32)));
+        out.push(u8::truncate(0x80u32 | (cp & 0x3fu32)));
+    } else if cp >= 0xd800u32 && cp <= 0xdfffu32 {
+        return false;
+    } else if cp <= 0xffffu32 {
+        out.push(u8::truncate(0xe0u32 | (cp >> 12u32)));
+        out.push(u8::truncate(0x80u32 | ((cp >> 6u32) & 0x3fu32)));
+        out.push(u8::truncate(0x80u32 | (cp & 0x3fu32)));
+    } else if cp <= 0x10_ffffu32 {
+        out.push(u8::truncate(0xf0u32 | (cp >> 18u32)));
+        out.push(u8::truncate(0x80u32 | ((cp >> 12u32) & 0x3fu32)));
+        out.push(u8::truncate(0x80u32 | ((cp >> 6u32) & 0x3fu32)));
+        out.push(u8::truncate(0x80u32 | (cp & 0x3fu32)));
+    } else {
+        return false;
+    }
+    true
+}
+
 /// Lexes an entire source file into a `LexOutput` ending with `TokKind::Eof`.
 ///
 /// Linear in `src.len()`. Fails with `LexErr::SourceTooLong` only if `src.len() > u32::MAX`;

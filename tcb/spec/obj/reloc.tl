@@ -1,11 +1,16 @@
 //! Symbol IDs, segment/symbol carriers, static relocations, Mach-O fixups, and LE byte helpers (`tcb/spec/obj/reloc.tl`).
 
+use lang::cmp::Ord;
+use lang::ordering::Ordering;
+
 /// Dense index into an object file's or executable image's symbol table.
 #[derive(Copy)] pub struct SymId(pub u32);
 impl Eq for SymId { open(pub) fn eq(&self, o: &SymId) -> bool { self.0 == o.0 } law eq_spec(a, b) by crush([Self::eq]); }
+impl Ord for SymId { open(pub) fn cmp(&self, o: &SymId) -> Ordering { self.0.cmp(&o.0) } law cmp_eq(a, b) by crush([Self::cmp]); law cmp_antisym(a, b) by crush([Self::cmp, Ordering::reverse]); law cmp_trans(a, b, c) by crush([Self::cmp]); }
 /// Exact equality on `SymId`.
 pub open(pub) fn sym_id_eq(a: SymId, b: SymId) -> (eq: bool) ensures eq <==> (a.0 == b.0) { a.0 == b.0 }
 /// Runtime page permissions of a mapped image segment (`W+X` is unrepresentable).
+#[derive(Copy)]
 pub enum SegPerm { RX, R, RW }
 impl Eq for SegPerm { open(pub) fn eq(&self, o: &SegPerm) -> bool { match (self, o) { (SegPerm::RX, SegPerm::RX) | (SegPerm::R, SegPerm::R) | (SegPerm::RW, SegPerm::RW) => true, _ => false } } law eq_spec(a, b) by crush([Self::eq]); }
 /// One loadable segment of an `Image`, zero-extended in memory to `mem_size`.
@@ -13,6 +18,7 @@ pub ghost struct Segment { pub vaddr: u64, pub mem_size: u64, pub bytes: Seq<u8>
 /// One symbol table entry in an `Image` (defined item or undefined foreign `libSystem` import).
 pub ghost struct Symbol { pub id: SymId, pub name: Seq<u8>, pub vaddr: u64, pub size: u64, pub defined: bool }
 /// Static relocation kind checked by `pcb`'s `link_check`.
+#[derive(Copy)]
 pub enum RelocKind { A64Call26, A64AdrpHi21, A64AddLo12, A64LdrLo12(u8), X64Pc32, X64Plt32, Abs64 }
 impl Eq for RelocKind { open(pub) fn eq(&self, o: &RelocKind) -> bool { match (self, o) { (RelocKind::A64Call26, RelocKind::A64Call26) | (RelocKind::A64AdrpHi21, RelocKind::A64AdrpHi21) | (RelocKind::A64AddLo12, RelocKind::A64AddLo12) | (RelocKind::X64Pc32, RelocKind::X64Pc32) | (RelocKind::X64Plt32, RelocKind::X64Plt32) | (RelocKind::Abs64, RelocKind::Abs64) => true, (RelocKind::A64LdrLo12(a), RelocKind::A64LdrLo12(b)) => *a == *b, _ => false } } law eq_spec(a, b) by crush([Self::eq]); }
 /// One static relocation entry in a relocatable object section.

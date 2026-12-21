@@ -857,7 +857,7 @@ pub fn render_rich_diagnostic<W: Write>(
             match &diag.file_path {
                 Option::Some(p) => out.write_str(p.as_str())?,
                 Option::None => {
-                    let hex = sp.file.to_hex_buf();
+                    let hex = sp.file.to_hex_string();
                     out.write_str(hex.sub_slice(0usize, 12usize))?;
                 }
             }

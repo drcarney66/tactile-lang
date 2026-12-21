@@ -1,0 +1,11 @@
+// x86_64: with a `cast_signed` result on the left, an overflowed signed `wrapping_mul` on the
+// right is not cut to its width: 182 * 182 is -32412 in i16, yet `0 <= ..` comes out true.
+// Same family as F6.
+use lang::int::{u8, u16, i16};
+fn f(x: i16, q: u16) -> bool {
+    (q.cast_signed() <= x.wrapping_mul(x))
+}
+pub fn main() -> u8 {
+    if f(182i16, 0u16) != false { return 1u8; }
+    0u8
+}

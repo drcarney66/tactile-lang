@@ -1,0 +1,8 @@
+[package]
+name = "pcb"
+version = "0.1.0"
+kind = "lib"
+
+[dependencies]
+lang = { path = "../lang" }
+tcb = { path = "../tcb" }

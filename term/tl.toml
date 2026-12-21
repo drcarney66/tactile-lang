@@ -1,0 +1,10 @@
+[package]
+name = "term"
+version = "0.1.0"
+kind = "lib"
+
+[dependencies]
+lang = { path = "../lang" }
+std = { path = "../std" }
+tactics_api = { path = "../tactics_api" }
+tcb = { path = "../tcb" }

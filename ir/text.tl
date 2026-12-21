@@ -149,6 +149,7 @@ impl BlockNames {
 ///
 /// Lives completely outside every content hash (`FunHash`, `CertKey`, `DeclHash`): renaming a
 /// local or changing a comment never alters any certificate or store key.
+#[derive(Clone)]
 pub struct CoreNames {
     /// Function header printed in source syntax (for example `pub fn find(xs: &[u64], key: u64) -> (r: Option<usize>)`).
     pub fn_header: Option<String>,
@@ -1294,6 +1295,7 @@ fn write_core_block<WOut: Write>(
     out: &mut WOut,
 ) -> Result<(), FmtError> with WOut::E {
     let bnames = slice_lookup_u32(&names.blocks, blk_id);
+    let spec: &FunSpec = &f.spec;
     out.write_char('b')?;
     Display::fmt(&blk_id, out)?;
     out.write_char('(')?;
@@ -1307,7 +1309,7 @@ fn write_core_block<WOut: Write>(
     }
     out.write_str("):\n")?;
 
-    match slice_lookup_u32(&f.spec.heads, blk_id) {
+    match slice_lookup_u32(&spec.heads, blk_id) {
         Option::Some(head) => {
             out.write_str("    cut '")?;
             let mut wrote_cut = false;
@@ -1444,7 +1446,7 @@ fn write_core_block<WOut: Write>(
                         }
                     }
                 }
-                if tagged.op.may_trap() {
+                if CoreOp::may_trap(tagged.op) {
                     let site = match slice_site_of(&f.sites, Pt::new(blk_id, u32::truncate(at))) {
                         Option::Some(s) => s,
                         Option::None => 0u32,
@@ -1596,6 +1598,7 @@ fn write_core_fun_body<WOut: Write>(
     out: &mut WOut,
 ) -> Result<(), FmtError> with WOut::E + Alloc {
     let entry_bnames = slice_lookup_u32(&names.blocks, f.entry);
+    let spec: &FunSpec = &f.spec;
     match fun_id_opt {
         Option::Some(fid) => {
             out.write_str("fn ")?;
@@ -1610,7 +1613,7 @@ fn write_core_fun_body<WOut: Write>(
                 write_param_name(u32::truncate(p), entry_bnames, out)?;
             }
             out.write_char(')')?;
-            write_row_suffix(&f.spec.contract.rows, out)?;
+            write_row_suffix(&spec.contract.rows, out)?;
             out.write_char('\n')?;
         }
         Option::None => match &names.fn_header {
@@ -1629,31 +1632,31 @@ fn write_core_fun_body<WOut: Write>(
                     write_param_name(u32::truncate(p), entry_bnames, out)?;
                 }
                 out.write_char(')')?;
-                write_row_suffix(&f.spec.contract.rows, out)?;
+                write_row_suffix(&spec.contract.rows, out)?;
                 out.write_char('\n')?;
             }
         },
     }
 
-    for i in 0usize..f.spec.contract.pre.len()
-        invariant i <= f.spec.contract.pre.len()
+    for i in 0usize..spec.contract.pre.len()
+        invariant i <= spec.contract.pre.len()
     {
-        write_clause("requires", &f.spec.contract.pre[i], entry_bnames, names, out)?;
+        write_clause("requires", &spec.contract.pre[i], entry_bnames, names, out)?;
     }
-    for i in 0usize..f.spec.contract.ok_if.len()
-        invariant i <= f.spec.contract.ok_if.len()
+    for i in 0usize..spec.contract.ok_if.len()
+        invariant i <= spec.contract.ok_if.len()
     {
-        write_clause("ok_if", &f.spec.contract.ok_if[i], entry_bnames, names, out)?;
+        write_clause("ok_if", &spec.contract.ok_if[i], entry_bnames, names, out)?;
     }
-    for i in 0usize..f.spec.contract.post.len()
-        invariant i <= f.spec.contract.post.len()
+    for i in 0usize..spec.contract.post.len()
+        invariant i <= spec.contract.post.len()
     {
-        write_clause("ensures", &f.spec.contract.post[i], entry_bnames, names, out)?;
+        write_clause("ensures", &spec.contract.post[i], entry_bnames, names, out)?;
     }
-    for i in 0usize..f.spec.contract.exits.len()
-        invariant i <= f.spec.contract.exits.len()
+    for i in 0usize..spec.contract.exits.len()
+        invariant i <= spec.contract.exits.len()
     {
-        write_clause("exits", &f.spec.contract.exits[i], entry_bnames, names, out)?;
+        write_clause("exits", &spec.contract.exits[i], entry_bnames, names, out)?;
     }
 
     // Entry block first.
@@ -2924,7 +2927,7 @@ fn parse_clause_rest(
     let expr = parse_core_expr(&mut c, param_names, result_names, names)?;
     Result::Ok(Clause {
         name: label,
-        span: SpecSpan::default(),
+        span: SpecSpan { file: 0u32, lo: 0u32, hi: 0u32 },
         expr,
     })
 }
@@ -3273,7 +3276,7 @@ fn parse_fun_unit(
             bnames.cut_label = Option::Some(String::from_str(cut_lbl));
             let _ = cur.read_to_eol();
 
-            let mut head_spec = HeadSpec::default();
+            let mut head_spec = HeadSpec { inv: Vec::new(), framed: Vec::new(), decreases: Option::None };
             loop {
                 cur.skip_ws_and_comments();
                 if cur.eat_word("frame") {
@@ -3289,7 +3292,8 @@ fn parse_fun_unit(
                     break;
                 }
             }
-            let _ = fun.spec.heads.insert(blk_id, head_spec);
+            let spec: &mut FunSpec = &mut fun.spec;
+            let _ = spec.heads.insert(blk_id, head_spec);
         }
 
         // Parse straight-line instructions until terminator.

@@ -19,7 +19,7 @@ use lang::int::{u64, usize};
 use lang::marker::Discard;
 use lang::reflect::{
     AttrErr, Attribute, DeclInfo, DispatchBy, FieldInfo, FnDecl, Items, MetaErr, Path, PathKind,
-    QuotedArm, QuotedExpr, QuotedMember, QuotedPat, Shape, VariantInfo,
+    QuotedArm, QuotedExpr, QuotedMember, QuotedPat, Shape, VariantInfo, dispatch_by,
 };
 use lang::result::Result;
 use lang::str::str;

@@ -403,7 +403,7 @@ impl<Wo: Oracle, X: Exts> Pass<MirD<Wo, X>, MirD<Wo, X>> for ConstFold {
                 let orig_inst = &src_blk.body[at].0;
                 let res_tys = src_blk.body[at].1.clone();
                 let res_count = res_tys.len();
-                let (rewritten_inst, opnds_changed) = subst_inst_opnds(orig_inst, subst.as_slice());
+                let (rewritten_inst, opnds_changed) = subst_inst_opnds(orig_inst, &subst[..]);
                 if opnds_changed {
                     changed_blk = true;
                 }
@@ -554,14 +554,18 @@ fn mir_blocks_sorted<Wo: Oracle, X: Exts>(
 fn subst_opnd<Wo: Oracle, X: Exts>(
     opnd: &Opnd<MirD<Wo, X>>,
     subst: &[Option<Opnd<MirD<Wo, X>>>],
-) -> (out: (Opnd<MirD<Wo, X>>, bool)) with Alloc
+) -> (out: (Opnd<MirD<Wo, X>>, bool)) from opnd, *subst with Alloc
     ensures true
 {
     match opnd {
-        Opnd::Res(slot) => match subst.get(*slot as usize) {
-            Option::Some(Option::Some(repl)) => (repl.clone(), true),
-            _ => (opnd.clone(), false),
-        },
+        Opnd::Res(slot) => {
+            let k = *slot as usize;
+            let repl = if k < subst.len() { subst[k].clone() } else { Option::None };
+            match repl {
+                Option::Some(repl) => (repl, true),
+                Option::None => (opnd.clone(), false),
+            }
+        }
         _ => (opnd.clone(), false),
     }
 }
@@ -570,7 +574,7 @@ fn subst_opnd<Wo: Oracle, X: Exts>(
 fn subst_opnd_vec<Wo: Oracle, X: Exts>(
     args: &[Opnd<MirD<Wo, X>>],
     subst: &[Option<Opnd<MirD<Wo, X>>>],
-) -> (out: (Vec<Opnd<MirD<Wo, X>>>, bool)) with Alloc
+) -> (out: (Vec<Opnd<MirD<Wo, X>>>, bool)) from args, *subst with Alloc
     ensures out.0.len() == args.len()
 {
     let n = args.len();
@@ -592,7 +596,7 @@ fn subst_opnd_vec<Wo: Oracle, X: Exts>(
 fn subst_inst_opnds<Wo: Oracle, X: Exts>(
     inst: &Inst<MirD<Wo, X>>,
     subst: &[Option<Opnd<MirD<Wo, X>>>],
-) -> (out: (Inst<MirD<Wo, X>>, bool)) with Alloc
+) -> (out: (Inst<MirD<Wo, X>>, bool)) from inst, *subst with Alloc
     ensures true
 {
     match inst {
@@ -818,7 +822,7 @@ pub fn eval_const_wrap_bin(bin: Bin, w: W, pk: PrimKey, lhs: u64, rhs: u64) -> (
 pub fn try_fold_mir_inst<Wo: Oracle, X: Exts>(
     inst: &Inst<MirD<Wo, X>>,
     cfg: FoldConfig,
-) -> (matched: Option<FoldMatch<Wo, X>>) with Alloc
+) -> (matched: Option<FoldMatch<Wo, X>>) from *inst with Alloc
     ensures true
 {
     match inst {
@@ -853,7 +857,7 @@ pub fn try_fold_mir_inst<Wo: Oracle, X: Exts>(
                         match rhs {
                             Opnd::Lit(MirValX::Word64(_, 0u64)) => {
                                 return Option::Some(FoldMatch::CopyOpnd(
-                                    lhs.clone(),
+                                    args[0usize].clone(),
                                     FoldRuleKind::AddZero64,
                                 ));
                             }
@@ -862,7 +866,7 @@ pub fn try_fold_mir_inst<Wo: Oracle, X: Exts>(
                         match lhs {
                             Opnd::Lit(MirValX::Word64(_, 0u64)) => {
                                 return Option::Some(FoldMatch::CopyOpnd(
-                                    rhs.clone(),
+                                    args[1usize].clone(),
                                     FoldRuleKind::AddZero64,
                                 ));
                             }
@@ -873,7 +877,7 @@ pub fn try_fold_mir_inst<Wo: Oracle, X: Exts>(
                         match rhs {
                             Opnd::Lit(MirValX::Word64(_, 0u64)) => {
                                 return Option::Some(FoldMatch::CopyOpnd(
-                                    lhs.clone(),
+                                    args[0usize].clone(),
                                     FoldRuleKind::SubZero64,
                                 ));
                             }
@@ -890,7 +894,7 @@ pub fn try_fold_mir_inst<Wo: Oracle, X: Exts>(
                         match rhs {
                             Opnd::Lit(MirValX::Word64(_, 1u64)) => {
                                 return Option::Some(FoldMatch::CopyOpnd(
-                                    lhs.clone(),
+                                    args[0usize].clone(),
                                     FoldRuleKind::MulOne64,
                                 ));
                             }
@@ -905,7 +909,7 @@ pub fn try_fold_mir_inst<Wo: Oracle, X: Exts>(
                         match lhs {
                             Opnd::Lit(MirValX::Word64(_, 1u64)) => {
                                 return Option::Some(FoldMatch::CopyOpnd(
-                                    rhs.clone(),
+                                    args[1usize].clone(),
                                     FoldRuleKind::MulOne64,
                                 ));
                             }
@@ -921,7 +925,7 @@ pub fn try_fold_mir_inst<Wo: Oracle, X: Exts>(
                     Bin::Shl => match rhs {
                         Opnd::Lit(MirValX::Word64(_, 0u64)) => {
                             return Option::Some(FoldMatch::CopyOpnd(
-                                lhs.clone(),
+                                args[0usize].clone(),
                                 FoldRuleKind::ShlZero64,
                             ));
                         }
@@ -930,7 +934,7 @@ pub fn try_fold_mir_inst<Wo: Oracle, X: Exts>(
                     Bin::Shr => match rhs {
                         Opnd::Lit(MirValX::Word64(_, 0u64)) => {
                             return Option::Some(FoldMatch::CopyOpnd(
-                                lhs.clone(),
+                                args[0usize].clone(),
                                 FoldRuleKind::ShrZero64,
                             ));
                         }
@@ -953,7 +957,7 @@ pub fn try_fold_mir_inst<Wo: Oracle, X: Exts>(
                                         PrimKey::ArithWrap(Bin::Shl, Sg::U, W::W64),
                                     );
                                     let new_args = Vec::from([
-                                        lhs.clone(),
+                                        args[0usize].clone(),
                                         Opnd::Lit(MirValX::Word64(W::W64, shift)),
                                     ]);
                                     return Option::Some(FoldMatch::RewriteInst(
@@ -974,7 +978,7 @@ pub fn try_fold_mir_inst<Wo: Oracle, X: Exts>(
                                         PrimKey::ArithWrap(Bin::Shl, Sg::U, W::W64),
                                     );
                                     let new_args = Vec::from([
-                                        rhs.clone(),
+                                        args[1usize].clone(),
                                         Opnd::Lit(MirValX::Word64(W::W64, shift)),
                                     ]);
                                     return Option::Some(FoldMatch::RewriteInst(
@@ -998,7 +1002,7 @@ pub fn try_fold_mir_inst<Wo: Oracle, X: Exts>(
                                         PrimKey::ArithWrap(Bin::Shl, Sg::U, W::W32),
                                     );
                                     let new_args = Vec::from([
-                                        lhs.clone(),
+                                        args[0usize].clone(),
                                         Opnd::Lit(MirValX::Word64(W::W32, shift)),
                                     ]);
                                     return Option::Some(FoldMatch::RewriteInst(
@@ -1020,7 +1024,7 @@ pub fn try_fold_mir_inst<Wo: Oracle, X: Exts>(
                                         PrimKey::ArithWrap(Bin::Shl, Sg::U, W::W32),
                                     );
                                     let new_args = Vec::from([
-                                        rhs.clone(),
+                                        args[1usize].clone(),
                                         Opnd::Lit(MirValX::Word64(W::W32, shift)),
                                     ]);
                                     return Option::Some(FoldMatch::RewriteInst(
@@ -1044,7 +1048,7 @@ pub fn try_fold_mir_inst<Wo: Oracle, X: Exts>(
                                             PrimKey::ArithWrap(Bin::Shr, Sg::U, W::W64),
                                         );
                                         let new_args = Vec::from([
-                                            lhs.clone(),
+                                            args[0usize].clone(),
                                             Opnd::Lit(MirValX::Word64(W::W64, shift)),
                                         ]);
                                         return Option::Some(FoldMatch::RewriteInst(
@@ -1069,7 +1073,7 @@ pub fn try_fold_mir_inst<Wo: Oracle, X: Exts>(
                                             PrimKey::Bitwise(Bin::And, W::W64),
                                         );
                                         let new_args = Vec::from([
-                                            lhs.clone(),
+                                            args[0usize].clone(),
                                             Opnd::Lit(MirValX::Word64(W::W64, rem_mask)),
                                         ]);
                                         return Option::Some(FoldMatch::RewriteInst(

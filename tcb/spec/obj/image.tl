@@ -6,9 +6,11 @@ use crate::spec::obj::macho::{CPU_TYPE_ARM64, MH_MAGIC_64, parse_macho64};
 pub use crate::spec::obj::reloc::{Fixup, ObjReloc, RelocKind, SegPerm, Segment, SymId, Symbol, read_u32_le, sym_id_eq};
 
 /// Target ISA of an executable `Image`.
+#[derive(Copy)]
 pub enum ObjArch { A64, X64 }
 impl Eq for ObjArch { open(pub) fn eq(&self, o: &ObjArch) -> bool { match (self, o) { (ObjArch::A64, ObjArch::A64) | (ObjArch::X64, ObjArch::X64) => true, _ => false } } law eq_spec(a, b) by crush([Self::eq]); }
 /// Target OS loader discipline (`Linux` static `ET_EXEC` vs `MacOs` slid `MH_EXECUTE`).
+#[derive(Copy)]
 pub enum ObjOs { Linux, MacOs }
 impl Eq for ObjOs { open(pub) fn eq(&self, o: &ObjOs) -> bool { match (self, o) { (ObjOs::Linux, ObjOs::Linux) | (ObjOs::MacOs, ObjOs::MacOs) => true, _ => false } } law eq_spec(a, b) by crush([Self::eq]); }
 /// Trusted representation of a linked executable file on disk.

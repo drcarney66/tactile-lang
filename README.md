@@ -45,8 +45,10 @@ instead; regenerate only at a fixed point, never edit it by hand.
   The checks accept only proofs whose axioms are `propext` and `Quot.sound`.
 - There are two build paths.
   - The workspace path (A64 and C back ends, working on the AST) builds the compiler, std and the
-    tools. It involves no proofs and emits no run-time stop for integer overflow, narrowing,
-    oversized shifts or out-of-range indexing; the C back end stops division by zero.
+    tools. It involves no proofs. The C back end stops where the single-file path does: integer
+    overflow, a zero divisor, `MIN / -1`, shifts by the width or more, checked narrowing, and
+    out-of-range indexing and slicing. The A64 back end emits no run-time stop for integer
+    overflow, narrowing, oversized shifts or out-of-range indexing.
   - The single-file Core0 path proves contracts and emits those stops, but today yields a
     linkable object for about 3% of the tree's lines.
 - Safe allocating functions stop on out-of-memory and on sizes that do not fit; callers carry

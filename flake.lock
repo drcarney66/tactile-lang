@@ -1,5 +1,39 @@
 {
   "nodes": {
+    "batteries-src": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1791829758,
+        "narHash": "sha256-NwqmoIl8Ph79liBor3ZaIgJYtA4tXZI0KWMLsd433UE=",
+        "owner": "leanprover-community",
+        "repo": "batteries",
+        "rev": "66e469188fe07963e5cf666c7d4433f45b8131c5",
+        "type": "github"
+      },
+      "original": {
+        "owner": "leanprover-community",
+        "repo": "batteries",
+        "rev": "66e469188fe07963e5cf666c7d4433f45b8131c5",
+        "type": "github"
+      }
+    },
+    "lean4lean-src": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1794657716,
+        "narHash": "sha256-JEqVCW16xt1q60epgO8rtrM2ysdMKW3f610HyTjBxpU=",
+        "owner": "digama0",
+        "repo": "lean4lean",
+        "rev": "9d319dc6c08715322d379a1990291d04e59d4b5a",
+        "type": "github"
+      },
+      "original": {
+        "owner": "digama0",
+        "repo": "lean4lean",
+        "rev": "9d319dc6c08715322d379a1990291d04e59d4b5a",
+        "type": "github"
+      }
+    },
     "nixpkgs": {
       "locked": {
         "lastModified": 1795085501,
@@ -18,6 +52,8 @@
     },
     "root": {
       "inputs": {
+        "batteries-src": "batteries-src",
+        "lean4lean-src": "lean4lean-src",
         "nixpkgs": "nixpkgs"
       }
     }

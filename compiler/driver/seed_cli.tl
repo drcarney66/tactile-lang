@@ -211,6 +211,7 @@ fn seed_dispatch_no_certify(args: &Vec<String>, start_idx: usize) -> u8 with All
             extra_file.as_str(),
             entry_path.as_str(),
             sym_name.as_str(),
+            Option::None,
         ) {
             Result::Ok(o) => o,
             Result::Err(msg) => {
@@ -266,6 +267,7 @@ fn seed_dispatch_no_certify(args: &Vec<String>, start_idx: usize) -> u8 with All
             extra_file.as_str(),
             entry_path.as_str(),
             sym_name.as_str(),
+            Option::None,
         ) {
             Result::Ok(o) => o,
             Result::Err(msg) => {
@@ -306,6 +308,7 @@ fn seed_dispatch_no_certify(args: &Vec<String>, start_idx: usize) -> u8 with All
         extra_file.as_str(),
         entry_path.as_str(),
         sym_name.as_str(),
+        Option::None,
     ) {
         Result::Ok(o) => o,
         Result::Err(msg) => {

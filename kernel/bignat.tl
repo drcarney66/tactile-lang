@@ -3,6 +3,9 @@
 //! Canonical little-endian base-`2^32` representation (`0` has `limbs.len() == 0`, no trailing
 //! zero limbs) matching Lean 4 `Nat` semantics (saturating `sub`, `div`/`rem` by `0` -> `(0, a)`),
 //! with O(1)-limb `2^k` shifts/powers, 9-digit decimal chunking, and Knuth Algorithm D division.
+//!
+//! Every operation returns the exact value. `mul`, `div_rem`, `div`, `rem`, `gcd`, `shl` and `pow`
+//! return `None` when the value would not fit in `MAX_NAT_LIMBS`; nothing is ever truncated.
 
 use lang::bool::bool;
 use lang::cmp::Eq;
@@ -19,8 +22,10 @@ use std::alloc::vec::Vec;
 use std::clone::Clone;
 use std::cmp::View;
 
-pub(crate) const MAX_SHIFT_BITS: u64 = 1_048_576u64;
-const MAX_POW_LIMBS: usize = 32_768usize;
+/// Largest numeral in 32-bit limbs: Lean 4.35's default `LEAN_NAT_MAX_SIZE` of 128 MiB.
+pub(crate) const MAX_NAT_LIMBS: usize = 33_554_432usize;
+/// Bit width of `MAX_NAT_LIMBS` limbs.
+pub(crate) const MAX_SHIFT_BITS: u64 = 1_073_741_824u64;
 const DEC_CHUNK_BASE: u32 = 1_000_000_000u32;
 
 /// Canonical arbitrary-precision natural number in base `2^32` (little-endian, no trailing zeros).
@@ -89,7 +94,7 @@ fn mul_add_u32_in_place(limbs: &mut Vec<u32>, mul_v: u32, add_v: u32) with Alloc
     {
         let prod = (limbs[i] as u64) * m + carry;
         let lo = u32::truncate(prod);
-        limbs.update(i, |x| *x = lo);
+        limbs[i] = lo;
         carry = prod >> 32u32;
     }
     if carry != 0u64 { limbs.push(u32::truncate(carry)); }
@@ -108,7 +113,7 @@ fn div_rem_u32_in_place(limbs: &mut Vec<u32>, d: u32) -> u32 {
         let cur = (rem << 32u32) | (limbs[i] as u64);
         let q = u32::truncate(cur / d64);
         rem = cur % d64;
-        limbs.update(i, |x| *x = q);
+        limbs[i] = q;
     }
     trim_limbs(limbs);
     u32::truncate(rem)
@@ -148,7 +153,7 @@ fn push_u32_dec(out: &mut Vec<u8>, val: u32, pad9: bool) with Alloc {
 }
 
 pub(crate) fn shl_limbs(src: &[u32], word_shift: usize, bit_shift: u32, extra_top: bool) -> Vec<u32> with Alloc
-    requires word_shift <= 65_536usize && src.len() <= 1_048_576usize && bit_shift < 32u32
+    requires word_shift <= 33_554_432usize && src.len() <= 33_554_432usize && bit_shift < 32u32
 {
     let len = src.len();
     let mut out: Vec<u32> = Vec::with_capacity(word_shift + len + 1usize);
@@ -237,16 +242,8 @@ impl BigNat {
     {
         let ghost _l = crate::proofs::bignat_sound::limbs_to_nat(self.limbs.view());
         let res = self.limbs.len() == 0usize;
-        assert(res <==> (crate::proofs::bignat_sound::bignat_limbs(*self).len() == 0)) by {
-            assert(crate::proofs::bignat_sound::bignat_limbs(*self).len() == self.limbs.view().len());
-            if self.limbs.view().len() == 0 {
-                assert(crate::proofs::bignat_sound::bignat_limbs(*self).len() == 0);
-                by crush
-            } else {
-                assert(crate::proofs::bignat_sound::bignat_limbs(*self).len() != 0);
-                by crush
-            }
-        };
+        assert(crate::proofs::bignat_sound::bignat_limbs(*self).len() == self.limbs.view().len());
+        assert(res <==> (crate::proofs::bignat_sound::bignat_limbs(*self).len() == 0));
         res
     }
 
@@ -311,13 +308,13 @@ impl BigNat {
 
     pub fn eq_bn(a: &BigNat, b: &BigNat) -> (r: bool)
         ensures r <==> (BigNat::cmp_bn(a, b) == Ordering::Equal)
-    { if BigNat::cmp_bn(a, b) == Ordering::Equal { true } else { false } }
+    { match BigNat::cmp_bn(a, b) { Ordering::Equal => true, _ => false } }
     pub fn le_bn(a: &BigNat, b: &BigNat) -> (r: bool)
         ensures r <==> (BigNat::cmp_bn(a, b) != Ordering::Greater)
-    { if BigNat::cmp_bn(a, b) != Ordering::Greater { true } else { false } }
+    { match BigNat::cmp_bn(a, b) { Ordering::Greater => false, _ => true } }
     pub fn lt_bn(a: &BigNat, b: &BigNat) -> (r: bool)
         ensures r <==> (BigNat::cmp_bn(a, b) == Ordering::Less)
-    { if BigNat::cmp_bn(a, b) == Ordering::Less { true } else { false } }
+    { match BigNat::cmp_bn(a, b) { Ordering::Less => true, _ => false } }
 
     pub fn from_dec_bytes(bs: &[u8]) -> Option<BigNat> with Alloc {
         let n = bs.len();
@@ -331,8 +328,10 @@ impl BigNat {
             let mut chunk: u32 = 0u32;
             let mut mult: u32 = 1u32;
             let mut k: usize = 0usize;
-            while k < 9usize && i < n
-                invariant i <= n && k <= 9usize
+            // Test-at-end: at least one digit is read, so `i` advances and the outer loop ends.
+            let ghost start = i;
+            loop
+                invariant start <= i && i < n && k < 9usize
                 decreases 9usize - k
             {
                 let b = bs[i];
@@ -341,6 +340,7 @@ impl BigNat {
                 mult = mult.wrapping_mul(10u32);
                 i += 1usize;
                 k += 1usize;
+                if k >= 9usize || i >= n { break; }
             }
             mul_add_u32_in_place(&mut limbs, mult, chunk);
         }
@@ -464,11 +464,13 @@ impl BigNat {
         BigNat { limbs: out }
     }
 
-    pub fn mul(a: &BigNat, b: &BigNat) -> BigNat with Alloc {
-        if a.is_zero() || b.is_zero() { return BigNat::zero(); }
+    /// `a * b`, or `None` when the product exceeds `MAX_NAT_LIMBS`.
+    pub fn mul(a: &BigNat, b: &BigNat) -> Option<BigNat> with Alloc {
+        if a.is_zero() || b.is_zero() { return Option::Some(BigNat::zero()); }
         let la = a.limbs.len();
         let lb = b.limbs.len();
-        if la > (usize::MAX / 2usize) || lb > (usize::MAX / 2usize) { return BigNat::zero(); }
+        // A product of `la`- and `lb`-limb numbers has at least `la + lb - 1` limbs.
+        if la > MAX_NAT_LIMBS || lb > MAX_NAT_LIMBS || la + lb > MAX_NAT_LIMBS + 1usize { return Option::None; }
         let mut out: Vec<u32> = Vec::filled(la + lb, 0u32);
         for i in 0usize..la {
             let ai = a.limbs[i] as u64;
@@ -479,21 +481,23 @@ impl BigNat {
             {
                 let prod = ai * (b.limbs[j] as u64) + (out[i + j] as u64) + carry;
                 let lo = u32::truncate(prod);
-                out.update(i + j, |x| *x = lo);
+                out[i + j] = lo;
                 carry = prod >> 32u32;
             }
             let c32 = u32::truncate(carry);
-            out.update(i + lb, |x| *x = c32);
+            out[i + lb] = c32;
         }
         trim_limbs(&mut out);
-        BigNat { limbs: out }
+        if out.len() > MAX_NAT_LIMBS { return Option::None; }
+        Option::Some(BigNat { limbs: out })
     }
 
-    pub fn div_rem(a: &BigNat, b: &BigNat) -> (BigNat, BigNat) with Alloc {
-        if b.is_zero() { return (BigNat::zero(), a.clone()); }
+    /// `(a / b, a % b)` (`b == 0` gives `(0, a)`), or `None` when `a` exceeds `MAX_NAT_LIMBS`.
+    pub fn div_rem(a: &BigNat, b: &BigNat) -> Option<(BigNat, BigNat)> with Alloc {
+        if b.is_zero() { return Option::Some((BigNat::zero(), a.clone())); }
         match BigNat::cmp_bn(a, b) {
-            Ordering::Less => return (BigNat::zero(), a.clone()),
-            Ordering::Equal => return (BigNat::one(), BigNat::zero()),
+            Ordering::Less => return Option::Some((BigNat::zero(), a.clone())),
+            Ordering::Equal => return Option::Some((BigNat::one(), BigNat::zero())),
             Ordering::Greater => {}
         }
         let n = b.limbs.len();
@@ -501,20 +505,21 @@ impl BigNat {
             let mut q = a.limbs.clone();
             let r = div_rem_u32_in_place(&mut q, b.limbs[0usize]);
             let r_bn = if r == 0u32 { BigNat::zero() } else { BigNat::from_u64(r as u64) };
-            return (BigNat { limbs: q }, r_bn);
+            return Option::Some((BigNat { limbs: q }, r_bn));
         }
-        // Knuth Algorithm D (normalized base 2^32 long division).
+        // Knuth Algorithm D (normalized base 2^32 long division). Past the size guard, the `None`
+        // exits are unreachable for canonical operands with `b < a`.
         let alen = a.limbs.len();
-        if n < 2usize || alen > 1_048_576usize || alen < n { return (BigNat::zero(), a.clone()); }
+        if n < 2usize || alen > MAX_NAT_LIMBS || alen < n { return Option::None; }
         let m = alen - n;
         let s = clz32(b.limbs[n - 1usize]);
-        if s >= 32u32 { return (BigNat::zero(), a.clone()); }
+        if s >= 32u32 { return Option::None; }
         let vn = shl_limbs(b.limbs.as_slice(), 0usize, s, false);
         let mut un = shl_limbs(a.limbs.as_slice(), 0usize, s, true);
-        if vn.len() < n || un.len() <= m + n { return (BigNat::zero(), a.clone()); }
+        if vn.len() < n || un.len() <= m + n { return Option::None; }
         let mut q: Vec<u32> = Vec::filled(m + 1usize, 0u32);
         let vn1 = vn[n - 1usize] as u64;
-        if vn1 == 0u64 { return (BigNat::zero(), a.clone()); }
+        if vn1 == 0u64 { return Option::None; }
         let vn2 = vn[n - 2usize] as u64;
         let base: u64 = 1u64 << 32u32;
 
@@ -550,11 +555,11 @@ impl BigNat {
                 let sv = (p & 0xffff_ffffu64) + borrow;
                 if uv >= sv {
                     let d = u32::truncate(uv - sv);
-                    un.update(j + i, |x| *x = d);
+                    un[j + i] = d;
                     borrow = 0u64;
                 } else {
                     let d = u32::truncate(base + uv - sv);
-                    un.update(j + i, |x| *x = d);
+                    un[j + i] = d;
                     borrow = 1u64;
                 }
             }
@@ -564,44 +569,53 @@ impl BigNat {
             if u_top < top_sub {
                 qhat = qhat.wrapping_sub(1u64);
                 let dt = u32::truncate(base.wrapping_add(u_top).wrapping_sub(top_sub));
-                un.update(j + n, |x| *x = dt);
+                un[j + n] = dt;
                 let mut ac: u64 = 0u64;
                 for i in 0usize..n
                     invariant ac <= 1u64
                 {
                     let sum = (un[j + i] as u64) + (vn[i] as u64) + ac;
                     let lo = u32::truncate(sum);
-                    un.update(j + i, |x| *x = lo);
+                    un[j + i] = lo;
                     ac = sum >> 32u32;
                 }
                 let ft = u32::truncate((un[j + n] as u64) + ac);
-                un.update(j + n, |x| *x = ft);
+                un[j + n] = ft;
             } else {
                 let dt = u32::truncate(u_top - top_sub);
-                un.update(j + n, |x| *x = dt);
+                un[j + n] = dt;
             }
             let qj = u32::truncate(qhat);
-            q.update(j, |x| *x = qj);
+            q[j] = qj;
         }
         trim_limbs(&mut q);
         let rem = shr_limbs(un.as_slice(), 0usize, n, s);
-        (BigNat { limbs: q }, BigNat { limbs: rem })
+        Option::Some((BigNat { limbs: q }, BigNat { limbs: rem }))
     }
 
-    pub fn div(a: &BigNat, b: &BigNat) -> BigNat with Alloc { let (q, _) = BigNat::div_rem(a, b); q }
-    pub fn rem(a: &BigNat, b: &BigNat) -> BigNat with Alloc { let (_, r) = BigNat::div_rem(a, b); r }
+    pub fn div(a: &BigNat, b: &BigNat) -> Option<BigNat> with Alloc {
+        match BigNat::div_rem(a, b) { Option::Some((q, _)) => Option::Some(q), Option::None => Option::None }
+    }
+    pub fn rem(a: &BigNat, b: &BigNat) -> Option<BigNat> with Alloc {
+        match BigNat::div_rem(a, b) { Option::Some((_, r)) => Option::Some(r), Option::None => Option::None }
+    }
 
-    pub fn shl(a: &BigNat, shift: &BigNat) -> BigNat with Alloc {
-        if a.is_zero() || a.limbs.len() > 1_048_576usize { return BigNat::zero(); }
-        if shift.is_zero() { return a.clone(); }
+    /// `a << shift`, or `None` when the result exceeds `MAX_NAT_LIMBS`.
+    pub fn shl(a: &BigNat, shift: &BigNat) -> Option<BigNat> with Alloc {
+        if a.is_zero() { return Option::Some(BigNat::zero()); }
+        if shift.is_zero() { return Option::Some(a.clone()); }
+        if a.limbs.len() > MAX_NAT_LIMBS { return Option::None; }
         let s_bits: u64 = match shift.to_u64_opt() {
-            Option::Some(v) => if v > MAX_SHIFT_BITS { MAX_SHIFT_BITS } else { v },
-            Option::None => MAX_SHIFT_BITS,
+            Option::Some(v) => v,
+            Option::None => return Option::None,
         };
-        if s_bits > MAX_SHIFT_BITS { return BigNat::zero(); }
-        let mut out = shl_limbs(a.limbs.as_slice(), (s_bits >> 5u32) as usize, u32::truncate(s_bits) & 31u32, false);
+        if s_bits > MAX_SHIFT_BITS { return Option::None; }
+        let words = (s_bits >> 5u32) as usize;
+        if words > MAX_NAT_LIMBS || words + a.limbs.len() > MAX_NAT_LIMBS { return Option::None; }
+        let mut out = shl_limbs(a.limbs.as_slice(), words, u32::truncate(s_bits) & 31u32, false);
         trim_limbs(&mut out);
-        BigNat { limbs: out }
+        if out.len() > MAX_NAT_LIMBS { return Option::None; }
+        Option::Some(BigNat { limbs: out })
     }
 
     pub fn shr(a: &BigNat, shift: &BigNat) -> (r: BigNat) with Alloc
@@ -635,14 +649,21 @@ impl BigNat {
         }
     }
 
-    pub fn pow(base: &BigNat, exp: &BigNat) -> BigNat with Alloc {
-        if exp.is_zero() { return BigNat::one(); }
-        if base.is_zero() { return BigNat::zero(); }
-        if base.limbs.len() == 1usize && base.limbs[0usize] == 1u32 { return BigNat::one(); }
+    /// `base ^ exp`, or `None` when the result exceeds `MAX_NAT_LIMBS`.
+    pub fn pow(base: &BigNat, exp: &BigNat) -> Option<BigNat> with Alloc {
+        if exp.is_zero() { return Option::Some(BigNat::one()); }
+        if base.is_zero() { return Option::Some(BigNat::zero()); }
+        if base.limbs.len() == 1usize && base.limbs[0usize] == 1u32 { return Option::Some(BigNat::one()); }
         if base.limbs.len() == 1usize && base.limbs[0usize] == 2u32 {
             let one = BigNat::one();
             return BigNat::shl(&one, exp);
         }
+        // The result has more than `(base.bit_len() - 1) * exp` bits.
+        let e: u64 = match exp.to_u64_opt() { Option::Some(v) => v, Option::None => return Option::None };
+        let base_bits = base.bit_len();
+        if base_bits < 2u64 || e > MAX_SHIFT_BITS / (base_bits - 1u64) { return Option::None; }
+        // Square-and-multiply: `acc` and `cur` never exceed the result, so a failed
+        // multiplication means the result itself is over the limit.
         let total_bits = exp.bit_len();
         let mut acc = BigNat::one();
         let mut cur = base.clone();
@@ -652,18 +673,16 @@ impl BigNat {
             decreases total_bits - bit_idx
         {
             let wi = (bit_idx >> 5u32) as usize;
-            if wi >= exp.limbs.len() { break; }
+            if wi >= exp.limbs.len() { return Option::None; }
             if ((exp.limbs[wi] >> u32::truncate(bit_idx & 31u64)) & 1u32) != 0u32 {
-                if acc.limbs.len() > MAX_POW_LIMBS || cur.limbs.len() > MAX_POW_LIMBS - acc.limbs.len() { return acc; }
-                acc = BigNat::mul(&acc, &cur);
+                acc = match BigNat::mul(&acc, &cur) { Option::Some(v) => v, Option::None => return Option::None };
             }
             bit_idx += 1u64;
             if bit_idx < total_bits {
-                if cur.limbs.len() > MAX_POW_LIMBS / 2usize { return acc; }
-                cur = BigNat::mul(&cur, &cur);
+                cur = match BigNat::mul(&cur, &cur) { Option::Some(v) => v, Option::None => return Option::None };
             }
         }
-        acc
+        Option::Some(acc)
     }
 
     pub fn land(a: &BigNat, b: &BigNat) -> BigNat with Alloc {
@@ -701,14 +720,15 @@ impl BigNat {
         BigNat { limbs: out }
     }
 
-    pub fn gcd(a: &BigNat, b: &BigNat) -> BigNat with Alloc + div {
+    /// `gcd a b`, or `None` when an operand exceeds `MAX_NAT_LIMBS`.
+    pub fn gcd(a: &BigNat, b: &BigNat) -> Option<BigNat> with Alloc + div {
         let mut x = a.clone();
         let mut y = b.clone();
         while !y.is_zero() {
-            let r = BigNat::rem(&x, &y);
+            let r = match BigNat::rem(&x, &y) { Option::Some(v) => v, Option::None => return Option::None };
             x = y;
             y = r;
         }
-        x
+        Option::Some(x)
     }
 }

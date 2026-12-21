@@ -63,7 +63,7 @@ pub fn build_generic_core_add() -> (fa: FunArena<CoreDX>) with Alloc
         Inst::Op(add_op, Vec::from([Opnd::Param(0u32), Opnd::Param(1u32)])),
         Vec::from([TyIx::new(0u32)]),
     ));
-    let blk0 = Block::new(
+    let blk0: Block<CoreDX> = Block::new(
         Vec::from([TyIx::new(0u32), TyIx::new(0u32)]),
         body,
         Term::Return(Vec::from([Opnd::Res(0u32)])),
@@ -90,7 +90,7 @@ pub fn build_tampered_mono_core_sub() -> (fb: FunArena<CoreDX>) with Alloc
         Inst::Op(sub_op, Vec::from([Opnd::Param(0u32), Opnd::Param(1u32)])),
         Vec::from([TyIx::new(0u32)]),
     ));
-    let blk0 = Block::new(
+    let blk0: Block<CoreDX> = Block::new(
         Vec::from([TyIx::new(0u32), TyIx::new(0u32)]),
         body,
         Term::Return(Vec::from([Opnd::Res(0u32)])),

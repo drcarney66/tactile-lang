@@ -1,0 +1,9 @@
+[package]
+name = "generic_receiver_assoc_effect"
+version = "0.1.0"
+kind = "bin"
+entry = "main.tl"
+
+[dependencies]
+lang = { path = "../../../lang" }
+std = { path = "../../../std" }

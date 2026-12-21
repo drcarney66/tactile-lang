@@ -100,12 +100,14 @@ u8 * tl_lang_ptr__add__88de02e3(u8 *p0, u64 p1);
 u8 * tl_lang_ptr__add__89f3bc03(u8 *p0, u64 p1);
 u8 * tl_lang_ptr__add__8a488e47(u8 *p0, u64 p1);
 u8 * tl_lang_ptr__add__91987c0c(u8 *p0, u64 p1);
+u8 * tl_lang_ptr__add__9d65e9ba(u8 *p0, u64 p1);
 u8 * tl_lang_ptr__add__a27121e4(u8 *p0, u64 p1);
 u8 * tl_lang_ptr__add__b8844d5a(u8 *p0, u64 p1);
 u8 * tl_lang_ptr__add__b8e36956(u8 *p0, u64 p1);
 u8 * tl_lang_ptr__add__d5653472(u8 *p0, u64 p1);
 u8 * tl_lang_ptr__add__d8516cf1(u8 *p0, u64 p1);
 u8 * tl_lang_ptr__add__dfa46a49(u8 *p0, u64 p1);
+u8 * tl_lang_ptr__add__e3914fc9(u8 *p0, u64 p1);
 u8 * tl_lang_ptr__add__e3aa4c5b(u8 *p0, u64 p1);
 u8 * tl_lang_ptr__add__e89ff5ce(u8 *p0, u64 p1);
 u8 * tl_lang_ptr__add__ef4ed3f9(u8 *p0, u64 p1);
@@ -115,6 +117,7 @@ u8 * tl_lang_ptr__cast__0035124f(u8 *p0);
 u8 * tl_lang_ptr__dangling_mut__005758dc(void);
 u8 * tl_lang_ptr__dangling_mut__023abfb2(void);
 u8 * tl_lang_ptr__dangling_mut__8078388a(void);
+void tl_lang_ptr__prim_load__02bc3037(u8 *__ret, u8 *p0);
 void tl_lang_ptr__prim_load__04bafa94(u8 *__ret, u8 *p0);
 void tl_lang_ptr__prim_load__078af87e(u8 *__ret, u8 *p0);
 void tl_lang_ptr__prim_load__0d49eb88(u8 *__ret, u8 *p0);
@@ -122,9 +125,9 @@ void tl_lang_ptr__prim_load__18e82992(u8 *__ret, u8 *p0);
 void tl_lang_ptr__prim_load__1c459a0b(u8 *__ret, u8 *p0);
 void tl_lang_ptr__prim_load__223dfb2b(u8 *__ret, u8 *p0);
 void tl_lang_ptr__prim_load__2343a884(u8 *__ret, u8 *p0);
-void tl_lang_ptr__prim_load__287de48a(u8 *__ret, u8 *p0);
 void tl_lang_ptr__prim_load__4cb80e23(u8 *__ret, u8 *p0);
 void tl_lang_ptr__prim_load__74ad659a(u8 *__ret, u8 *p0);
+void tl_lang_ptr__prim_load__7c7f039d(u8 *__ret, u8 *p0);
 void tl_lang_ptr__prim_load__80063337(u8 *__ret, u8 *p0);
 void tl_lang_ptr__prim_store__045cc9c1(u8 *p0, const u8 *p1);
 void tl_lang_ptr__prim_store__0c166fb0(u8 *p0, const u8 *p1);
@@ -140,6 +143,7 @@ void tl_lang_ptr__replace__37530254(u8 *__ret, u8 *p0, const u8 *p1);
 void tl_lang_ptr__replace__4d4498c8(u8 *__ret, u8 *p0, const u8 *p1);
 void tl_lang_ptr__replace__da51d6cc(u8 *__ret, u8 *p0, const u8 *p1);
 void tl_lang_ptr__replace__dfa280af(u8 *__ret, u8 *p0, const u8 *p1);
+void tl_lang_ptr__take__028bd506(u8 *__ret, u8 *p0);
 void tl_lang_ptr__take__0432f5de(u8 *__ret, u8 *p0);
 u64 tl_lang_ptr__take__06ac6d8c(u8 *p0);
 void tl_lang_ptr__take__1fff8d3e(u8 *__ret, u8 *p0);
@@ -147,10 +151,10 @@ void tl_lang_ptr__take__2540b2e2(u8 *__ret, u8 *p0);
 u8 tl_lang_ptr__take__32a1ea70(u8 *p0);
 void tl_lang_ptr__take__36cdd564(u8 *__ret, u8 *p0);
 void tl_lang_ptr__take__54260e24(u8 *__ret, u8 *p0);
+void tl_lang_ptr__take__547e96e8(u8 *__ret, u8 *p0);
 void tl_lang_ptr__take__642a16ee(u8 *__ret, u8 *p0);
 void tl_lang_ptr__take__88a4508c(u8 *__ret, u8 *p0);
 void tl_lang_ptr__take__8b807f30(u8 *__ret, u8 *p0);
-void tl_lang_ptr__take__8c2ba146(u8 *__ret, u8 *p0);
 void tl_lang_ptr__take__8d6328ea(u8 *__ret, u8 *p0);
 u32 tl_lang_ptr__take__b0dee6f8(u8 *p0);
 void tl_lang_ptr__take__b0e0a1ce(u8 *__ret, u8 *p0);
@@ -185,6 +189,7 @@ void tl_lang_ptr__write__88da9913(u8 *p0, const u8 *p1);
 void tl_lang_ptr__write__88f71421(u8 *p0, const u8 *p1);
 void tl_lang_ptr__write__8dd446b3(u8 *p0, u8 p1);
 void tl_lang_ptr__write__aa162c25(u8 *p0, const u8 *p1);
+void tl_lang_ptr__write__b5f7959d(u8 *p0, const u8 *p1);
 void tl_lang_ptr__write__d2c733f7(u8 *p0, const u8 *p1);
 void tl_lang_ptr__write__ebfa45e7(u8 *p0, const u8 *p1);
 void tl_lang_ptr__write__f991934b(u8 *p0, const u8 *p1);
@@ -452,7 +457,7 @@ u8 * tl_lang_ptr__add__5799c76f(u8 *p0, u64 p1){
 u8 * tl_lang_ptr__add__5a8a5cc2(u8 *p0, u64 p1){
  u8 *v2=0,*v3=0;
  v2=tl_lang_ptr__cast__0035124f(p0);
- v3=tl_lang_ptr__add__77e8e953(v2,p1);
+ v3=tl_lang_ptr__add__e3914fc9(v2,p1);
  return tl_lang_ptr__cast__0035124f(v3);
 }
 /* <*const compiler::front::parse::ArgAst>::add<compiler::front::parse::ArgAst> */
@@ -517,7 +522,7 @@ u8 * tl_lang_ptr__add__847a6752(u8 *p0, u64 p1){
 }
 /* <*const compiler::front::parse::ImplMember>::add<compiler::front::parse::ImplMember> */
 u8 * tl_lang_ptr__add__855ffce9(u8 *p0, u64 p1){
- return tl_ptr_add(p0, p1 * 544UL);
+ return tl_ptr_add(p0, p1 * 552UL);
 }
 /* <*const compiler::front::parse::Clause>::add<compiler::front::parse::Clause> */
 u8 * tl_lang_ptr__add__88de02e3(u8 *p0, u64 p1){
@@ -525,7 +530,7 @@ u8 * tl_lang_ptr__add__88de02e3(u8 *p0, u64 p1){
 }
 /* <*const compiler::driver::workspace::CratePlanNode>::add<compiler::driver::workspace::CratePlanNode> */
 u8 * tl_lang_ptr__add__89f3bc03(u8 *p0, u64 p1){
- return tl_ptr_add(p0, p1 * 608UL);
+ return tl_ptr_add(p0, p1 * 640UL);
 }
 /* <*const compiler::driver::c_lower::CEmitFn>::add<compiler::driver::c_lower::CEmitFn> */
 u8 * tl_lang_ptr__add__8a488e47(u8 *p0, u64 p1){
@@ -536,6 +541,13 @@ u8 * tl_lang_ptr__add__91987c0c(u8 *p0, u64 p1){
  u8 *v2=0,*v3=0;
  v2=tl_lang_ptr__cast__0035124f(p0);
  v3=tl_lang_ptr__add__17927021(v2,p1);
+ return tl_lang_ptr__cast__0035124f(v3);
+}
+/* <*mut compiler::front::lex::FmtPiece>::add<compiler::front::lex::FmtPiece> */
+u8 * tl_lang_ptr__add__9d65e9ba(u8 *p0, u64 p1){
+ u8 *v2=0,*v3=0;
+ v2=tl_lang_ptr__cast__0035124f(p0);
+ v3=tl_lang_ptr__add__77e8e953(v2,p1);
  return tl_lang_ptr__cast__0035124f(v3);
 }
 /* <*mut compiler::front::parse::Stmt>::add<compiler::front::parse::Stmt> */
@@ -572,11 +584,15 @@ u8 * tl_lang_ptr__add__d8516cf1(u8 *p0, u64 p1){
 }
 /* <*const compiler::driver::a64_mono::MonoExtraFile>::add<compiler::driver::a64_mono::MonoExtraFile> */
 u8 * tl_lang_ptr__add__dfa46a49(u8 *p0, u64 p1){
- return tl_ptr_add(p0, p1 * 384UL);
+ return tl_ptr_add(p0, p1 * 432UL);
+}
+/* <*const compiler::driver::workspace::LoadedFile>::add<compiler::driver::workspace::LoadedFile> */
+u8 * tl_lang_ptr__add__e3914fc9(u8 *p0, u64 p1){
+ return tl_ptr_add(p0, p1 * 248UL);
 }
 /* <*const compiler::driver::workspace::LoadedCrate>::add<compiler::driver::workspace::LoadedCrate> */
 u8 * tl_lang_ptr__add__e3aa4c5b(u8 *p0, u64 p1){
- return tl_ptr_add(p0, p1 * 968UL);
+ return tl_ptr_add(p0, p1 * 1016UL);
 }
 /* <*mut compiler::front::parse::EffectMember>::add<compiler::front::parse::EffectMember> */
 u8 * tl_lang_ptr__add__e89ff5ce(u8 *p0, u64 p1){
@@ -613,6 +629,10 @@ u8 * tl_lang_ptr__dangling_mut__023abfb2(void){
 u8 * tl_lang_ptr__dangling_mut__8078388a(void){
  return (u8 *)(tl_usize)1UL;
 }
+/* lang::ptr::prim_load<compiler::front::parse::Item> */
+void tl_lang_ptr__prim_load__02bc3037(u8 *__ret, u8 *p0){
+ tl_memcpy(__ret, p0, 552u);
+}
 /* lang::ptr::prim_load<compiler::driver::a64_lower::FailFrameEntry> */
 void tl_lang_ptr__prim_load__04bafa94(u8 *__ret, u8 *p0){
  tl_memcpy(__ret, p0, 40u);
@@ -627,11 +647,11 @@ void tl_lang_ptr__prim_load__0d49eb88(u8 *__ret, u8 *p0){
 }
 /* lang::ptr::prim_load<compiler::driver::c_lower::CLoop> */
 void tl_lang_ptr__prim_load__18e82992(u8 *__ret, u8 *p0){
- tl_memcpy(__ret, p0, 72u);
+ tl_memcpy(__ret, p0, 80u);
 }
 /* lang::ptr::prim_load<compiler::driver::workspace::CratePlanNode> */
 void tl_lang_ptr__prim_load__1c459a0b(u8 *__ret, u8 *p0){
- tl_memcpy(__ret, p0, 608u);
+ tl_memcpy(__ret, p0, 640u);
 }
 /* lang::ptr::prim_load<compiler::driver::a64_lower::LoopEntry> */
 void tl_lang_ptr__prim_load__223dfb2b(u8 *__ret, u8 *p0){
@@ -641,10 +661,6 @@ void tl_lang_ptr__prim_load__223dfb2b(u8 *__ret, u8 *p0){
 void tl_lang_ptr__prim_load__2343a884(u8 *__ret, u8 *p0){
  tl_memcpy(__ret, p0, 56u);
 }
-/* lang::ptr::prim_load<std::alloc::hashmap::Bucket<std::alloc::string::String, (std::alloc::string::String, std::alloc::string::String)>> */
-void tl_lang_ptr__prim_load__287de48a(u8 *__ret, u8 *p0){
- tl_memcpy(__ret, p0, 80u);
-}
 /* lang::ptr::prim_load<machine::a64::emit::EmittedFun> */
 void tl_lang_ptr__prim_load__4cb80e23(u8 *__ret, u8 *p0){
  tl_memcpy(__ret, p0, 288u);
@@ -652,6 +668,10 @@ void tl_lang_ptr__prim_load__4cb80e23(u8 *__ret, u8 *p0){
 /* lang::ptr::prim_load<compiler::driver::a64_lower::LocalEntry> */
 void tl_lang_ptr__prim_load__74ad659a(u8 *__ret, u8 *p0){
  tl_memcpy(__ret, p0, 48u);
+}
+/* lang::ptr::prim_load<compiler::driver::c_lower::CLocal> */
+void tl_lang_ptr__prim_load__7c7f039d(u8 *__ret, u8 *p0){
+ tl_memcpy(__ret, p0, 72u);
 }
 /* lang::ptr::prim_load<std::alloc::hashmap::Bucket<u32, u32>> */
 void tl_lang_ptr__prim_load__80063337(u8 *__ret, u8 *p0){
@@ -727,7 +747,7 @@ void tl_lang_ptr__replace__37530254(u8 *__ret, u8 *p0, const u8 *p1){
  u64 v1[10],v2[10],v4[10];
  tl_memcpy(v1,p1,80u);
  v3=tl_lang_ptr__cast__0035124f(p0);
- tl_lang_ptr__prim_load__287de48a((u8*)v4,v3);
+ tl_lang_ptr__prim_load__18e82992((u8*)v4,v3);
  tl_memmove((u8*)v2,(u8*)v4,80u);
  tl_lang_ptr__prim_store__e1f0b7ef(p0,(u8*)v1);
  tl_memcpy(__ret,(u8*)v2,80u);
@@ -769,13 +789,22 @@ void tl_lang_ptr__replace__dfa280af(u8 *__ret, u8 *p0, const u8 *p1){
  tl_memcpy(__ret,(u8*)v2,12u);
  return;
 }
+/* <*mut compiler::front::parse::Item>::take<compiler::front::parse::Item> */
+void tl_lang_ptr__take__028bd506(u8 *__ret, u8 *p0){
+ u8 *v1=0;
+ u64 v2[69];
+ v1=tl_lang_ptr__cast__0035124f(p0);
+ tl_lang_ptr__prim_load__02bc3037((u8*)v2,v1);
+ tl_memcpy(__ret,(u8*)v2,552u);
+ return;
+}
 /* <*mut compiler::driver::workspace::CratePlanNode>::take<compiler::driver::workspace::CratePlanNode> */
 void tl_lang_ptr__take__0432f5de(u8 *__ret, u8 *p0){
  u8 *v1=0;
- u64 v2[76];
+ u64 v2[80];
  v1=tl_lang_ptr__cast__0035124f(p0);
  tl_lang_ptr__prim_load__1c459a0b((u8*)v2,v1);
- tl_memcpy(__ret,(u8*)v2,608u);
+ tl_memcpy(__ret,(u8*)v2,640u);
  return;
 }
 /* <*mut usize>::take<usize> */
@@ -813,7 +842,7 @@ void tl_lang_ptr__take__36cdd564(u8 *__ret, u8 *p0){
  u8 *v1=0;
  u64 v2[9];
  v1=tl_lang_ptr__cast__0035124f(p0);
- tl_lang_ptr__prim_load__18e82992((u8*)v2,v1);
+ tl_lang_ptr__prim_load__7c7f039d((u8*)v2,v1);
  tl_memcpy(__ret,(u8*)v2,72u);
  return;
 }
@@ -824,6 +853,15 @@ void tl_lang_ptr__take__54260e24(u8 *__ret, u8 *p0){
  v1=tl_lang_ptr__cast__0035124f(p0);
  tl_lang_ptr__prim_load__2343a884((u8*)v2,v1);
  tl_memcpy(__ret,(u8*)v2,56u);
+ return;
+}
+/* <*mut compiler::driver::c_lower::CLoop>::take<compiler::driver::c_lower::CLoop> */
+void tl_lang_ptr__take__547e96e8(u8 *__ret, u8 *p0){
+ u8 *v1=0;
+ u64 v2[10];
+ v1=tl_lang_ptr__cast__0035124f(p0);
+ tl_lang_ptr__prim_load__18e82992((u8*)v2,v1);
+ tl_memcpy(__ret,(u8*)v2,80u);
  return;
 }
 /* <*mut compiler::driver::a64_lower::LocalEntry>::take<compiler::driver::a64_lower::LocalEntry> */
@@ -851,15 +889,6 @@ void tl_lang_ptr__take__8b807f30(u8 *__ret, u8 *p0){
  v1=tl_lang_ptr__cast__0035124f(p0);
  tl_lang_ptr__prim_load__80063337((u8*)v2,v1);
  tl_memcpy(__ret,(u8*)v2,12u);
- return;
-}
-/* <*mut std::alloc::hashmap::Bucket<std::alloc::string::String, (std::alloc::string::String, std::alloc::string::String)>>::take<std::alloc::hashmap::Bucket<std::alloc::string::String, (std::alloc::string::String, std::alloc::string::String)>> */
-void tl_lang_ptr__take__8c2ba146(u8 *__ret, u8 *p0){
- u8 *v1=0;
- u64 v2[10];
- v1=tl_lang_ptr__cast__0035124f(p0);
- tl_lang_ptr__prim_load__287de48a((u8*)v2,v1);
- tl_memcpy(__ret,(u8*)v2,80u);
  return;
 }
 /* <*mut (u32, u32, usize)>::take<(u32, u32, usize)> */
@@ -937,7 +966,7 @@ void tl_lang_ptr__write__224e0241(u8 *p0, u64 p1){
 }
 /* <*mut compiler::front::parse::TraitMember>::write<compiler::front::parse::TraitMember> */
 void tl_lang_ptr__write__2d1aa441(u8 *p0, const u8 *p1){
- tl_memmove(p0, p1, 544u);
+ tl_memmove(p0, p1, 552u);
 }
 /* <*mut compiler::driver::a64_mono::MonoFile>::write<compiler::driver::a64_mono::MonoFile> */
 void tl_lang_ptr__write__3671e7e7(u8 *p0, const u8 *p1){
@@ -961,7 +990,7 @@ void tl_lang_ptr__write__415da6a1(u8 *p0, const u8 *p1){
 }
 /* <*mut compiler::driver::workspace::LoadedCrate>::write<compiler::driver::workspace::LoadedCrate> */
 void tl_lang_ptr__write__444dfd93(u8 *p0, const u8 *p1){
- tl_memmove(p0, p1, 968u);
+ tl_memmove(p0, p1, 1016u);
 }
 /* <*mut compiler::driver::a64_mono::MonoFnInst>::write<compiler::driver::a64_mono::MonoFnInst> */
 void tl_lang_ptr__write__4870120b(u8 *p0, const u8 *p1){
@@ -1013,7 +1042,11 @@ void tl_lang_ptr__write__8dd446b3(u8 *p0, u8 p1){
 }
 /* <*mut compiler::driver::a64_mono::MonoExtraFile>::write<compiler::driver::a64_mono::MonoExtraFile> */
 void tl_lang_ptr__write__aa162c25(u8 *p0, const u8 *p1){
- tl_memmove(p0, p1, 384u);
+ tl_memmove(p0, p1, 432u);
+}
+/* <*mut compiler::driver::workspace::LoadedFile>::write<compiler::driver::workspace::LoadedFile> */
+void tl_lang_ptr__write__b5f7959d(u8 *p0, const u8 *p1){
+ tl_memmove(p0, p1, 248u);
 }
 /* <*mut compiler::front::parse::ArgAst>::write<compiler::front::parse::ArgAst> */
 void tl_lang_ptr__write__d2c733f7(u8 *p0, const u8 *p1){
@@ -1029,5 +1062,5 @@ void tl_lang_ptr__write__f991934b(u8 *p0, const u8 *p1){
 }
 /* <*mut compiler::driver::workspace::CratePlanNode>::write<compiler::driver::workspace::CratePlanNode> */
 void tl_lang_ptr__write__fdd9e7b3(u8 *p0, const u8 *p1){
- tl_memmove(p0, p1, 608u);
+ tl_memmove(p0, p1, 640u);
 }

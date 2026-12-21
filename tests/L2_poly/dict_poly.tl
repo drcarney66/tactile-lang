@@ -94,7 +94,14 @@ impl Iterator for TrackedRange {
         seq_range_u64(self.cur, self.end)
     }
 
-    fn next(&mut self) -> (r: Option<u64>) {
+    fn next(&mut self) -> (r: Option<u64>)
+        ensures match r {
+            Option::Some(x) => old(self).remaining().len() > 0 && x == old(self).remaining()[0]
+                && self.seen() == old(self).seen().push(x) && self.remaining() == old(self).remaining()[1..],
+            Option::None => old(self).remaining().len() == 0 && self.seen() == old(self).seen()
+                && self.remaining() == Seq::empty(),
+        }
+    {
         if self.cur == self.end {
             Option::None
         } else {

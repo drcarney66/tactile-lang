@@ -1,0 +1,10 @@
+[package]
+name = "dep_row_unbound_head_rejected"
+version = "0.1.0"
+kind = "bin"
+entry = "main.tl"
+
+[dependencies]
+dep = { path = "dep" }
+lang = { path = "../../../lang" }
+std = { path = "../../../std" }

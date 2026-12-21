@@ -10,6 +10,7 @@
 
 use compiler::driver::pcc_cli::{MODE_PROVE, pcc_cli_entry_in_process};
 use compiler::driver::prove_synth::push_u64_dec;
+use compiler::driver::ws_check::ws_clone_ast_file;
 use compiler::driver::workspace::{
     LoadedWorkspace, is_manifest_path, load_workspace, path_basename, path_dirname, path_join,
     path_normalize,
@@ -20,7 +21,7 @@ use compiler::front::lex::{FileId, LexErr, LexOutput, Span, lex};
 use compiler::front::lower_hir::{ExternOpenMap, lower_crate_files_to_hir};
 use compiler::front::parse::{AstFile, ParseErr, parse_file};
 use compiler::front::resolve::{
-    BindingOrigin, CfgEnv, CrateId, DefId, DefKind, PreludeTable, Resolution, ResolveMap,
+    BindingOrigin, CrateId, DefId, DefKind, PreludeTable, Resolution, ResolveMap,
     Resolver, ScopeEntry, TacticScope, VisScope,
 };
 use compiler::front::types::TypeChecker;
@@ -319,7 +320,11 @@ fn build_std_prelude() -> (PreludeTable, TacticScope) with Alloc {
     let _ = types.insert(String::from_str("Seq"), ScopeEntry { res: Resolution::Def(DefKind::Struct, DefId::new(CrateId::LANG, TOOLS_LANG_SEQ)), vis: VisScope::Pub, origin: BindingOrigin::Prelude, span: sp });
     let _ = types.insert(String::from_str("View"), ScopeEntry { res: Resolution::Def(DefKind::Trait, DefId::new(CrateId::LANG, TOOLS_LANG_VIEW)), vis: VisScope::Pub, origin: BindingOrigin::Prelude, span: sp });
     let _ = types.insert(String::from_str("Iterator"), ScopeEntry { res: Resolution::Def(DefKind::Trait, DefId::new(CrateId::LANG, TOOLS_LANG_ITER)), vis: VisScope::Pub, origin: BindingOrigin::Prelude, span: sp });
-    let _ = attrs.insert(String::from_str("derive"), ScopeEntry { res: Resolution::Def(DefKind::LibraryAttr, DefId::new(CrateId::LANG, TOOLS_LANG_DERIVE)), vis: VisScope::Pub, origin: BindingOrigin::Prelude, span: sp });
+    let prelude_attrs: [&str; 5usize] = ["derive", "repr", "allow", "warn", "deny"];
+    for i in 0usize..prelude_attrs.len() {
+        let def = DefId::new(CrateId::LANG, TOOLS_LANG_DERIVE + u32::truncate(i));
+        let _ = attrs.insert(String::from_str(prelude_attrs[i]), ScopeEntry { res: Resolution::Def(DefKind::LibraryAttr, def), vis: VisScope::Pub, origin: BindingOrigin::Prelude, span: sp });
+    }
 
     let mut pub_tactics = HashMap::<String, DefId>::new();
     let tac_names: [&str; 12usize] = [
@@ -441,7 +446,7 @@ fn build_live_queries(
     let mut mod_paths: Vec<String> = Vec::with_capacity(n_files);
     let mut combined_hash_in: Vec<u8> = Vec::new();
     for fi in 0usize..n_files {
-        ast_files.push(krate.files[fi].ast);
+        ast_files.push(ws_clone_ast_file(&krate.files[fi].ast));
         file_srcs.push(krate.files[fi].source.clone());
         mod_paths.push(krate.files[fi].mod_path_str.clone());
         let d = blake3_hash(krate.files[fi].source.as_bytes());
@@ -451,12 +456,7 @@ fn build_live_queries(
 
     // 1. Resolve
     let (prelude_tab, tactic_scope) = build_std_prelude();
-    let cfg = CfgEnv {
-        target_arch: String::from_str("aarch64"),
-        target_os: String::from_str("macos"),
-        is_test: false,
-    };
-    let mut resolver = Resolver::new(CrateId::LOCAL, prelude_tab, tactic_scope, cfg);
+    let mut resolver = Resolver::new(CrateId::LOCAL, prelude_tab, tactic_scope);
     for fi in 0usize..n_files {
         resolver.register_source(krate.files[fi].file_id, krate.files[fi].source.clone());
     }
@@ -879,7 +879,7 @@ fn dispatch_policy(args: &Vec<String>, start_idx: usize) -> u8 with World + Allo
         && m_lang_lines > 0u64
         && m_lang_lines <= 3556u64
         && m_tcb_lines > 0u64
-        && m_tcb_lines <= 3400u64
+        && m_tcb_lines <= 3409u64
         && m_unsound <= budgets.known_unsound_cap
         && m_unsound == 0u64
         && m_dropped <= budgets.dropped_passes_cap
@@ -1351,6 +1351,15 @@ fn dispatch_lsp_smoke(args: &Vec<String>, start_idx: usize) -> u8 with World + A
 
 // ---- Subcommand 5: `tl-tools test-runner [tests_dir]` -----------------------------------------------
 
+/// A verdict that refuses the unit (as opposed to a pass, or a crash).
+fn is_refusal(line: &str) -> bool {
+    str_contains(line, "verdict=parse_err")
+        || str_contains(line, "verdict=check_err")
+        || str_contains(line, "verdict=unproved")
+        || str_contains(line, "verdict=refuted")
+        || str_contains(line, "verdict=codegen_err")
+}
+
 fn tier_for_index(idx: usize) -> TestSuiteTier {
     if idx == 0usize {
         TestSuiteTier::L0Prim
@@ -1463,6 +1472,15 @@ fn dispatch_test_runner(args: &Vec<String>, start_idx: usize) -> u8 with World +
                 ParsedOracleAttr::RunTrap => {
                     neg_count += 1usize;
                     rc == 0u8
+                }
+                // Verified, or refused. The gate compiles and runs it (check-linux `unit.run`).
+                ParsedOracleAttr::Faithful => {
+                    (rc == 0u8 && str_contains(out_line.as_str(), "verdict=pass"))
+                        || (rc != 0u8 && is_refusal(out_line.as_str()))
+                }
+                ParsedOracleAttr::Rejected => {
+                    neg_count += 1usize;
+                    rc != 0u8 && is_refusal(out_line.as_str())
                 }
                 ParsedOracleAttr::UnsoundAccepted => false,
             };

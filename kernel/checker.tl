@@ -6,8 +6,8 @@
 
 use crate::expr::{
     AxiomVal, ConstantInfo, DefSafety, DefnVal, NAME_ANON, NameArena, OpaqueVal, ParsedDecl,
-    ParsedStream, QuotKind, QuotVal, ThmVal, constant_def_hash, parse_ndjson_stream,
-    verify_pin_hash_if_well_known,
+    ExprNode, ParsedStream, QuotKind, QuotVal, ThmVal, constant_closure_hash, constant_def_hash,
+    parse_ndjson_stream, verify_pin_hash_if_well_known,
 };
 use crate::inductive::{check_and_add_inductive_block, derive_quot_val, quot_val_matches};
 use crate::tc::KernelEnv;
@@ -24,8 +24,9 @@ use std::alloc::string::String;
 use std::alloc::vec::Vec;
 use std::clone::Clone;
 use std::str::from_utf8;
+use tcb::checker::precheck::sha256_bytes;
 use tcb::spec::prims::{
-    KernelName, NameSeg, WELL_KNOWN_COUNT, WellKnown, digest256_eq, well_known_at,
+    Digest256, KernelName, NameSeg, WELL_KNOWN_COUNT, WellKnown, d256, digest256_eq, well_known_at,
     well_known_entry,
 };
 
@@ -162,14 +163,111 @@ fn check_value_has_type(env: &mut KernelEnv, label: &str, nid: u32, val: u32, ty
     }
 }
 
-fn verify_pin_after_insert(env: &KernelEnv, label: &str, nid: u32) -> Result<(), String> with Alloc + div {
-    match env.decls.get(&nid) {
-        Option::Some(ci) => match verify_pin_hash_if_well_known(&env.names, &env.lvls, &env.exprs, ci) {
-            Result::Ok(()) => Result::Ok(()),
-            Result::Err(e) => Result::Err(err_prefix(label, e.as_str())),
-        },
-        Option::None => Result::Err(err_name(label, "missing constant `", &env.names, nid, "`")),
+// ---- Pinned Dependency Closures ---------------------------------------------------------------------
+
+/// The kernel trusts the accelerated `Nat` operations and `propext` by name. A definition hash covers
+/// a constant's own type and value and only names the rest, so for these everything they depend on
+/// is pinned too: a changed helper would make unfolding disagree with the literal arithmetic, and a
+/// weaker `Iff` would let `propext` prove `False`. The digests are those of the pinned base.
+fn pinned_closure(env: &KernelEnv, nid: u32) -> Option<Digest256> {
+    if nid == env.wk.nat_add { return Option::Some(d256(0x9a186c2582e9806du64, 0x7354ac0acfcf8066u64, 0x513bcf6b3a44ac39u64, 0xec02c7f32a873ca9u64)); }
+    if nid == env.wk.nat_sub { return Option::Some(d256(0xc4cf5f64da9e3e02u64, 0x206f70286d656670u64, 0x98bf72cc96790d40u64, 0xf5b60d35b4e28564u64)); }
+    if nid == env.wk.nat_mul { return Option::Some(d256(0xb1cc74c8c6becf8bu64, 0x35656bd8750387a5u64, 0xf062b5f74d5bc31au64, 0xaaa1b785665e4c84u64)); }
+    if nid == env.wk.nat_div { return Option::Some(d256(0x5a49b224e7a42bfdu64, 0xc179160ef25e0638u64, 0x8459b0ca57f4c074u64, 0xa93cbb12aa47f113u64)); }
+    if nid == env.wk.nat_mod { return Option::Some(d256(0x5fa83653c5071ef1u64, 0x9ba15e3420e3bc97u64, 0x0471f873e37c9797u64, 0x8bdecbc1bb5a3b95u64)); }
+    if nid == env.wk.nat_pow { return Option::Some(d256(0x023a688c1ea8037du64, 0xf98270dbead26907u64, 0xb8a20fe2e500d36cu64, 0x38cd3af4e874bc19u64)); }
+    if nid == env.wk.nat_gcd { return Option::Some(d256(0x510967b519e8b0e1u64, 0x440e8419e8a7bf84u64, 0x120a7ad3a1ed6ce8u64, 0xc5c5aab0dba46f8cu64)); }
+    if nid == env.wk.nat_beq { return Option::Some(d256(0x6e4f04d0ac2a36ecu64, 0x030b8361be2eb80du64, 0x93b104f4b5c3758fu64, 0xe9cb9cfeb34f6052u64)); }
+    if nid == env.wk.nat_ble { return Option::Some(d256(0x986f3f23fb5f7e76u64, 0xfe359bb7935f8c04u64, 0xd2258b377e091c97u64, 0x29001563740fd960u64)); }
+    if nid == env.wk.nat_land { return Option::Some(d256(0x38d1c6497e12588bu64, 0xf335f895eeb91a40u64, 0xbbb4598037e1dfbfu64, 0xc6f7aa321352ed31u64)); }
+    if nid == env.wk.nat_lor { return Option::Some(d256(0x098a9591559717cfu64, 0x40e46612b8268766u64, 0x8d10a8bc513bf5b7u64, 0x191dc8daa40884afu64)); }
+    if nid == env.wk.nat_xor { return Option::Some(d256(0x3f5c68e23eb9c933u64, 0x667294b1a2de79fcu64, 0xf48b2b9746cdff94u64, 0xc5921cf8186ec6adu64)); }
+    if nid == env.wk.nat_shl { return Option::Some(d256(0x367ce8e38514a612u64, 0x3480ef497ee3e847u64, 0xdc8b61b241c80bb0u64, 0x523d9b63db0e4a89u64)); }
+    if nid == env.wk.nat_shr { return Option::Some(d256(0x33daa93e1ccc1441u64, 0x095ee949f4d573d4u64, 0x015226072cdd7704u64, 0x67315f45b6563c2du64)); }
+    if nid == env.wk.propext { return Option::Some(d256(0x32d020179e355887u64, 0x23189c1b77bf1353u64, 0xa2ed6e6a5fb7bc1du64, 0xd778d03123122172u64)); }
+    Option::None
+}
+
+/// Pushes the constants `root` names, a literal standing for the constants it expands to.
+fn push_named_constants(env: &KernelEnv, root: u32, seen: &mut HashMap<u32, bool>, out: &mut Vec<u32>) with Alloc + div {
+    let mut stack: Vec<u32> = Vec::new();
+    stack.push(root);
+    loop {
+        let cur = match stack.pop() { Option::Some(v) => v, Option::None => return };
+        if seen.contains_key(&cur) || (cur as usize) >= env.exprs.nodes.len() { continue; }
+        let _ = seen.insert(cur, true);
+        match &env.exprs.nodes[cur as usize] {
+            ExprNode::Const(n, _) => out.push(*n),
+            ExprNode::App(f, a) => { stack.push(*a); stack.push(*f); }
+            ExprNode::Lam(_, ty, b, _) | ExprNode::ForallE(_, ty, b, _) => { stack.push(*b); stack.push(*ty); }
+            ExprNode::LetE(_, ty, v, b, _) => { stack.push(*b); stack.push(*v); stack.push(*ty); }
+            ExprNode::MData(inner) => stack.push(*inner),
+            ExprNode::Proj(tn, _, s) => { out.push(*tn); stack.push(*s); }
+            ExprNode::LitNat(_) => out.push(env.wk.nat),
+            ExprNode::LitStr(_) => { out.push(env.wk.string_of_list); out.push(env.wk.char_of_nat); }
+            _ => {}
+        }
     }
+}
+
+/// SHA-256 over the definition hashes of `root` and of everything it depends on, in the order a
+/// depth-first walk of their types and definitions meets them.
+fn dependency_closure_digest(env: &mut KernelEnv, label: &str, root: u32) -> Result<Digest256, String> with Alloc + div {
+    let (mut done, mut seen): (HashMap<u32, bool>, HashMap<u32, bool>) = (HashMap::new(), HashMap::new());
+    let (mut todo, mut buf): (Vec<u32>, Vec<u8>) = (Vec::new(), Vec::new());
+    todo.push(root);
+    loop {
+        let n = match todo.pop() { Option::Some(v) => v, Option::None => break };
+        if done.contains_key(&n) { continue; }
+        let _ = done.insert(n, true);
+        let ci = match env.decls.get(&n) {
+            Option::Some(c) => c,
+            Option::None => return Result::Err(err_name(label, "missing constant `", &env.names, n, "` in a pinned closure")),
+        };
+        let memo = match env.closure_hashes.get(&n) { Option::Some(h) => Option::Some(d256(h.w0, h.w1, h.w2, h.w3)), Option::None => Option::None };
+        let h = match memo {
+            Option::Some(h) => h,
+            Option::None => {
+                let h = constant_closure_hash(&env.names, &env.lvls, &env.exprs, ci);
+                if env.base_names.contains_key(&n) { let _ = env.closure_hashes.insert(n, d256(h.w0, h.w1, h.w2, h.w3)); }
+                h
+            }
+        };
+        let words: [u64; 4] = [h.w0, h.w1, h.w2, h.w3];
+        for i in 0usize..4usize {
+            let w = words[i];
+            for k in 0u32..8u32 { buf.push(u8::truncate(w >> (k * 8u32))); }
+        }
+        push_named_constants(env, ci.ty(), &mut seen, &mut todo);
+        match ci {
+            ConstantInfo::Defn(v) => push_named_constants(env, v.value, &mut seen, &mut todo),
+            ConstantInfo::Opaque(v) => push_named_constants(env, v.value, &mut seen, &mut todo),
+            ConstantInfo::Induct(v) => {
+                for i in 0usize..v.all.len() { todo.push(v.all[i]); }
+                for i in 0usize..v.ctors.len() { todo.push(v.ctors[i]); }
+            }
+            ConstantInfo::Ctor(v) => todo.push(v.induct),
+            ConstantInfo::Rec(v) => { for i in 0usize..v.all.len() { todo.push(v.all[i]); } }
+            _ => {}
+        }
+    }
+    Result::Ok(sha256_bytes(buf.as_slice()))
+}
+
+fn verify_pin_after_insert(env: &mut KernelEnv, label: &str, nid: u32) -> Result<(), String> with Alloc + div {
+    match env.decls.get(&nid) {
+        Option::Some(ci) => if let Result::Err(e) = verify_pin_hash_if_well_known(&env.names, &env.lvls, &env.exprs, ci) {
+            return Result::Err(err_prefix(label, e.as_str()));
+        },
+        Option::None => return Result::Err(err_name(label, "missing constant `", &env.names, nid, "`")),
+    }
+    if let Option::Some(want) = pinned_closure(env, nid) {
+        let got = dependency_closure_digest(env, label, nid)?;
+        if !digest256_eq(&got, &want) {
+            return Result::Err(err_name(label, "pinned dependency closure mismatch for `", &env.names, nid, "`"));
+        }
+    }
+    Result::Ok(())
 }
 
 fn intern_kernel_name(names: &mut NameArena, kn: &KernelName) -> u32 with Alloc {
@@ -536,6 +634,7 @@ pub fn verify_transitive_axioms(env: &KernelEnv, unit_only: bool) -> Result<(), 
 /// Parses and verifies a base NDJSON stream into a reusable in-memory `KernelEnv`.
 pub fn kernel_load_base(base_bytes: &[u8], require_full_pins: bool) -> Result<(KernelEnv, KernelCheckReport), String> with Alloc + div {
     let mut env = KernelEnv::new();
+    env.exprs.enable_sharing();
     let ps = parse_ndjson_stream(base_bytes, &mut env.names, &mut env.lvls, &mut env.exprs)?;
     replay_parsed_stream(&mut env, "base", true, require_full_pins, &ps)?;
     verify_transitive_axioms(&env, false)?;
@@ -570,6 +669,7 @@ pub fn kernel_check_unit_on_env(env: &mut KernelEnv, unit_bytes: &[u8]) -> Resul
 /// Checks a standalone closed-stream NDJSON file (`is_base = true, require_full_pins = false`).
 pub fn kernel_check_closed_stream(bytes: &[u8]) -> Result<KernelCheckReport, String> with Alloc + div {
     let mut env = KernelEnv::new();
+    env.exprs.enable_sharing();
     let ps = parse_ndjson_stream(bytes, &mut env.names, &mut env.lvls, &mut env.exprs)?;
     replay_parsed_stream(&mut env, "closed-stream", true, false, &ps)?;
     verify_transitive_axioms(&env, false)?;

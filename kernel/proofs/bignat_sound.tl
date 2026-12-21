@@ -7,7 +7,7 @@
 //!
 //! 100% ghost-only: zero executable items and zero upward crate dependencies.
 
-use crate::bignat::{BigNat, MAX_SHIFT_BITS, trim_limbs_len};
+use crate::bignat::{BigNat, trim_limbs_len};
 use lang::ghost_num::{Nat, Prop};
 use lang::int::{u32, u64};
 use lang::option::Option;
@@ -192,7 +192,7 @@ pub open(pub) ghost fn limbs_sub_borrow_one(a: Seq<Nat>, borrow: Nat) -> Seq<Nat
             let d: Nat = ha - borrow;
             Seq::cons(d, limbs_sub_borrow_one(ta, 0))
         } else {
-            let d: Nat = (BIGNAT_RADIX + ha) - borrow;
+            let d: Nat = (BIGNAT_RADIX + ha).saturating_sub(borrow);
             Seq::cons(d, limbs_sub_borrow_one(ta, 1))
         }
     }
@@ -214,16 +214,17 @@ pub open(pub) ghost fn limbs_sub_borrow(a: Seq<Nat>, b: Seq<Nat>, borrow: Nat) -
                 let d: Nat = ha - (hb + borrow);
                 Seq::cons(d, limbs_sub_borrow(ta, tb, 0))
             } else {
-                let d: Nat = (BIGNAT_RADIX + ha) - (hb + borrow);
+                let d: Nat = (BIGNAT_RADIX + ha).saturating_sub(hb + borrow);
                 Seq::cons(d, limbs_sub_borrow(ta, tb, 1))
             }
         }
     }
 }
 
-/// Canonical base-`2^32` subtraction (mirrors `BigNat::sub`).
+/// Canonical base-`2^32` truncated subtraction (mirrors `BigNat::sub`: zero unless `a` exceeds `b`).
 pub open(pub) ghost fn limbs_sub(a: Seq<Nat>, b: Seq<Nat>) -> Seq<Nat> {
-    trim_limbs_spec(limbs_sub_borrow(a, b, 0))
+    if limbs_denote(a) <= limbs_denote(b) { Seq::empty() }
+    else { trim_limbs_spec(limbs_sub_borrow(a, b, 0)) }
 }
 
 /// Single-limb multiplication with incoming carry `< BIGNAT_RADIX` (mirrors inner loop of `BigNat::mul`).
@@ -297,7 +298,7 @@ pub open(pub) ghost fn limbs_shr_bits(a: Seq<Nat>, bits: Nat) -> Seq<Nat> decrea
             let r0: Nat = rest.index_at(0);
             let r0_q: Nat = r0 / d;
             let r0_rem: Nat = r0 - d * r0_q;
-            let out_lo: Nat = lo_part + r0_rem * pow2(32 - bits);
+            let out_lo: Nat = lo_part + r0_rem * pow2((32 as Nat).saturating_sub(bits));
             Seq::cons(out_lo, limbs_shr_bits(rest, bits))
         }
     }
@@ -561,7 +562,7 @@ pub law bignat_zero_sound()
     ensures bignat_denote(BigNat::zero()) == 0 && bignat_wf(bignat_limbs(BigNat::zero()))
 {
     limbs_denote_empty();
-    by crush([BigNat::zero, bignat_limbs, limbs_to_nat, bignat_denote, bignat_wf, limbs_bounded, limbs_no_trailing_zero])
+    by crush([BigNat::zero::body, bignat_limbs, limbs_to_nat, bignat_denote, bignat_wf, limbs_bounded, limbs_no_trailing_zero])
 }
 
 /// `a.is_zero()` decides `bignat_denote(a) == 0` for every canonical `BigNat`.
@@ -575,14 +576,14 @@ pub law bignat_is_zero_sound(a: BigNat)
     if a.limbs.view().len() == 0 {
         assert(bignat_limbs(a).len() == 0);
         assert(bignat_denote(a) == 0);
-        by crush([BigNat::is_zero, bignat_limbs, bignat_denote])
+        by crush([BigNat::is_zero::body, bignat_limbs, bignat_denote])
     } else {
         if bignat_limbs(a).len() == 0 {
             assert(a.limbs.view().len() == 0);
             by crush
         } else {
             assert(bignat_denote(a) != 0);
-            by crush([BigNat::is_zero, bignat_limbs, bignat_denote])
+            by crush([BigNat::is_zero::body, bignat_limbs, bignat_denote])
         }
     }
 }
@@ -1165,7 +1166,7 @@ pub law limbs_sub_borrow_one_sound(a: Seq<Nat>, borrow: Nat)
             sub_tail_ge_succ(ha, limbs_denote(ta), 0, 0, borrow);
             assert(1 <= limbs_denote(ta));
             limbs_sub_borrow_one_sound(ta, 1);
-            let d: Nat = (BIGNAT_RADIX + ha) - borrow;
+            let d: Nat = (BIGNAT_RADIX + ha).saturating_sub(borrow);
             assert(limbs_sub_borrow_one(a, borrow) == Seq::cons(d, limbs_sub_borrow_one(ta, 1)));
             limbs_denote_cons(d, limbs_sub_borrow_one(ta, 1));
             let ds: Nat = limbs_denote(limbs_sub_borrow_one(ta, 1));
@@ -1227,7 +1228,7 @@ pub law limbs_sub_borrow_sound(a: Seq<Nat>, b: Seq<Nat>, borrow: Nat)
             } else {
                 sub_tail_ge_succ(ha, limbs_denote(ta), hb, limbs_denote(tb), borrow);
                 limbs_sub_borrow_sound(ta, tb, 1);
-                let d: Nat = (BIGNAT_RADIX + ha) - (hb + borrow);
+                let d: Nat = (BIGNAT_RADIX + ha).saturating_sub(hb + borrow);
                 assert(limbs_sub_borrow(a, b, borrow) == Seq::cons(d, limbs_sub_borrow(ta, tb, 1)));
                 limbs_denote_cons(d, limbs_sub_borrow(ta, tb, 1));
                 assert(1 + limbs_denote(limbs_sub_borrow(ta, tb, 1)) + limbs_denote(tb)
@@ -1240,22 +1241,34 @@ pub law limbs_sub_borrow_sound(a: Seq<Nat>, b: Seq<Nat>, borrow: Nat)
     }
 }
 
-/// `limbs_sub(a, b)` computes exact `Nat` subtraction when `bignat_denote(a) >= bignat_denote(b)`
-/// and preserves canonical well-formedness.
+/// `limbs_sub(a, b)` computes `Nat` subtraction, truncated at zero, and preserves canonical
+/// well-formedness.
 pub law bignat_sub_sound(a: BigNat, b: BigNat)
     requires bignat_wf(bignat_limbs(a)) && bignat_wf(bignat_limbs(b))
-    requires bignat_denote(a) >= bignat_denote(b)
-    ensures limbs_denote(limbs_sub(bignat_limbs(a), bignat_limbs(b))) == bignat_denote(a) - bignat_denote(b)
+    ensures limbs_denote(limbs_sub(bignat_limbs(a), bignat_limbs(b)))
+            == (if bignat_denote(a) <= bignat_denote(b) { 0 } else { bignat_denote(a) - bignat_denote(b) })
         && bignat_wf(limbs_sub(bignat_limbs(a), bignat_limbs(b)))
 {
-    limbs_sub_borrow_sound(bignat_limbs(a), bignat_limbs(b), 0);
-    trim_limbs_denote(limbs_sub_borrow(bignat_limbs(a), bignat_limbs(b), 0));
-    trim_limbs_wf(limbs_sub_borrow(bignat_limbs(a), bignat_limbs(b), 0));
-    let d_res: Nat = limbs_denote(limbs_sub(bignat_limbs(a), bignat_limbs(b)));
-    assert(d_res + bignat_denote(b) == bignat_denote(a));
-    assert((d_res + bignat_denote(b)) - bignat_denote(b) == d_res);
-    assert(bignat_denote(a) - bignat_denote(b) == (d_res + bignat_denote(b)) - bignat_denote(b));
-    by crush([limbs_sub, bignat_denote, bignat_wf])
+    if bignat_denote(a) <= bignat_denote(b) {
+        limbs_denote_empty();
+        assert(limbs_sub(bignat_limbs(a), bignat_limbs(b)) == Seq::empty()) by {
+            by crush([limbs_sub, bignat_denote])
+        };
+        by crush([bignat_wf, limbs_bounded, limbs_no_trailing_zero])
+    } else {
+        limbs_sub_borrow_sound(bignat_limbs(a), bignat_limbs(b), 0);
+        trim_limbs_denote(limbs_sub_borrow(bignat_limbs(a), bignat_limbs(b), 0));
+        trim_limbs_wf(limbs_sub_borrow(bignat_limbs(a), bignat_limbs(b), 0));
+        assert(limbs_sub(bignat_limbs(a), bignat_limbs(b))
+            == trim_limbs_spec(limbs_sub_borrow(bignat_limbs(a), bignat_limbs(b), 0))) by {
+            by crush([limbs_sub, bignat_denote])
+        };
+        let d_res: Nat = limbs_denote(limbs_sub(bignat_limbs(a), bignat_limbs(b)));
+        assert(d_res + bignat_denote(b) == bignat_denote(a));
+        assert((d_res + bignat_denote(b)) - bignat_denote(b) == d_res);
+        assert(bignat_denote(a) - bignat_denote(b) == (d_res + bignat_denote(b)) - bignat_denote(b));
+        by crush([limbs_sub, bignat_denote, bignat_wf])
+    }
 }
 
 /// Generic base-`r` single-limb product carry bound: `ha < r && m < r && carry < r ==> (ha * m + carry) / r < r`.
@@ -1395,11 +1408,12 @@ pub law limbs_shl_words_sound(a: Seq<Nat>, w: Nat)
     }
 }
 
-/// Left bit-shift soundness under `bignat_denote(shift) <= MAX_SHIFT_BITS`:
+/// Left bit-shift soundness for every shift:
 /// `limbs_denote(limbs_shl(a, shift)) == bignat_denote(a) * pow2(bignat_denote(shift))`.
-pub law bignat_shl_sound(a: BigNat, shift: BigNat)
+/// `BigNat::shl` returns this wherever it returns a value: it refuses some shifts (past
+/// `MAX_SHIFT_BITS`, or a result past `MAX_NAT_LIMBS`) of a nonzero `a`, none of zero.
+pub(crate) law bignat_shl_sound(a: BigNat, shift: BigNat)
     requires bignat_wf(bignat_limbs(a)) && bignat_wf(bignat_limbs(shift))
-    requires bignat_denote(shift) <= (MAX_SHIFT_BITS as Nat)
     ensures limbs_denote(limbs_shl(bignat_limbs(a), bignat_denote(shift)))
             == bignat_denote(a) * pow2(bignat_denote(shift))
         && bignat_wf(limbs_shl(bignat_limbs(a), bignat_denote(shift)))
@@ -1929,7 +1943,7 @@ pub law trim_limbs_spec_u32_eq_of_cut(s: Seq<u32>, n: Nat)
 /// Direct executable soundness of `crate::bignat::trim_limbs_len`:
 /// truncating `a.limbs` at `trim_limbs_len(a.limbs.as_slice())` computes exact `trim_limbs_spec`
 /// and establishes canonical `bignat_wf`.
-pub law exec_trim_limbs_len_sound(a: BigNat)
+pub(crate) law exec_trim_limbs_len_sound(a: BigNat)
     requires limbs_bounded(bignat_limbs(a))
     ensures (trim_limbs_len(a.limbs.as_slice()) as Nat) <= a.limbs.view().len()
         && limbs_to_nat(a.limbs.view().subrange(0, trim_limbs_len(a.limbs.as_slice()) as Nat))

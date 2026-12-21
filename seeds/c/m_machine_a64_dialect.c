@@ -23,6 +23,7 @@ typedef struct tl_eff_frame { struct tl_eff_frame *prev; u64 op_tag; tl_eff_fn f
 typedef struct tl_fail_frame { struct tl_fail_frame *prev; tl_eff_frame *saved_eff_top; void *payload_dst; tl_usize payload_size; u64 type_tag; u32 caught; u32 _pad; } tl_fail_frame;
 typedef void (*tl_fn_ptr)(void);
 extern void *memcpy(void *, const void *, tl_usize);
+extern void tl_a64_trap(u64);
 static void tl_memcpy(void *d, const void *s, tl_usize n){if(n>0UL)memcpy(d,s,n);}
 static u32 tl_ld_u32(const u8 *p){u32 v;memcpy(&v,p,4);return v;}
 u32 tl_machine_a64_dialect__code__98b86bb2(const u8 *p0);
@@ -93,6 +94,7 @@ L14:;
  v1=14u;
  goto L0;
 L15:;
+ tl_a64_trap(0UL);
 L0:;
  return v1;
 }

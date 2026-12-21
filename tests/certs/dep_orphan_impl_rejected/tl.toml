@@ -1,0 +1,12 @@
+[package]
+name = "dep_orphan_impl_rejected"
+version = "0.1.0"
+kind = "bin"
+entry = "main.tl"
+
+[dependencies]
+base = { path = "base" }
+dep = { path = "dep" }
+dep2 = { path = "dep2" }
+lang = { path = "../../../lang" }
+std = { path = "../../../std" }

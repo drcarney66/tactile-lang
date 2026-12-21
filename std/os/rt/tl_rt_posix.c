@@ -222,7 +222,9 @@ void tl_a64_fail_push(tl_fail_frame *f, uint64_t tag, void *dst, size_t sz) {
 void tl_a64_fail_pop(tl_fail_frame *f) { tl_fail_top = f->prev; }
 void tl_a64_fail_throw(uint64_t tag, const void *payload, size_t sz) {
     for (tl_fail_frame *f = tl_fail_top; f; f = f->prev) {
-        if (f->type_tag == tag || f->type_tag == 0) {
+        if (f->type_tag == tag || f->type_tag == 0 || f->type_tag == UINT64_MAX) {
+            if (f->type_tag == UINT64_MAX && sz != f->payload_size) { /* uninferred error type: trap, never misbind */
+                fprintf(stderr, "tactile Fail<E> of an uninferred type has %llu bytes\n", (unsigned long long)sz); abort(); }
             size_t n = sz < f->payload_size ? sz : f->payload_size;
             if (f->payload_dst && payload && n > 0) memcpy(f->payload_dst, payload, n);
             tl_eff_top = f->saved_eff_top; tl_fail_top = f->prev; f->caught = 1u; tl_fail_active = 1u; return;

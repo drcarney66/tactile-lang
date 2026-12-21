@@ -8,16 +8,18 @@
 //!
 //! 100% ghost-only: zero executable items and zero upward crate dependencies.
 
+use crate::bignat::BigNat;
 use crate::expr::{BVAR_MAX_EXCLUSIVE, ExprArena, ExprMeta, ExprNode, NAME_ANON, NameArena, NameNode};
 use crate::level::{LevelArena, LevelNode};
 use crate::proofs::bignat_sound::bignat_denote;
 use crate::proofs::level_sound::{denote_level, level_arena_wf};
-use crate::spec::env::{AllowedAxiomName, bytes_propext, bytes_quot, bytes_sound, propext_name, quot_sound_name};
+use crate::spec::env::{AllowedAxiomName, propext_name, quot_sound_name};
 use crate::spec::expr::{
-    VExpr, closed_inst_at_noop, closed_lift_noop, closed_n_mono, inst_args, inst_l_commutes_inst,
-    inst_var, level_wf_inst_at, lift_n_compose, lift_n_zero, lift_var,
+    VExpr, closed_inst_at_noop, closed_lift_noop, closed_n_mono, inst_l_commutes_inst,
+    level_wf_inst_at, lift_n_compose, lift_n_zero, liftVar,
 };
 use crate::spec::level::{VLevel, VName, levels_inst, levels_wf, nat_max};
+use crate::spec::typing::{nat_succ_name, nat_zero_name};
 use lang::bool::bool;
 use lang::ghost_num::{Nat, Prop};
 use lang::int::{u8, u32, u64, usize};
@@ -58,24 +60,19 @@ pub open(pub) ghost fn name_arena_wf(arena: NameArena) -> Prop {
     name_nodes_wf(arena.nodes.view())
 }
 
-/// Byte-sequence projection for a `NameNode::Str` payload (real UTF-8 `String::view()`).
-pub open(pub) ghost fn denote_name_str_bytes(s: String) -> Seq<u8> {
-    s.view()
-}
-
 /// Fuel-bounded structural DAG denotation of `NameNode` (`decreases fuel`).
 pub open(pub) ghost fn denote_name_go(fuel: Nat, nodes: Seq<NameNode>, id: Nat) -> VName
     decreases fuel
 {
     if fuel == 0 {
-        VName::Anon
+        VName::anonymous
     } else if id >= nodes.len() {
-        VName::Anon
+        VName::anonymous
     } else {
         match nodes.index_at(id) {
-            NameNode::Anon => VName::Anon,
-            NameNode::Str(p, s) => VName::Str(denote_name_go(fuel - 1, nodes, p as Nat), denote_name_str_bytes(s)),
-            NameNode::Num(p, n) => VName::Num(denote_name_go(fuel - 1, nodes, p as Nat), n as Nat),
+            NameNode::Anon => VName::anonymous,
+            NameNode::Str(p, s) => VName::str(denote_name_go(fuel - 1, nodes, p as Nat), s),
+            NameNode::Num(p, n) => VName::num(denote_name_go(fuel - 1, nodes, p as Nat), n as Nat),
         }
     }
 }
@@ -90,18 +87,18 @@ pub open(pub) ghost fn denote_level_go(fuel: Nat, lvls: Seq<LevelNode>, id: Nat)
     decreases fuel
 {
     if fuel == 0 {
-        VLevel::Zero
+        VLevel::zero
     } else if id >= lvls.len() {
-        VLevel::Zero
+        VLevel::zero
     } else {
         match lvls.index_at(id) {
-            LevelNode::Zero => VLevel::Zero,
-            LevelNode::Succ(a) => VLevel::Succ(denote_level_go(fuel - 1, lvls, a as Nat)),
+            LevelNode::Zero => VLevel::zero,
+            LevelNode::Succ(a) => VLevel::succ(denote_level_go(fuel - 1, lvls, a as Nat)),
             LevelNode::Max(a, b) =>
-                VLevel::Max(denote_level_go(fuel - 1, lvls, a as Nat), denote_level_go(fuel - 1, lvls, b as Nat)),
+                VLevel::max(denote_level_go(fuel - 1, lvls, a as Nat), denote_level_go(fuel - 1, lvls, b as Nat)),
             LevelNode::IMax(a, b) =>
-                VLevel::IMax(denote_level_go(fuel - 1, lvls, a as Nat), denote_level_go(fuel - 1, lvls, b as Nat)),
-            LevelNode::Param(nid) => VLevel::Param(nid as Nat),
+                VLevel::imax(denote_level_go(fuel - 1, lvls, a as Nat), denote_level_go(fuel - 1, lvls, b as Nat)),
+            LevelNode::Param(nid) => VLevel::param(nid as Nat),
         }
     }
 }
@@ -134,11 +131,17 @@ pub open(pub) ghost fn level_has_param_structural(lvls: Seq<LevelNode>, has_para
         }
 }
 
+/// The cached `has_param` vector has one entry for each level node.
+pub law level_hp_len_eq(lvls: Seq<LevelNode>, has_param: Seq<bool>)
+    requires level_has_param_structural(lvls, has_param)
+    ensures has_param.len() == lvls.len()
+    by crush([level_has_param_structural]);
+
 /// Accuracy of `has_param` on `LevelArena`: structural disjunction + semantic agreement with `denote_level`.
 pub open(pub) ghost fn level_has_param_accurate(lvls: Seq<LevelNode>, has_param: Seq<bool>) -> Prop {
     level_has_param_structural(lvls, has_param)
         && forall id: Nat {
-            id < lvls.len() && has_param.index_at(id) == false ==> denote_level(lvls, id).wf(0)
+            id < lvls.len() && has_param.index_at(id) == false ==> denote_level(lvls, id).WF(0)
         }
 }
 
@@ -169,23 +172,14 @@ pub open(pub) ghost fn denote_levels(lvls: Seq<LevelNode>, ids: Seq<u32>) -> Seq
     }
 }
 
-/// ASCII bytes for `"Nat"`, `"zero"`, and `"succ"`.
-pub open(pub) ghost fn bytes_nat() -> Seq<u8> { Seq::from::<3usize>([78u8, 97u8, 116u8]) }
-pub open(pub) ghost fn bytes_zero() -> Seq<u8> { Seq::from::<4usize>([122u8, 101u8, 114u8, 111u8]) }
-pub open(pub) ghost fn bytes_succ() -> Seq<u8> { Seq::from::<4usize>([115u8, 117u8, 99u8, 99u8]) }
-
-/// Structured kernel names `Nat.zero` and `Nat.succ`.
-pub open(pub) ghost fn nat_zero_name() -> VName { VName::Str(VName::Str(VName::Anon, bytes_nat()), bytes_zero()) }
-pub open(pub) ghost fn nat_succ_name() -> VName { VName::Str(VName::Str(VName::Anon, bytes_nat()), bytes_succ()) }
-
 /// Canonical Peano `VExpr` denotation for natural-number literals (`Nat.zero` / `Nat.succ`).
 pub open(pub) ghost fn denote_nat_lit(n: Nat) -> VExpr
     decreases n
 {
     if n == 0 {
-        VExpr::Const(nat_zero_name(), Seq::empty())
+        VExpr::r#const(nat_zero_name(), Seq::empty())
     } else {
-        VExpr::App(VExpr::Const(nat_succ_name(), Seq::empty()), denote_nat_lit(n - 1))
+        VExpr::app(VExpr::r#const(nat_succ_name(), Seq::empty()), denote_nat_lit(n - 1))
     }
 }
 
@@ -269,28 +263,28 @@ pub open(pub) ghost fn denote_val_go(
     decreases fuel
 {
     if fuel == 0 {
-        VExpr::BVar(0)
+        VExpr::bvar(0)
     } else if id >= nodes.len() {
-        VExpr::BVar(0)
+        VExpr::bvar(0)
     } else {
         match nodes.index_at(id) {
-            ExprNode::BVar(i) => VExpr::BVar(i as Nat),
-            ExprNode::FVar(_) => VExpr::BVar(0),
-            ExprNode::Sort(l) => VExpr::Sort(denote_level(lvls, l as Nat)),
+            ExprNode::BVar(i) => VExpr::bvar(i as Nat),
+            ExprNode::FVar(_) => VExpr::bvar(0),
+            ExprNode::Sort(l) => VExpr::sort(denote_level(lvls, l as Nat)),
             ExprNode::Const(nid, us) =>
-                VExpr::Const(denote_name(names, nid as Nat), denote_levels(lvls, us.view())),
+                VExpr::r#const(denote_name(names, nid as Nat), denote_levels(lvls, us.view())),
             ExprNode::App(f, a) =>
-                VExpr::App(
+                VExpr::app(
                     denote_val_go(fuel - 1, names, lvls, nodes, f as Nat),
                     denote_val_go(fuel - 1, names, lvls, nodes, a as Nat),
                 ),
             ExprNode::Lam(_, ty, body, _) =>
-                VExpr::Lam(
+                VExpr::lam(
                     denote_val_go(fuel - 1, names, lvls, nodes, ty as Nat),
                     denote_val_go(fuel - 1, names, lvls, nodes, body as Nat),
                 ),
             ExprNode::ForallE(_, ty, body, _) =>
-                VExpr::ForallE(
+                VExpr::forallE(
                     denote_val_go(fuel - 1, names, lvls, nodes, ty as Nat),
                     denote_val_go(fuel - 1, names, lvls, nodes, body as Nat),
                 ),
@@ -299,8 +293,8 @@ pub open(pub) ghost fn denote_val_go(
                     .inst(denote_val_go(fuel - 1, names, lvls, nodes, val as Nat)),
             ExprNode::MData(inner) => denote_val_go(fuel - 1, names, lvls, nodes, inner as Nat),
             ExprNode::LitNat(bn) => denote_nat_lit(bignat_denote(bn)),
-            ExprNode::LitStr(_) => VExpr::BVar(0),
-            ExprNode::Proj(_, _, _) => VExpr::BVar(0),
+            ExprNode::LitStr(_) => VExpr::bvar(0),
+            ExprNode::Proj(_, _, _) => VExpr::bvar(0),
         }
     }
 }
@@ -520,30 +514,30 @@ pub open(pub) ghost fn lift_val_go(
     decreases fuel
 {
     if fuel == 0 {
-        VExpr::BVar(0)
+        VExpr::bvar(0)
     } else if id >= nodes.len() {
-        VExpr::BVar(0)
+        VExpr::bvar(0)
     } else if (meta.index_at(id).loose_bvar_range as Nat) <= start {
         denote_val_go(fuel, names, lvls, nodes, id)
     } else {
         match nodes.index_at(id) {
-            ExprNode::BVar(i) => VExpr::BVar(lift_bvar_nat(i as Nat, start, delta)),
-            ExprNode::FVar(_) => VExpr::BVar(0),
-            ExprNode::Sort(l) => VExpr::Sort(denote_level(lvls, l as Nat)),
+            ExprNode::BVar(i) => VExpr::bvar(lift_bvar_nat(i as Nat, start, delta)),
+            ExprNode::FVar(_) => VExpr::bvar(0),
+            ExprNode::Sort(l) => VExpr::sort(denote_level(lvls, l as Nat)),
             ExprNode::Const(nid, us) =>
-                VExpr::Const(denote_name(names, nid as Nat), denote_levels(lvls, us.view())),
+                VExpr::r#const(denote_name(names, nid as Nat), denote_levels(lvls, us.view())),
             ExprNode::App(f, a) =>
-                VExpr::App(
+                VExpr::app(
                     lift_val_go(fuel - 1, names, lvls, nodes, meta, f as Nat, start, delta),
                     lift_val_go(fuel - 1, names, lvls, nodes, meta, a as Nat, start, delta),
                 ),
             ExprNode::Lam(_, ty, body, _) =>
-                VExpr::Lam(
+                VExpr::lam(
                     lift_val_go(fuel - 1, names, lvls, nodes, meta, ty as Nat, start, delta),
                     lift_val_go(fuel - 1, names, lvls, nodes, meta, body as Nat, start + 1, delta),
                 ),
             ExprNode::ForallE(_, ty, body, _) =>
-                VExpr::ForallE(
+                VExpr::forallE(
                     lift_val_go(fuel - 1, names, lvls, nodes, meta, ty as Nat, start, delta),
                     lift_val_go(fuel - 1, names, lvls, nodes, meta, body as Nat, start + 1, delta),
                 ),
@@ -553,8 +547,8 @@ pub open(pub) ghost fn lift_val_go(
             ExprNode::MData(inner) =>
                 lift_val_go(fuel - 1, names, lvls, nodes, meta, inner as Nat, start, delta),
             ExprNode::LitNat(bn) => denote_nat_lit(bignat_denote(bn)),
-            ExprNode::LitStr(_) => VExpr::BVar(0),
-            ExprNode::Proj(_, _, _) => VExpr::BVar(0),
+            ExprNode::LitStr(_) => VExpr::bvar(0),
+            ExprNode::Proj(_, _, _) => VExpr::bvar(0),
         }
     }
 }
@@ -588,28 +582,28 @@ pub open(pub) ghost fn inst_args_at(body: VExpr, args: Seq<VExpr>, off: Nat) -> 
     if args.len() == 0 {
         body
     } else {
-        inst_args_at(body, args.subrange(1, args.len()), off).inst_at(args.index_at(0), off)
+        inst_args_at(body, args.subrange(1, args.len()), off).instN(args.index_at(0), off)
     }
 }
 
 /// Every substitution argument in `subst` is closed (`closed_n(0)`).
 pub open(pub) ghost fn subst_closed(subst: Seq<VExpr>) -> Prop {
-    forall j: Nat { j < subst.len() ==> subst.index_at(j).closed_n(0) }
+    forall j: Nat { j < subst.len() ==> subst.index_at(j).ClosedN(0) }
 }
 
-/// Total `VExpr` sequence lookup defaulting to `VExpr::BVar(0)` out of bounds.
+/// Total `VExpr` sequence lookup defaulting to `VExpr::bvar(0)` out of bounds.
 pub open(pub) ghost fn seq_expr_get_or(s: Seq<VExpr>, i: Nat) -> VExpr {
-    if i < s.len() { s.index_at(i) } else { VExpr::BVar(0) }
+    if i < s.len() { s.index_at(i) } else { VExpr::bvar(0) }
 }
 
 /// Exact reverse-order `BVar` substitution formula used by `ExprArena::instantiate_rev`.
 pub open(pub) ghost fn bvar_subst_val(idx: Nat, subst: Seq<VExpr>, off: Nat) -> VExpr {
     if idx < off {
-        VExpr::BVar(idx)
+        VExpr::bvar(idx)
     } else if idx - off < subst.len() {
-        seq_expr_get_or(subst, (subst.len() - 1) - (idx - off)).lift_n(off, 0)
+        seq_expr_get_or(subst, (subst.len() - 1) - (idx - off)).liftN(off, 0)
     } else {
-        VExpr::BVar(idx - subst.len())
+        VExpr::bvar(idx - subst.len())
     }
 }
 
@@ -627,30 +621,30 @@ pub open(pub) ghost fn inst_rev_val_go(
     decreases fuel
 {
     if fuel == 0 {
-        VExpr::BVar(0)
+        VExpr::bvar(0)
     } else if id >= nodes.len() {
-        VExpr::BVar(0)
+        VExpr::bvar(0)
     } else if (meta.index_at(id).loose_bvar_range as Nat) <= off {
         denote_val_go(fuel, names, lvls, nodes, id)
     } else {
         match nodes.index_at(id) {
             ExprNode::BVar(i) => bvar_subst_val(i as Nat, subst, off),
-            ExprNode::FVar(_) => VExpr::BVar(0),
-            ExprNode::Sort(l) => VExpr::Sort(denote_level(lvls, l as Nat)),
+            ExprNode::FVar(_) => VExpr::bvar(0),
+            ExprNode::Sort(l) => VExpr::sort(denote_level(lvls, l as Nat)),
             ExprNode::Const(nid, us) =>
-                VExpr::Const(denote_name(names, nid as Nat), denote_levels(lvls, us.view())),
+                VExpr::r#const(denote_name(names, nid as Nat), denote_levels(lvls, us.view())),
             ExprNode::App(f, a) =>
-                VExpr::App(
+                VExpr::app(
                     inst_rev_val_go(fuel - 1, names, lvls, nodes, meta, f as Nat, subst, off),
                     inst_rev_val_go(fuel - 1, names, lvls, nodes, meta, a as Nat, subst, off),
                 ),
             ExprNode::Lam(_, ty, body, _) =>
-                VExpr::Lam(
+                VExpr::lam(
                     inst_rev_val_go(fuel - 1, names, lvls, nodes, meta, ty as Nat, subst, off),
                     inst_rev_val_go(fuel - 1, names, lvls, nodes, meta, body as Nat, subst, off + 1),
                 ),
             ExprNode::ForallE(_, ty, body, _) =>
-                VExpr::ForallE(
+                VExpr::forallE(
                     inst_rev_val_go(fuel - 1, names, lvls, nodes, meta, ty as Nat, subst, off),
                     inst_rev_val_go(fuel - 1, names, lvls, nodes, meta, body as Nat, subst, off + 1),
                 ),
@@ -660,8 +654,8 @@ pub open(pub) ghost fn inst_rev_val_go(
             ExprNode::MData(inner) =>
                 inst_rev_val_go(fuel - 1, names, lvls, nodes, meta, inner as Nat, subst, off),
             ExprNode::LitNat(bn) => denote_nat_lit(bignat_denote(bn)),
-            ExprNode::LitStr(_) => VExpr::BVar(0),
-            ExprNode::Proj(_, _, _) => VExpr::BVar(0),
+            ExprNode::LitStr(_) => VExpr::bvar(0),
+            ExprNode::Proj(_, _, _) => VExpr::bvar(0),
         }
     }
 }
@@ -701,33 +695,33 @@ pub open(pub) ghost fn inst_lvl_val_go(
     decreases fuel
 {
     if fuel == 0 {
-        VExpr::BVar(0)
+        VExpr::bvar(0)
     } else if id >= nodes.len() {
-        VExpr::BVar(0)
+        VExpr::bvar(0)
     } else if !meta.index_at(id).has_lvl_param {
         denote_val_go(fuel, names, lvls, nodes, id)
     } else {
         match nodes.index_at(id) {
-            ExprNode::BVar(i) => VExpr::BVar(i as Nat),
-            ExprNode::FVar(_) => VExpr::BVar(0),
-            ExprNode::Sort(l) => VExpr::Sort(denote_level(lvls, l as Nat).inst(ls)),
+            ExprNode::BVar(i) => VExpr::bvar(i as Nat),
+            ExprNode::FVar(_) => VExpr::bvar(0),
+            ExprNode::Sort(l) => VExpr::sort(denote_level(lvls, l as Nat).inst(ls)),
             ExprNode::Const(nid, us) =>
-                VExpr::Const(
+                VExpr::r#const(
                     denote_name(names, nid as Nat),
                     levels_inst(denote_levels(lvls, us.view()), ls),
                 ),
             ExprNode::App(f, a) =>
-                VExpr::App(
+                VExpr::app(
                     inst_lvl_val_go(fuel - 1, names, lvls, nodes, meta, f as Nat, ls),
                     inst_lvl_val_go(fuel - 1, names, lvls, nodes, meta, a as Nat, ls),
                 ),
             ExprNode::Lam(_, ty, body, _) =>
-                VExpr::Lam(
+                VExpr::lam(
                     inst_lvl_val_go(fuel - 1, names, lvls, nodes, meta, ty as Nat, ls),
                     inst_lvl_val_go(fuel - 1, names, lvls, nodes, meta, body as Nat, ls),
                 ),
             ExprNode::ForallE(_, ty, body, _) =>
-                VExpr::ForallE(
+                VExpr::forallE(
                     inst_lvl_val_go(fuel - 1, names, lvls, nodes, meta, ty as Nat, ls),
                     inst_lvl_val_go(fuel - 1, names, lvls, nodes, meta, body as Nat, ls),
                 ),
@@ -737,8 +731,8 @@ pub open(pub) ghost fn inst_lvl_val_go(
             ExprNode::MData(inner) =>
                 inst_lvl_val_go(fuel - 1, names, lvls, nodes, meta, inner as Nat, ls),
             ExprNode::LitNat(bn) => denote_nat_lit(bignat_denote(bn)),
-            ExprNode::LitStr(_) => VExpr::BVar(0),
-            ExprNode::Proj(_, _, _) => VExpr::BVar(0),
+            ExprNode::LitStr(_) => VExpr::bvar(0),
+            ExprNode::Proj(_, _, _) => VExpr::bvar(0),
         }
     }
 }
@@ -763,33 +757,33 @@ pub open(pub) ghost fn inst_level_params_spec(
 
 /// Every Peano literal `denote_nat_lit(n)` is closed at every depth `k`.
 pub law denote_nat_lit_closed(n: Nat, k: Nat)
-    ensures denote_nat_lit(n).closed_n(k)
+    ensures denote_nat_lit(n).ClosedN(k)
     decreases n
 {
     if n == 0 {
-        by crush([denote_nat_lit, VExpr::closed_n])
+        by crush([denote_nat_lit, VExpr::ClosedN])
     } else {
         denote_nat_lit_closed(n - 1, k);
-        by crush([denote_nat_lit, VExpr::closed_n])
+        by crush([denote_nat_lit, VExpr::ClosedN])
     }
 }
 
 /// Every Peano literal `denote_nat_lit(n)` has zero universe parameters (`level_wf(0)`).
 pub law denote_nat_lit_level_wf(n: Nat)
-    ensures denote_nat_lit(n).level_wf(0)
+    ensures denote_nat_lit(n).LevelWF(0)
     decreases n
 {
     if n == 0 {
-        by crush([denote_nat_lit, VExpr::level_wf, levels_wf])
+        by crush([denote_nat_lit, VExpr::LevelWF, levels_wf])
     } else {
         denote_nat_lit_level_wf(n - 1);
-        by crush([denote_nat_lit, VExpr::level_wf, levels_wf])
+        by crush([denote_nat_lit, VExpr::LevelWF, levels_wf])
     }
 }
 
 /// Every Peano literal is invariant under `lift_n`.
 pub law denote_nat_lit_lift_n(n: Nat, delta: Nat, start: Nat)
-    ensures denote_nat_lit(n).lift_n(delta, start) == denote_nat_lit(n)
+    ensures denote_nat_lit(n).liftN(delta, start) == denote_nat_lit(n)
 {
     denote_nat_lit_closed(n, 0);
     closed_lift_noop(denote_nat_lit(n), delta, 0, start);
@@ -798,7 +792,7 @@ pub law denote_nat_lit_lift_n(n: Nat, delta: Nat, start: Nat)
 
 /// Every Peano literal is invariant under `inst_at`.
 pub law denote_nat_lit_inst_at(n: Nat, arg: VExpr, k: Nat)
-    ensures denote_nat_lit(n).inst_at(arg, k) == denote_nat_lit(n)
+    ensures denote_nat_lit(n).instN(arg, k) == denote_nat_lit(n)
 {
     denote_nat_lit_closed(n, 0);
     closed_inst_at_noop(denote_nat_lit(n), arg, 0, k);
@@ -807,23 +801,23 @@ pub law denote_nat_lit_inst_at(n: Nat, arg: VExpr, k: Nat)
 
 /// A universe level with `wf(0)` (no parameters) is unchanged by any `inst(ls)`.
 pub law level_wf_zero_inst_noop(l: VLevel, ls: Seq<VLevel>)
-    requires l.wf(0)
+    requires l.WF(0)
     ensures l.inst(ls) == l
 {
     match l {
-        VLevel::Zero => by crush([VLevel::inst]),
-        VLevel::Succ(a) => { level_wf_zero_inst_noop(a, ls); by crush([VLevel::inst, VLevel::wf]) }
-        VLevel::Max(a, b) => {
+        VLevel::zero => by crush([VLevel::inst]),
+        VLevel::succ(a) => { level_wf_zero_inst_noop(a, ls); by crush([VLevel::inst, VLevel::WF]) }
+        VLevel::max(a, b) => {
             level_wf_zero_inst_noop(a, ls);
             level_wf_zero_inst_noop(b, ls);
-            by crush([VLevel::inst, VLevel::wf])
+            by crush([VLevel::inst, VLevel::WF])
         }
-        VLevel::IMax(a, b) => {
+        VLevel::imax(a, b) => {
             level_wf_zero_inst_noop(a, ls);
             level_wf_zero_inst_noop(b, ls);
-            by crush([VLevel::inst, VLevel::wf])
+            by crush([VLevel::inst, VLevel::WF])
         }
-        VLevel::Param(_) => by crush([VLevel::wf]),
+        VLevel::param(_) => by crush([VLevel::WF]),
     }
 }
 
@@ -838,13 +832,13 @@ pub law levels_wf_zero_inst_noop(us: Seq<VLevel>, ls: Seq<VLevel>)
     } else {
         let hd: VLevel = us.index_at(0);
         let tl: Seq<VLevel> = us.subrange(1, us.len());
-        assert(hd.wf(0));
+        assert(hd.WF(0));
         level_wf_zero_inst_noop(hd, ls);
         assert(levels_wf(tl, 0)) by {
             forall i: Nat {
                 if i < tl.len() {
                     assert(tl.index_at(i) == us.index_at(i + 1));
-                    assert(us.index_at(i + 1).wf(0));
+                    assert(us.index_at(i + 1).WF(0));
                     by crush([levels_wf])
                 } else {
                     by crush
@@ -858,22 +852,26 @@ pub law levels_wf_zero_inst_noop(us: Seq<VLevel>, ls: Seq<VLevel>)
 
 /// An expression with `level_wf(0)` (no universe parameters) is unchanged by `inst_l(ls)`.
 pub law expr_wf_zero_inst_l_noop(e: VExpr, ls: Seq<VLevel>)
-    requires e.level_wf(0)
-    ensures e.inst_l(ls) == e
+    requires e.LevelWF(0)
+    ensures e.instL(ls) == e
 {
     match e {
-        VExpr::BVar(_) => by crush([VExpr::inst_l]),
-        VExpr::Sort(u) => { level_wf_zero_inst_noop(u, ls); by crush([VExpr::inst_l, VExpr::level_wf]) }
-        VExpr::Const(_, us) => { levels_wf_zero_inst_noop(us, ls); by crush([VExpr::inst_l, VExpr::level_wf]) }
-        VExpr::App(f, a) => {
+        VExpr::bvar(_) => by crush([VExpr::instL]),
+        VExpr::sort(u) => { level_wf_zero_inst_noop(u, ls); by crush([VExpr::instL, VExpr::LevelWF]) }
+        VExpr::r#const(_, us) => { levels_wf_zero_inst_noop(us, ls); by crush([VExpr::instL, VExpr::LevelWF]) }
+        VExpr::app(f, a) => {
             expr_wf_zero_inst_l_noop(f, ls);
             expr_wf_zero_inst_l_noop(a, ls);
-            by crush([VExpr::inst_l, VExpr::level_wf])
+            by crush([VExpr::instL, VExpr::LevelWF])
         }
-        VExpr::Lam(ty, body) | VExpr::ForallE(ty, body) => {
+        VExpr::proj(_, _, s) => {
+            expr_wf_zero_inst_l_noop(s, ls);
+            by crush([VExpr::instL, VExpr::LevelWF])
+        }
+        VExpr::lam(ty, body) | VExpr::forallE(ty, body) => {
             expr_wf_zero_inst_l_noop(ty, ls);
             expr_wf_zero_inst_l_noop(body, ls);
-            by crush([VExpr::inst_l, VExpr::level_wf])
+            by crush([VExpr::instL, VExpr::LevelWF])
         }
     }
 }
@@ -881,14 +879,14 @@ pub law expr_wf_zero_inst_l_noop(e: VExpr, ls: Seq<VLevel>)
 /// Lifting a de Bruijn index `< k` by `delta` yields an index `< delta + k`.
 pub law lift_var_preserves_lt(delta: Nat, i: Nat, start: Nat, k: Nat)
     requires i < k
-    ensures lift_var(delta, i, start) < delta + k
+    ensures liftVar(delta, i, start) < delta + k
 {
     if i < start {
-        assert(lift_var(delta, i, start) == i);
+        assert(liftVar(delta, i, start) == i);
         assert(i < delta + k);
         by crush
     } else {
-        assert(lift_var(delta, i, start) == delta + i);
+        assert(liftVar(delta, i, start) == delta + i);
         assert(delta + i < delta + k);
         by crush
     }
@@ -896,37 +894,41 @@ pub law lift_var_preserves_lt(delta: Nat, i: Nat, start: Nat, k: Nat)
 
 /// Lifting `e` by `delta` preserves closedness up to `delta + k`.
 pub law lift_expr_preserves_closed_aux(e: VExpr, delta: Nat, k: Nat, start: Nat)
-    requires e.closed_n(k)
-    ensures e.lift_n(delta, start).closed_n(delta + k)
+    requires e.ClosedN(k)
+    ensures e.liftN(delta, start).ClosedN(delta + k)
 {
     match e {
-        VExpr::BVar(i) => {
+        VExpr::bvar(i) => {
             lift_var_preserves_lt(delta, i, start, k);
-            by crush([VExpr::closed_n, VExpr::lift_n])
+            by crush([VExpr::ClosedN, VExpr::liftN])
         }
-        VExpr::Sort(_) | VExpr::Const(_, _) => by crush([VExpr::closed_n, VExpr::lift_n]),
-        VExpr::App(f, a) => {
+        VExpr::sort(_) | VExpr::r#const(_, _) => by crush([VExpr::ClosedN, VExpr::liftN]),
+        VExpr::app(f, a) => {
             lift_expr_preserves_closed_aux(f, delta, k, start);
             lift_expr_preserves_closed_aux(a, delta, k, start);
-            by crush([VExpr::closed_n, VExpr::lift_n])
+            by crush([VExpr::ClosedN, VExpr::liftN])
         }
-        VExpr::Lam(ty, body) | VExpr::ForallE(ty, body) => {
+        VExpr::proj(_, _, s) => {
+            lift_expr_preserves_closed_aux(s, delta, k, start);
+            by crush([VExpr::ClosedN, VExpr::liftN])
+        }
+        VExpr::lam(ty, body) | VExpr::forallE(ty, body) => {
             lift_expr_preserves_closed_aux(ty, delta, k, start);
             lift_expr_preserves_closed_aux(body, delta, k + 1, start + 1);
-            by crush([VExpr::closed_n, VExpr::lift_n])
+            by crush([VExpr::ClosedN, VExpr::liftN])
         }
     }
 }
 
 /// Lifting `e` by `delta` preserves closedness up to `k + delta`.
 pub law lift_expr_preserves_closed(e: VExpr, k: Nat, start: Nat, delta: Nat)
-    requires e.closed_n(k)
-    ensures e.lift_n(delta, start).closed_n(k + delta)
+    requires e.ClosedN(k)
+    ensures e.liftN(delta, start).ClosedN(k + delta)
 {
     lift_expr_preserves_closed_aux(e, delta, k, start);
     assert(delta + k == k + delta);
     assert(delta + k <= k + delta);
-    closed_n_mono(e.lift_n(delta, start), delta + k, k + delta);
+    closed_n_mono(e.liftN(delta, start), delta + k, k + delta);
     by crush
 }
 
@@ -964,7 +966,7 @@ pub law nat_sub1_add1(x: Nat) requires 1 <= x ensures (x - 1) + 1 == x by crush;
 pub law nat_add1_sub1(z: Nat) ensures (z + 1) - 1 == z by crush;
 
 /// Congruence of `- 1` on `Nat`.
-pub law nat_sub1_eq(a: Nat, b: Nat) requires a == b ensures a - 1 == b - 1 by crush;
+pub law nat_sub1_eq(a: Nat, b: Nat) requires a == b ensures a.saturating_sub(1) == b.saturating_sub(1) by crush;
 
 /// Right congruence of `+` on `Nat`.
 pub law nat_add_eq_r(n: Nat, a: Nat, b: Nat) requires a == b ensures n + a == n + b by crush;
@@ -1083,7 +1085,7 @@ pub law nat_sub_add_cancel(a: Nat, b: Nat) requires b <= a ensures (a - b) + b =
 pub law nat_add_sub_cancel(a: Nat, b: Nat) ensures (a + b) - b == a by crush;
 
 /// Left congruence of `-` on `Nat`.
-pub law nat_sub_eq_l(a: Nat, b: Nat, c: Nat) requires a == b ensures a - c == b - c by crush;
+pub law nat_sub_eq_l(a: Nat, b: Nat, c: Nat) requires a == b ensures a.saturating_sub(c) == b.saturating_sub(c) by crush;
 
 /// Left congruence of `+` on `Nat`.
 pub law nat_add_eq_l(a: Nat, b: Nat, c: Nat) requires a == b ensures a + c == b + c by crush;
@@ -1120,7 +1122,7 @@ pub law nat_sub_self(m: Nat)
 /// `m + 1 <= a ==> (a - m) - 1 == a - (m + 1)`.
 pub law nat_sub_sub_1_ge(a: Nat, m: Nat)
     requires m + 1 <= a
-    ensures (a - m) - 1 == a - (m + 1)
+    ensures a.saturating_sub(m).saturating_sub(1) == a - (m + 1)
 {
     assert(m <= m + 1);
     assert(m <= a);
@@ -1212,7 +1214,7 @@ pub law nat_gt_of_sub_gt(idx: Nat, off: Nat, m: Nat)
 }
 
 /// `a - b <= a`.
-pub law nat_sub_le(a: Nat, b: Nat) ensures a - b <= a by crush;
+pub law nat_sub_le(a: Nat, b: Nat) ensures a.saturating_sub(b) <= a by crush;
 
 /// `k < m ==> (m - 1) - k < m`.
 pub law nat_sub1_sub_lt(m: Nat, k: Nat)
@@ -1245,16 +1247,16 @@ pub law nat_gt_of_not_lt_ne(i: Nat, j: Nat)
 
 /// Helper for `closed_n_inst_at` on `BVar(i)`.
 pub law inst_var_closed_n(i: Nat, arg: VExpr, m: Nat, j: Nat)
-    requires i < m + j + 1 && arg.closed_n(m)
-    ensures inst_var(i, arg, j).closed_n(m + j)
+    requires i < m + j + 1 && arg.ClosedN(m)
+    ensures VExpr::instVar(i, arg, j).ClosedN(m + j)
 {
     if i < j {
-        assert(inst_var(i, arg, j) == VExpr::BVar(i));
+        assert(VExpr::instVar(i, arg, j) == VExpr::bvar(i));
         assert(j <= m + j);
         assert(i < m + j);
-        by crush([VExpr::closed_n])
+        by crush([VExpr::ClosedN])
     } else if i == j {
-        assert(inst_var(i, arg, j) == arg.lift_n(j, 0));
+        assert(VExpr::instVar(i, arg, j) == arg.liftN(j, 0));
         lift_expr_preserves_closed(arg, m, 0, j);
         by crush
     } else {
@@ -1262,39 +1264,43 @@ pub law inst_var_closed_n(i: Nat, arg: VExpr, m: Nat, j: Nat)
         nat_pos_of_lt(j, i);
         nat_sub1_lt_of_lt_succ(i, m + j);
         assert(i.saturating_sub(1) == i - 1);
-        assert(inst_var(i, arg, j) == VExpr::BVar(i.saturating_sub(1)));
-        by crush([VExpr::closed_n])
+        assert(VExpr::instVar(i, arg, j) == VExpr::bvar(i.saturating_sub(1)));
+        by crush([VExpr::ClosedN])
     }
 }
 
-/// Substitution preserves closedness: `body.closed_n(m + j + 1) && arg.closed_n(m) ==> body.inst_at(arg, j).closed_n(m + j)`.
+/// Substitution preserves closedness: `body.ClosedN(m + j + 1) && arg.ClosedN(m) ==> body.instN(arg, j).ClosedN(m + j)`.
 pub law closed_n_inst_at(body: VExpr, arg: VExpr, m: Nat, j: Nat)
-    requires body.closed_n(m + j + 1) && arg.closed_n(m)
-    ensures body.inst_at(arg, j).closed_n(m + j)
+    requires body.ClosedN(m + j + 1) && arg.ClosedN(m)
+    ensures body.instN(arg, j).ClosedN(m + j)
 {
     match body {
-        VExpr::BVar(i) => {
+        VExpr::bvar(i) => {
             inst_var_closed_n(i, arg, m, j);
-            by crush([VExpr::closed_n, VExpr::inst_at])
+            by crush([VExpr::ClosedN, VExpr::instN])
         }
-        VExpr::Sort(_) | VExpr::Const(_, _) => by crush([VExpr::closed_n, VExpr::inst_at]),
-        VExpr::App(f, a) => {
+        VExpr::sort(_) | VExpr::r#const(_, _) => by crush([VExpr::ClosedN, VExpr::instN]),
+        VExpr::app(f, a) => {
             closed_n_inst_at(f, arg, m, j);
             closed_n_inst_at(a, arg, m, j);
-            by crush([VExpr::closed_n, VExpr::inst_at])
+            by crush([VExpr::ClosedN, VExpr::instN])
         }
-        VExpr::Lam(ty, b) | VExpr::ForallE(ty, b) => {
+        VExpr::proj(_, _, s) => {
+            closed_n_inst_at(s, arg, m, j);
+            by crush([VExpr::ClosedN, VExpr::instN])
+        }
+        VExpr::lam(ty, b) | VExpr::forallE(ty, b) => {
             closed_n_inst_at(ty, arg, m, j);
             closed_n_inst_at(b, arg, m, j + 1);
-            by crush([VExpr::closed_n, VExpr::inst_at])
+            by crush([VExpr::ClosedN, VExpr::instN])
         }
     }
 }
 
-/// Specialization of `closed_n_inst_at` at `j = 0`: `body.closed_n(k + 1) && arg.closed_n(k) ==> body.inst(arg).closed_n(k)`.
+/// Specialization of `closed_n_inst_at` at `j = 0`: `body.ClosedN(k + 1) && arg.ClosedN(k) ==> body.inst(arg).ClosedN(k)`.
 pub law closed_n_inst(body: VExpr, arg: VExpr, k: Nat)
-    requires body.closed_n(k + 1) && arg.closed_n(k)
-    ensures body.inst(arg).closed_n(k)
+    requires body.ClosedN(k + 1) && arg.ClosedN(k)
+    ensures body.inst(arg).ClosedN(k)
 {
     closed_n_inst_at(body, arg, k, 0);
     by crush([VExpr::inst])
@@ -1303,101 +1309,105 @@ pub law closed_n_inst(body: VExpr, arg: VExpr, k: Nat)
 /// Helper for `lift_n_swap` on `BVar(i)`.
 pub law lift_var_swap(n1: Nat, n2: Nat, i: Nat, k1: Nat, k2: Nat)
     requires k1 <= k2
-    ensures lift_var(n2, lift_var(n1, i, k1), n1 + k2) == lift_var(n1, lift_var(n2, i, k2), k1)
+    ensures liftVar(n2, liftVar(n1, i, k1), n1 + k2) == liftVar(n1, liftVar(n2, i, k2), k1)
 {
     if i < k1 {
-        assert(lift_var(n1, i, k1) == i);
+        assert(liftVar(n1, i, k1) == i);
         assert(i < k2);
         assert(k2 <= n1 + k2);
         assert(i < n1 + k2);
-        by crush([lift_var])
+        by crush([liftVar])
     } else if i < k2 {
-        assert(lift_var(n1, i, k1) == n1 + i);
+        assert(liftVar(n1, i, k1) == n1 + i);
         assert(n1 + i < n1 + k2);
-        assert(lift_var(n2, i, k2) == i);
-        by crush([lift_var])
+        assert(liftVar(n2, i, k2) == i);
+        by crush([liftVar])
     } else {
-        assert(lift_var(n1, i, k1) == n1 + i);
+        assert(liftVar(n1, i, k1) == n1 + i);
         assert(n1 + k2 <= n1 + i);
-        assert(lift_var(n2, i, k2) == n2 + i);
+        assert(liftVar(n2, i, k2) == n2 + i);
         assert(i <= n2 + i);
         assert(k1 <= n2 + i);
         assert(n2 + (n1 + i) == n1 + (n2 + i));
-        by crush([lift_var])
+        by crush([liftVar])
     }
 }
 
-/// Commutation of two lifts at separated cutoffs: `e.lift_n(n1, k1).lift_n(n2, n1 + k2) == e.lift_n(n2, k2).lift_n(n1, k1)` for `k1 <= k2`.
+/// Commutation of two lifts at separated cutoffs: `e.liftN(n1, k1).liftN(n2, n1 + k2) == e.liftN(n2, k2).liftN(n1, k1)` for `k1 <= k2`.
 pub law lift_n_swap(e: VExpr, n1: Nat, n2: Nat, k1: Nat, k2: Nat)
     requires k1 <= k2
-    ensures e.lift_n(n1, k1).lift_n(n2, n1 + k2) == e.lift_n(n2, k2).lift_n(n1, k1)
+    ensures e.liftN(n1, k1).liftN(n2, n1 + k2) == e.liftN(n2, k2).liftN(n1, k1)
 {
     match e {
-        VExpr::BVar(i) => {
+        VExpr::bvar(i) => {
             lift_var_swap(n1, n2, i, k1, k2);
-            by crush([VExpr::lift_n])
+            by crush([VExpr::liftN])
         }
-        VExpr::Sort(_) | VExpr::Const(_, _) => by crush([VExpr::lift_n]),
-        VExpr::App(f, a) => {
+        VExpr::sort(_) | VExpr::r#const(_, _) => by crush([VExpr::liftN]),
+        VExpr::app(f, a) => {
             lift_n_swap(f, n1, n2, k1, k2);
             lift_n_swap(a, n1, n2, k1, k2);
-            by crush([VExpr::lift_n])
+            by crush([VExpr::liftN])
         }
-        VExpr::Lam(ty, body) | VExpr::ForallE(ty, body) => {
+        VExpr::proj(_, _, s) => {
+            lift_n_swap(s, n1, n2, k1, k2);
+            by crush([VExpr::liftN])
+        }
+        VExpr::lam(ty, body) | VExpr::forallE(ty, body) => {
             lift_n_swap(ty, n1, n2, k1, k2);
             lift_n_swap(body, n1, n2, k1 + 1, k2 + 1);
-            by crush([VExpr::lift_n])
+            by crush([VExpr::liftN])
         }
     }
 }
 
 /// Helper for `inst_at_lift_n_comm` on `BVar(i)`.
 pub law inst_var_lift_n_comm(i: Nat, val: VExpr, delta: Nat, m: Nat, j: Nat)
-    ensures inst_var(i, val, j).lift_n(delta, m + j)
-        == inst_var(lift_var(delta, i, m + j + 1), val.lift_n(delta, m), j)
+    ensures VExpr::instVar(i, val, j).liftN(delta, m + j)
+        == VExpr::instVar(liftVar(delta, i, m + j + 1), val.liftN(delta, m), j)
 {
     if i < j {
         assert(j <= m + j);
         assert(i < m + j);
         assert(i < m + j + 1);
-        assert(inst_var(i, val, j) == VExpr::BVar(i));
-        assert(VExpr::BVar(i).lift_n(delta, m + j) == VExpr::BVar(lift_var(delta, i, m + j)));
-        assert(lift_var(delta, i, m + j) == i);
-        assert(lift_var(delta, i, m + j + 1) == i);
-        assert(inst_var(i, val.lift_n(delta, m), j) == VExpr::BVar(i));
+        assert(VExpr::instVar(i, val, j) == VExpr::bvar(i));
+        assert(VExpr::bvar(i).liftN(delta, m + j) == VExpr::bvar(liftVar(delta, i, m + j)));
+        assert(liftVar(delta, i, m + j) == i);
+        assert(liftVar(delta, i, m + j + 1) == i);
+        assert(VExpr::instVar(i, val.liftN(delta, m), j) == VExpr::bvar(i));
         by crush
     } else if i == j {
         assert(j <= m + j);
         assert(i < m + j + 1);
-        assert(inst_var(i, val, j) == val.lift_n(j, 0));
-        assert(lift_var(delta, i, m + j + 1) == i);
-        assert(inst_var(i, val.lift_n(delta, m), j) == val.lift_n(delta, m).lift_n(j, 0));
+        assert(VExpr::instVar(i, val, j) == val.liftN(j, 0));
+        assert(liftVar(delta, i, m + j + 1) == i);
+        assert(VExpr::instVar(i, val.liftN(delta, m), j) == val.liftN(delta, m).liftN(j, 0));
         lift_n_swap(val, j, delta, 0, m);
         assert(j + m == m + j);
-        assert(val.lift_n(j, 0).lift_n(delta, j + m) == val.lift_n(j, 0).lift_n(delta, m + j));
+        assert(val.liftN(j, 0).liftN(delta, j + m) == val.liftN(j, 0).liftN(delta, m + j));
         by crush
     } else {
         nat_gt_of_not_lt_ne(i, j);
         nat_pos_of_lt(j, i);
-        assert(inst_var(i, val, j) == VExpr::BVar(i - 1));
-        assert(VExpr::BVar(i - 1).lift_n(delta, m + j) == VExpr::BVar(lift_var(delta, i - 1, m + j)));
+        assert(VExpr::instVar(i, val, j) == VExpr::bvar(i - 1));
+        assert(VExpr::bvar(i - 1).liftN(delta, m + j) == VExpr::bvar(liftVar(delta, i - 1, m + j)));
         if i < m + j + 1 {
             nat_sub1_lt_of_lt_succ(i, m + j);
-            assert(lift_var(delta, i - 1, m + j) == i - 1);
-            assert(lift_var(delta, i, m + j + 1) == i);
-            assert(inst_var(i, val.lift_n(delta, m), j) == VExpr::BVar(i - 1));
+            assert(liftVar(delta, i - 1, m + j) == i - 1);
+            assert(liftVar(delta, i, m + j + 1) == i);
+            assert(VExpr::instVar(i, val.liftN(delta, m), j) == VExpr::bvar(i - 1));
             by crush
         } else {
             assert(m + j + 1 <= i);
             assert(m + j < i);
             expr_nat_le_sub1_of_lt(i, m + j);
-            assert(lift_var(delta, i - 1, m + j) == delta + (i - 1));
-            assert(lift_var(delta, i, m + j + 1) == delta + i);
+            assert(liftVar(delta, i - 1, m + j) == delta + (i - 1));
+            assert(liftVar(delta, i, m + j + 1) == delta + i);
             assert(i <= delta + i);
             assert(j < delta + i);
             assert(!(delta + i < j));
             assert(delta + i != j);
-            assert(inst_var(delta + i, val.lift_n(delta, m), j) == VExpr::BVar((delta + i) - 1));
+            assert(VExpr::instVar(delta + i, val.liftN(delta, m), j) == VExpr::bvar((delta + i) - 1));
             nat_add_sub1(delta, i);
             by crush
         }
@@ -1405,34 +1415,38 @@ pub law inst_var_lift_n_comm(i: Nat, val: VExpr, delta: Nat, m: Nat, j: Nat)
 }
 
 /// Lifting commutes with substitution at or below the lift cutoff:
-/// `body.inst_at(val, j).lift_n(delta, m + j) == body.lift_n(delta, m + j + 1).inst_at(val.lift_n(delta, m), j)`.
+/// `body.instN(val, j).liftN(delta, m + j) == body.liftN(delta, m + j + 1).instN(val.liftN(delta, m), j)`.
 pub law inst_at_lift_n_comm(body: VExpr, val: VExpr, delta: Nat, m: Nat, j: Nat)
-    ensures body.inst_at(val, j).lift_n(delta, m + j)
-        == body.lift_n(delta, m + j + 1).inst_at(val.lift_n(delta, m), j)
+    ensures body.instN(val, j).liftN(delta, m + j)
+        == body.liftN(delta, m + j + 1).instN(val.liftN(delta, m), j)
 {
     match body {
-        VExpr::BVar(i) => {
+        VExpr::bvar(i) => {
             inst_var_lift_n_comm(i, val, delta, m, j);
-            by crush([VExpr::inst_at, VExpr::lift_n])
+            by crush([VExpr::instN, VExpr::liftN])
         }
-        VExpr::Sort(_) | VExpr::Const(_, _) => by crush([VExpr::inst_at, VExpr::lift_n]),
-        VExpr::App(f, a) => {
+        VExpr::sort(_) | VExpr::r#const(_, _) => by crush([VExpr::instN, VExpr::liftN]),
+        VExpr::app(f, a) => {
             inst_at_lift_n_comm(f, val, delta, m, j);
             inst_at_lift_n_comm(a, val, delta, m, j);
-            by crush([VExpr::inst_at, VExpr::lift_n])
+            by crush([VExpr::instN, VExpr::liftN])
         }
-        VExpr::Lam(ty, b) | VExpr::ForallE(ty, b) => {
+        VExpr::proj(_, _, s) => {
+            inst_at_lift_n_comm(s, val, delta, m, j);
+            by crush([VExpr::instN, VExpr::liftN])
+        }
+        VExpr::lam(ty, b) | VExpr::forallE(ty, b) => {
             inst_at_lift_n_comm(ty, val, delta, m, j);
             inst_at_lift_n_comm(b, val, delta, m, j + 1);
-            by crush([VExpr::inst_at, VExpr::lift_n])
+            by crush([VExpr::instN, VExpr::liftN])
         }
     }
 }
 
 /// Specialization of `inst_at_lift_n_comm` at `j = 0` (used for `LetE` zeta-commutation with `lift_n`).
 pub law inst_lift_n_comm(body: VExpr, val: VExpr, delta: Nat, start: Nat)
-    ensures body.inst(val).lift_n(delta, start)
-        == body.lift_n(delta, start + 1).inst(val.lift_n(delta, start))
+    ensures body.inst(val).liftN(delta, start)
+        == body.liftN(delta, start + 1).inst(val.liftN(delta, start))
 {
     inst_at_lift_n_comm(body, val, delta, start, 0);
     by crush([VExpr::inst])
@@ -1440,8 +1454,8 @@ pub law inst_lift_n_comm(body: VExpr, val: VExpr, delta: Nat, start: Nat)
 
 /// Helper for `lift_n_inst_at_above` on `BVar(x)`.
 pub law lift_var_inst_above(x: Nat, arg: VExpr, n: Nat, m: Nat, j: Nat)
-    ensures inst_var(lift_var(n, x, j), arg, n + m + j)
-        == inst_var(x, arg, m + j).lift_n(n, j)
+    ensures VExpr::instVar(liftVar(n, x, j), arg, n + m + j)
+        == VExpr::instVar(x, arg, m + j).liftN(n, j)
 {
     if x < j {
         assert(j <= m + j);
@@ -1450,29 +1464,29 @@ pub law lift_var_inst_above(x: Nat, arg: VExpr, n: Nat, m: Nat, j: Nat)
         nat_le_of_eq(n + (m + j), n + m + j);
         assert(x < m + j);
         assert(x < n + m + j);
-        assert(lift_var(n, x, j) == x);
-        assert(inst_var(x, arg, n + m + j) == VExpr::BVar(x));
-        assert(inst_var(x, arg, m + j) == VExpr::BVar(x));
-        assert(VExpr::BVar(x).lift_n(n, j) == VExpr::BVar(lift_var(n, x, j)));
+        assert(liftVar(n, x, j) == x);
+        assert(VExpr::instVar(x, arg, n + m + j) == VExpr::bvar(x));
+        assert(VExpr::instVar(x, arg, m + j) == VExpr::bvar(x));
+        assert(VExpr::bvar(x).liftN(n, j) == VExpr::bvar(liftVar(n, x, j)));
         by crush
     } else if x < m + j {
-        assert(lift_var(n, x, j) == n + x);
+        assert(liftVar(n, x, j) == n + x);
         assert(n + x < n + (m + j));
         assert(n + (m + j) == n + m + j);
         expr_nat_lt_rw_r(n + x, n + (m + j), n + m + j);
-        assert(inst_var(n + x, arg, n + m + j) == VExpr::BVar(n + x));
-        assert(inst_var(x, arg, m + j) == VExpr::BVar(x));
-        assert(VExpr::BVar(x).lift_n(n, j) == VExpr::BVar(lift_var(n, x, j)));
+        assert(VExpr::instVar(n + x, arg, n + m + j) == VExpr::bvar(n + x));
+        assert(VExpr::instVar(x, arg, m + j) == VExpr::bvar(x));
+        assert(VExpr::bvar(x).liftN(n, j) == VExpr::bvar(liftVar(n, x, j)));
         by crush
     } else if x == m + j {
-        assert(lift_var(n, x, j) == n + (m + j));
+        assert(liftVar(n, x, j) == n + (m + j));
         assert(n + (m + j) == n + m + j);
         assert(j <= m + j);
-        assert(inst_var(n + m + j, arg, n + m + j) == arg.lift_n(n + m + j, 0));
-        assert(inst_var(x, arg, m + j) == arg.lift_n(m + j, 0));
+        assert(VExpr::instVar(n + m + j, arg, n + m + j) == arg.liftN(n + m + j, 0));
+        assert(VExpr::instVar(x, arg, m + j) == arg.liftN(m + j, 0));
         lift_n_compose(arg, m + j, n, 0, j);
         assert((m + j) + n == n + m + j);
-        assert(arg.lift_n((m + j) + n, 0) == arg.lift_n(n + m + j, 0));
+        assert(arg.liftN((m + j) + n, 0) == arg.liftN(n + m + j, 0));
         by crush
     } else {
         nat_gt_of_not_lt_ne(x, m + j);
@@ -1480,41 +1494,45 @@ pub law lift_var_inst_above(x: Nat, arg: VExpr, n: Nat, m: Nat, j: Nat)
         assert(j <= m + j);
         assert(j < x);
         expr_nat_le_sub1_of_lt(x, j);
-        assert(lift_var(n, x, j) == n + x);
+        assert(liftVar(n, x, j) == n + x);
         assert(n + (m + j) < n + x);
         assert(n + m + j == n + (m + j));
         nat_lt_rw_l(n + (m + j), n + x, n + m + j);
         assert(!(n + x < n + m + j));
         assert(n + x != n + m + j);
-        assert(inst_var(n + x, arg, n + m + j) == VExpr::BVar((n + x) - 1));
-        assert(inst_var(x, arg, m + j) == VExpr::BVar(x - 1));
-        assert(VExpr::BVar(x - 1).lift_n(n, j) == VExpr::BVar(lift_var(n, x - 1, j)));
-        assert(lift_var(n, x - 1, j) == n + (x - 1));
+        assert(VExpr::instVar(n + x, arg, n + m + j) == VExpr::bvar((n + x) - 1));
+        assert(VExpr::instVar(x, arg, m + j) == VExpr::bvar(x - 1));
+        assert(VExpr::bvar(x - 1).liftN(n, j) == VExpr::bvar(liftVar(n, x - 1, j)));
+        assert(liftVar(n, x - 1, j) == n + (x - 1));
         nat_add_sub1(n, x);
         by crush
     }
 }
 
 /// Substitution above a shifted region commutes with the shift:
-/// `e.lift_n(n, j).inst_at(arg, n + m + j) == e.inst_at(arg, m + j).lift_n(n, j)`.
+/// `e.liftN(n, j).instN(arg, n + m + j) == e.instN(arg, m + j).liftN(n, j)`.
 pub law lift_n_inst_at_above(e: VExpr, arg: VExpr, n: Nat, m: Nat, j: Nat)
-    ensures e.lift_n(n, j).inst_at(arg, n + m + j) == e.inst_at(arg, m + j).lift_n(n, j)
+    ensures e.liftN(n, j).instN(arg, n + m + j) == e.instN(arg, m + j).liftN(n, j)
 {
     match e {
-        VExpr::BVar(x) => {
+        VExpr::bvar(x) => {
             lift_var_inst_above(x, arg, n, m, j);
-            by crush([VExpr::lift_n, VExpr::inst_at])
+            by crush([VExpr::liftN, VExpr::instN])
         }
-        VExpr::Sort(_) | VExpr::Const(_, _) => by crush([VExpr::lift_n, VExpr::inst_at]),
-        VExpr::App(f, a) => {
+        VExpr::sort(_) | VExpr::r#const(_, _) => by crush([VExpr::liftN, VExpr::instN]),
+        VExpr::app(f, a) => {
             lift_n_inst_at_above(f, arg, n, m, j);
             lift_n_inst_at_above(a, arg, n, m, j);
-            by crush([VExpr::lift_n, VExpr::inst_at])
+            by crush([VExpr::liftN, VExpr::instN])
         }
-        VExpr::Lam(ty, b) | VExpr::ForallE(ty, b) => {
+        VExpr::proj(_, _, s) => {
+            lift_n_inst_at_above(s, arg, n, m, j);
+            by crush([VExpr::liftN, VExpr::instN])
+        }
+        VExpr::lam(ty, b) | VExpr::forallE(ty, b) => {
             lift_n_inst_at_above(ty, arg, n, m, j);
             lift_n_inst_at_above(b, arg, n, m, j + 1);
-            by crush([VExpr::lift_n, VExpr::inst_at])
+            by crush([VExpr::liftN, VExpr::instN])
         }
     }
 }
@@ -1522,102 +1540,106 @@ pub law lift_n_inst_at_above(e: VExpr, arg: VExpr, n: Nat, m: Nat, j: Nat)
 /// Helper for `lift_n_inst_at_cancel` on `BVar(x)`.
 pub law lift_var_inst_cancel(x: Nat, val: VExpr, n: Nat, d: Nat, j: Nat)
     requires d <= n
-    ensures inst_var(lift_var(n + 1, x, j), val, d + j) == VExpr::BVar(lift_var(n, x, j))
+    ensures VExpr::instVar(liftVar(n + 1, x, j), val, d + j) == VExpr::bvar(liftVar(n, x, j))
 {
     if x < j {
         assert(j <= d + j);
         assert(x < d + j);
-        assert(lift_var(n + 1, x, j) == x);
-        assert(lift_var(n, x, j) == x);
-        assert(inst_var(x, val, d + j) == VExpr::BVar(x));
+        assert(liftVar(n + 1, x, j) == x);
+        assert(liftVar(n, x, j) == x);
+        assert(VExpr::instVar(x, val, d + j) == VExpr::bvar(x));
         by crush
     } else {
-        assert(lift_var(n + 1, x, j) == (n + 1) + x);
-        assert(lift_var(n, x, j) == n + x);
+        assert(liftVar(n + 1, x, j) == (n + 1) + x);
+        assert(liftVar(n, x, j) == n + x);
         nat_lt_succ_add(x, n, d, j);
         assert(!((n + 1) + x < d + j));
         assert((n + 1) + x != d + j);
-        assert(inst_var((n + 1) + x, val, d + j) == VExpr::BVar(((n + 1) + x) - 1));
+        assert(VExpr::instVar((n + 1) + x, val, d + j) == VExpr::bvar(((n + 1) + x) - 1));
         nat_succ_add_sub1(x, n);
         by crush
     }
 }
 
 /// Instantiating inside a freshly shifted gap cancels one shift:
-/// `d <= n ==> e.lift_n(n + 1, j).inst_at(val, d + j) == e.lift_n(n, j)`.
+/// `d <= n ==> e.liftN(n + 1, j).instN(val, d + j) == e.liftN(n, j)`.
 pub law lift_n_inst_at_cancel(e: VExpr, val: VExpr, n: Nat, d: Nat, j: Nat)
     requires d <= n
-    ensures e.lift_n(n + 1, j).inst_at(val, d + j) == e.lift_n(n, j)
+    ensures e.liftN(n + 1, j).instN(val, d + j) == e.liftN(n, j)
 {
     match e {
-        VExpr::BVar(x) => {
+        VExpr::bvar(x) => {
             lift_var_inst_cancel(x, val, n, d, j);
-            by crush([VExpr::lift_n, VExpr::inst_at])
+            by crush([VExpr::liftN, VExpr::instN])
         }
-        VExpr::Sort(_) | VExpr::Const(_, _) => by crush([VExpr::lift_n, VExpr::inst_at]),
-        VExpr::App(f, a) => {
+        VExpr::sort(_) | VExpr::r#const(_, _) => by crush([VExpr::liftN, VExpr::instN]),
+        VExpr::app(f, a) => {
             lift_n_inst_at_cancel(f, val, n, d, j);
             lift_n_inst_at_cancel(a, val, n, d, j);
-            by crush([VExpr::lift_n, VExpr::inst_at])
+            by crush([VExpr::liftN, VExpr::instN])
         }
-        VExpr::Lam(ty, b) | VExpr::ForallE(ty, b) => {
+        VExpr::proj(_, _, s) => {
+            lift_n_inst_at_cancel(s, val, n, d, j);
+            by crush([VExpr::liftN, VExpr::instN])
+        }
+        VExpr::lam(ty, b) | VExpr::forallE(ty, b) => {
             lift_n_inst_at_cancel(ty, val, n, d, j);
             lift_n_inst_at_cancel(b, val, n, d, j + 1);
-            by crush([VExpr::lift_n, VExpr::inst_at])
+            by crush([VExpr::liftN, VExpr::instN])
         }
     }
 }
 
 /// Helper for `inst_at_comm` on `BVar(i)`.
 pub law inst_var_comm(i: Nat, val: VExpr, arg: VExpr, k: Nat, m: Nat)
-    ensures inst_var(i, val, k).inst_at(arg, m + k)
-        == inst_var(i, arg, m + k + 1).inst_at(val.inst_at(arg, m), k)
+    ensures VExpr::instVar(i, val, k).instN(arg, m + k)
+        == VExpr::instVar(i, arg, m + k + 1).instN(val.instN(arg, m), k)
 {
     if i < k {
         assert(k <= m + k);
         assert(i < m + k);
         assert(i < m + k + 1);
-        assert(inst_var(i, val, k) == VExpr::BVar(i));
-        assert(inst_var(i, arg, m + k + 1) == VExpr::BVar(i));
-        assert(VExpr::BVar(i).inst_at(arg, m + k) == inst_var(i, arg, m + k));
-        assert(VExpr::BVar(i).inst_at(val.inst_at(arg, m), k) == inst_var(i, val.inst_at(arg, m), k));
-        assert(inst_var(i, arg, m + k) == VExpr::BVar(i));
-        assert(inst_var(i, val.inst_at(arg, m), k) == VExpr::BVar(i));
+        assert(VExpr::instVar(i, val, k) == VExpr::bvar(i));
+        assert(VExpr::instVar(i, arg, m + k + 1) == VExpr::bvar(i));
+        assert(VExpr::bvar(i).instN(arg, m + k) == VExpr::instVar(i, arg, m + k));
+        assert(VExpr::bvar(i).instN(val.instN(arg, m), k) == VExpr::instVar(i, val.instN(arg, m), k));
+        assert(VExpr::instVar(i, arg, m + k) == VExpr::bvar(i));
+        assert(VExpr::instVar(i, val.instN(arg, m), k) == VExpr::bvar(i));
         by crush
     } else if i == k {
         assert(k <= m + k);
         assert(i < m + k + 1);
-        assert(inst_var(i, val, k) == val.lift_n(k, 0));
-        assert(inst_var(i, arg, m + k + 1) == VExpr::BVar(i));
-        assert(VExpr::BVar(i).inst_at(val.inst_at(arg, m), k) == inst_var(i, val.inst_at(arg, m), k));
-        assert(inst_var(i, val.inst_at(arg, m), k) == val.inst_at(arg, m).lift_n(k, 0));
+        assert(VExpr::instVar(i, val, k) == val.liftN(k, 0));
+        assert(VExpr::instVar(i, arg, m + k + 1) == VExpr::bvar(i));
+        assert(VExpr::bvar(i).instN(val.instN(arg, m), k) == VExpr::instVar(i, val.instN(arg, m), k));
+        assert(VExpr::instVar(i, val.instN(arg, m), k) == val.instN(arg, m).liftN(k, 0));
         lift_n_inst_at_above(val, arg, k, m, 0);
         assert(k + m == m + k);
-        assert(val.lift_n(k, 0).inst_at(arg, k + m) == val.lift_n(k, 0).inst_at(arg, m + k));
+        assert(val.liftN(k, 0).instN(arg, k + m) == val.liftN(k, 0).instN(arg, m + k));
         by crush
     } else if i < m + k + 1 {
         nat_gt_of_not_lt_ne(i, k);
         nat_pos_of_lt(k, i);
         nat_sub1_lt_of_lt_succ(i, m + k);
-        assert(inst_var(i, val, k) == VExpr::BVar(i - 1));
-        assert(VExpr::BVar(i - 1).inst_at(arg, m + k) == inst_var(i - 1, arg, m + k));
-        assert(inst_var(i - 1, arg, m + k) == VExpr::BVar(i - 1));
-        assert(inst_var(i, arg, m + k + 1) == VExpr::BVar(i));
-        assert(VExpr::BVar(i).inst_at(val.inst_at(arg, m), k) == inst_var(i, val.inst_at(arg, m), k));
-        assert(inst_var(i, val.inst_at(arg, m), k) == VExpr::BVar(i - 1));
+        assert(VExpr::instVar(i, val, k) == VExpr::bvar(i - 1));
+        assert(VExpr::bvar(i - 1).instN(arg, m + k) == VExpr::instVar(i - 1, arg, m + k));
+        assert(VExpr::instVar(i - 1, arg, m + k) == VExpr::bvar(i - 1));
+        assert(VExpr::instVar(i, arg, m + k + 1) == VExpr::bvar(i));
+        assert(VExpr::bvar(i).instN(val.instN(arg, m), k) == VExpr::instVar(i, val.instN(arg, m), k));
+        assert(VExpr::instVar(i, val.instN(arg, m), k) == VExpr::bvar(i - 1));
         by crush
     } else if i == m + k + 1 {
         assert(k <= m + k);
         assert(k < m + k + 1);
         assert(!(i < k));
         assert(i != k);
-        assert(inst_var(i, val, k) == VExpr::BVar(i - 1));
+        assert(VExpr::instVar(i, val, k) == VExpr::bvar(i - 1));
         nat_add1_sub1(m + k);
         assert(i - 1 == m + k);
-        assert(VExpr::BVar(m + k).inst_at(arg, m + k) == inst_var(m + k, arg, m + k));
-        assert(inst_var(m + k, arg, m + k) == arg.lift_n(m + k, 0));
-        assert(inst_var(i, arg, m + k + 1) == arg.lift_n(m + k + 1, 0));
-        lift_n_inst_at_cancel(arg, val.inst_at(arg, m), m + k, k, 0);
+        assert(VExpr::bvar(m + k).instN(arg, m + k) == VExpr::instVar(m + k, arg, m + k));
+        assert(VExpr::instVar(m + k, arg, m + k) == arg.liftN(m + k, 0));
+        assert(VExpr::instVar(i, arg, m + k + 1) == arg.liftN(m + k + 1, 0));
+        lift_n_inst_at_cancel(arg, val.instN(arg, m), m + k, k, 0);
         by crush
     } else {
         nat_gt_of_not_lt_ne(i, m + k + 1);
@@ -1626,51 +1648,55 @@ pub law inst_var_comm(i: Nat, val: VExpr, arg: VExpr, k: Nat, m: Nat)
         assert(k < i);
         assert(!(i < k));
         assert(i != k);
-        assert(inst_var(i, val, k) == VExpr::BVar(i - 1));
-        assert(inst_var(i, arg, m + k + 1) == VExpr::BVar(i - 1));
+        assert(VExpr::instVar(i, val, k) == VExpr::bvar(i - 1));
+        assert(VExpr::instVar(i, arg, m + k + 1) == VExpr::bvar(i - 1));
         nat_lt_sub1_of_succ_lt(i, m + k);
         assert(k < i - 1);
         assert(!(i - 1 < m + k));
         assert(i - 1 != m + k);
         assert(!(i - 1 < k));
         assert(i - 1 != k);
-        assert(VExpr::BVar(i - 1).inst_at(arg, m + k) == inst_var(i - 1, arg, m + k));
-        assert(VExpr::BVar(i - 1).inst_at(val.inst_at(arg, m), k) == inst_var(i - 1, val.inst_at(arg, m), k));
-        assert(inst_var(i - 1, arg, m + k) == VExpr::BVar((i - 1) - 1));
-        assert(inst_var(i - 1, val.inst_at(arg, m), k) == VExpr::BVar((i - 1) - 1));
+        assert(VExpr::bvar(i - 1).instN(arg, m + k) == VExpr::instVar(i - 1, arg, m + k));
+        assert(VExpr::bvar(i - 1).instN(val.instN(arg, m), k) == VExpr::instVar(i - 1, val.instN(arg, m), k));
+        assert(VExpr::instVar(i - 1, arg, m + k) == VExpr::bvar((i - 1) - 1));
+        assert(VExpr::instVar(i - 1, val.instN(arg, m), k) == VExpr::bvar((i - 1) - 1));
         by crush
     }
 }
 
 /// Classical de Bruijn substitution commutation lemma:
-/// `body.inst_at(val, k).inst_at(arg, m + k) == body.inst_at(arg, m + k + 1).inst_at(val.inst_at(arg, m), k)`.
+/// `body.instN(val, k).instN(arg, m + k) == body.instN(arg, m + k + 1).instN(val.instN(arg, m), k)`.
 pub law inst_at_comm(body: VExpr, val: VExpr, arg: VExpr, k: Nat, m: Nat)
-    ensures body.inst_at(val, k).inst_at(arg, m + k)
-        == body.inst_at(arg, m + k + 1).inst_at(val.inst_at(arg, m), k)
+    ensures body.instN(val, k).instN(arg, m + k)
+        == body.instN(arg, m + k + 1).instN(val.instN(arg, m), k)
 {
     match body {
-        VExpr::BVar(i) => {
+        VExpr::bvar(i) => {
             inst_var_comm(i, val, arg, k, m);
-            by crush([VExpr::inst_at])
+            by crush([VExpr::instN])
         }
-        VExpr::Sort(_) | VExpr::Const(_, _) => by crush([VExpr::inst_at]),
-        VExpr::App(f, a) => {
+        VExpr::sort(_) | VExpr::r#const(_, _) => by crush([VExpr::instN]),
+        VExpr::app(f, a) => {
             inst_at_comm(f, val, arg, k, m);
             inst_at_comm(a, val, arg, k, m);
-            by crush([VExpr::inst_at])
+            by crush([VExpr::instN])
         }
-        VExpr::Lam(ty, b) | VExpr::ForallE(ty, b) => {
+        VExpr::proj(_, _, s) => {
+            inst_at_comm(s, val, arg, k, m);
+            by crush([VExpr::instN])
+        }
+        VExpr::lam(ty, b) | VExpr::forallE(ty, b) => {
             inst_at_comm(ty, val, arg, k, m);
             inst_at_comm(b, val, arg, k + 1, m);
-            by crush([VExpr::inst_at])
+            by crush([VExpr::instN])
         }
     }
 }
 
 /// Specialization of `inst_at_comm` at `k = 0` (used for `LetE` zeta-commutation with `inst_at`).
 pub law inst_comm_inst_at(body: VExpr, val: VExpr, arg: VExpr, off: Nat)
-    ensures body.inst(val).inst_at(arg, off)
-        == body.inst_at(arg, off + 1).inst(val.inst_at(arg, off))
+    ensures body.inst(val).instN(arg, off)
+        == body.instN(arg, off + 1).inst(val.instN(arg, off))
 {
     inst_at_comm(body, val, arg, 0, off);
     by crush([VExpr::inst])
@@ -1678,11 +1704,11 @@ pub law inst_comm_inst_at(body: VExpr, val: VExpr, arg: VExpr, off: Nat)
 
 /// `inst_args_at` at offset `0` coincides identically with `inst_args`.
 pub law inst_args_at_zero(body: VExpr, args: Seq<VExpr>)
-    ensures inst_args_at(body, args, 0) == inst_args(body, args)
+    ensures inst_args_at(body, args, 0) == VExpr::insts(body, args)
     decreases args.len()
 {
     if args.len() == 0 {
-        by crush([inst_args_at, inst_args])
+        by crush([inst_args_at, VExpr::insts])
     } else {
         inst_args_at_zero(body, args.subrange(1, args.len()));
         by crush([inst_args_at, inst_args, VExpr::inst])
@@ -1691,7 +1717,7 @@ pub law inst_args_at_zero(body: VExpr, args: Seq<VExpr>)
 
 /// Closed expressions at cutoff `<= off` are untouched by `inst_args_at(_, args, off)`.
 pub law inst_args_at_closed_noop(e: VExpr, args: Seq<VExpr>, k: Nat, off: Nat)
-    requires e.closed_n(k) && k <= off
+    requires e.ClosedN(k) && k <= off
     ensures inst_args_at(e, args, off) == e
     decreases args.len()
 {
@@ -1706,43 +1732,43 @@ pub law inst_args_at_closed_noop(e: VExpr, args: Seq<VExpr>, k: Nat, off: Nat)
 
 /// Structural distribution of `inst_args_at` over `App`.
 pub law inst_args_at_app(f: VExpr, a: VExpr, args: Seq<VExpr>, off: Nat)
-    ensures inst_args_at(VExpr::App(f, a), args, off)
-        == VExpr::App(inst_args_at(f, args, off), inst_args_at(a, args, off))
+    ensures inst_args_at(VExpr::app(f, a), args, off)
+        == VExpr::app(inst_args_at(f, args, off), inst_args_at(a, args, off))
     decreases args.len()
 {
     if args.len() == 0 {
         by crush([inst_args_at])
     } else {
         inst_args_at_app(f, a, args.subrange(1, args.len()), off);
-        by crush([inst_args_at, VExpr::inst_at])
+        by crush([inst_args_at, VExpr::instN])
     }
 }
 
 /// Structural distribution of `inst_args_at` over `Lam`.
 pub law inst_args_at_lam(ty: VExpr, body: VExpr, args: Seq<VExpr>, off: Nat)
-    ensures inst_args_at(VExpr::Lam(ty, body), args, off)
-        == VExpr::Lam(inst_args_at(ty, args, off), inst_args_at(body, args, off + 1))
+    ensures inst_args_at(VExpr::lam(ty, body), args, off)
+        == VExpr::lam(inst_args_at(ty, args, off), inst_args_at(body, args, off + 1))
     decreases args.len()
 {
     if args.len() == 0 {
         by crush([inst_args_at])
     } else {
         inst_args_at_lam(ty, body, args.subrange(1, args.len()), off);
-        by crush([inst_args_at, VExpr::inst_at])
+        by crush([inst_args_at, VExpr::instN])
     }
 }
 
 /// Structural distribution of `inst_args_at` over `ForallE`.
 pub law inst_args_at_forall(ty: VExpr, body: VExpr, args: Seq<VExpr>, off: Nat)
-    ensures inst_args_at(VExpr::ForallE(ty, body), args, off)
-        == VExpr::ForallE(inst_args_at(ty, args, off), inst_args_at(body, args, off + 1))
+    ensures inst_args_at(VExpr::forallE(ty, body), args, off)
+        == VExpr::forallE(inst_args_at(ty, args, off), inst_args_at(body, args, off + 1))
     decreases args.len()
 {
     if args.len() == 0 {
         by crush([inst_args_at])
     } else {
         inst_args_at_forall(ty, body, args.subrange(1, args.len()), off);
-        by crush([inst_args_at, VExpr::inst_at])
+        by crush([inst_args_at, VExpr::instN])
     }
 }
 
@@ -1780,7 +1806,7 @@ pub law seq_expr_get_or_cons_succ(a0: VExpr, tl: Seq<VExpr>, i: Nat)
     }
 }
 
-/// Congruence for `seq_expr_get_or`, `VExpr::lift_n`, and `VExpr::inst_at`.
+/// Congruence for `seq_expr_get_or`, `VExpr::liftN`, and `VExpr::instN`.
 pub law seq_expr_get_eq(s: Seq<VExpr>, i: Nat, j: Nat)
     requires i == j
     ensures seq_expr_get_or(s, i) == seq_expr_get_or(s, j)
@@ -1788,57 +1814,57 @@ pub law seq_expr_get_eq(s: Seq<VExpr>, i: Nat, j: Nat)
 
 pub law vexpr_lift_n_eq(a: VExpr, b: VExpr, n: Nat, k: Nat)
     requires a == b
-    ensures a.lift_n(n, k) == b.lift_n(n, k)
+    ensures a.liftN(n, k) == b.liftN(n, k)
     by crush;
 
 pub law vexpr_inst_at_eq(a: VExpr, b: VExpr, arg: VExpr, k: Nat)
     requires a == b
-    ensures a.inst_at(arg, k) == b.inst_at(arg, k)
+    ensures a.instN(arg, k) == b.instN(arg, k)
     by crush;
 
 /// Unfolding `bvar_subst_val` in the in-range branch.
 pub law bvar_subst_val_in(idx: Nat, s: Seq<VExpr>, off: Nat)
     requires !(idx < off) && idx - off < s.len()
-    ensures bvar_subst_val(idx, s, off) == seq_expr_get_or(s, (s.len() - 1) - (idx - off)).lift_n(off, 0)
+    ensures bvar_subst_val(idx, s, off) == seq_expr_get_or(s, (s.len() - 1) - (idx - off)).liftN(off, 0)
     by crush([bvar_subst_val]);
 
 /// Unfolding `bvar_subst_val` in the out-of-range branch.
 pub law bvar_subst_val_out(idx: Nat, s: Seq<VExpr>, off: Nat)
     requires !(idx < off) && !(idx - off < s.len())
-    ensures bvar_subst_val(idx, s, off) == VExpr::BVar(idx - s.len())
+    ensures bvar_subst_val(idx, s, off) == VExpr::bvar(idx - s.len())
     by crush([bvar_subst_val]);
 
 /// Closedness of an element fetched via `seq_expr_get_or` from a closed substitution.
 pub law subst_closed_get_or(tl: Seq<VExpr>, pos: Nat)
     requires pos < tl.len() && subst_closed(tl)
-    ensures seq_expr_get_or(tl, pos).closed_n(0)
+    ensures seq_expr_get_or(tl, pos).ClosedN(0)
 {
     assert(seq_expr_get_or(tl, pos) == tl.index_at(pos));
-    assert(tl.index_at(pos).closed_n(0)) by { by crush([subst_closed]) };
+    assert(tl.index_at(pos).ClosedN(0)) by { by crush([subst_closed]) };
     by crush
 }
 
 /// Cons-step of `inst_args_at`.
 pub law inst_args_at_cons(body: VExpr, a0: VExpr, tl: Seq<VExpr>, off: Nat)
-    ensures inst_args_at(body, Seq::cons(a0, tl), off) == inst_args_at(body, tl, off).inst_at(a0, off)
+    ensures inst_args_at(body, Seq::cons(a0, tl), off) == inst_args_at(body, tl, off).instN(a0, off)
     by crush([inst_args_at, Seq::cons, Seq::subrange]);
 
 /// `bvar_subst_val` cons-step for `idx < off`.
 pub law bvar_subst_cons_lt(idx: Nat, a0: VExpr, tl: Seq<VExpr>, off: Nat)
     requires idx < off
-    ensures bvar_subst_val(idx, tl, off).inst_at(a0, off) == bvar_subst_val(idx, Seq::cons(a0, tl), off)
+    ensures bvar_subst_val(idx, tl, off).instN(a0, off) == bvar_subst_val(idx, Seq::cons(a0, tl), off)
 {
-    assert(bvar_subst_val(idx, tl, off) == VExpr::BVar(idx));
-    assert(bvar_subst_val(idx, Seq::cons(a0, tl), off) == VExpr::BVar(idx));
-    assert(VExpr::BVar(idx).inst_at(a0, off) == inst_var(idx, a0, off));
-    assert(inst_var(idx, a0, off) == VExpr::BVar(idx));
+    assert(bvar_subst_val(idx, tl, off) == VExpr::bvar(idx));
+    assert(bvar_subst_val(idx, Seq::cons(a0, tl), off) == VExpr::bvar(idx));
+    assert(VExpr::bvar(idx).instN(a0, off) == VExpr::instVar(idx, a0, off));
+    assert(VExpr::instVar(idx, a0, off) == VExpr::bvar(idx));
     by crush
 }
 
 /// `bvar_subst_val` cons-step for `off <= idx` and `idx - off < tl.len()`.
 pub law bvar_subst_cons_in(idx: Nat, a0: VExpr, tl: Seq<VExpr>, off: Nat)
     requires !(idx < off) && idx - off < tl.len() && subst_closed(tl)
-    ensures bvar_subst_val(idx, tl, off).inst_at(a0, off) == bvar_subst_val(idx, Seq::cons(a0, tl), off)
+    ensures bvar_subst_val(idx, tl, off).instN(a0, off) == bvar_subst_val(idx, Seq::cons(a0, tl), off)
 {
     let m: Nat = tl.len();
     let k: Nat = idx - off;
@@ -1870,7 +1896,7 @@ pub law bvar_subst_cons_in(idx: Nat, a0: VExpr, tl: Seq<VExpr>, off: Nat)
 /// `bvar_subst_val` cons-step for `idx - off == tl.len()`.
 pub law bvar_subst_cons_eq(idx: Nat, a0: VExpr, tl: Seq<VExpr>, off: Nat)
     requires !(idx < off) && idx - off == tl.len()
-    ensures bvar_subst_val(idx, tl, off).inst_at(a0, off) == bvar_subst_val(idx, Seq::cons(a0, tl), off)
+    ensures bvar_subst_val(idx, tl, off).instN(a0, off) == bvar_subst_val(idx, Seq::cons(a0, tl), off)
 {
     let m: Nat = tl.len();
     assert(off <= idx);
@@ -1888,17 +1914,17 @@ pub law bvar_subst_cons_eq(idx: Nat, a0: VExpr, tl: Seq<VExpr>, off: Nat)
     seq_expr_get_or_cons_zero(a0, tl);
     seq_expr_get_eq(Seq::cons(a0, tl), (Seq::cons(a0, tl).len() - 1) - (idx - off), 0);
     vexpr_lift_n_eq(seq_expr_get_or(Seq::cons(a0, tl), (Seq::cons(a0, tl).len() - 1) - (idx - off)), a0, off, 0);
-    assert(bvar_subst_val(idx, tl, off) == VExpr::BVar(off));
-    assert(VExpr::BVar(off).inst_at(a0, off) == inst_var(off, a0, off));
-    assert(inst_var(off, a0, off) == a0.lift_n(off, 0));
-    vexpr_inst_at_eq(bvar_subst_val(idx, tl, off), VExpr::BVar(off), a0, off);
+    assert(bvar_subst_val(idx, tl, off) == VExpr::bvar(off));
+    assert(VExpr::bvar(off).instN(a0, off) == VExpr::instVar(off, a0, off));
+    assert(VExpr::instVar(off, a0, off) == a0.liftN(off, 0));
+    vexpr_inst_at_eq(bvar_subst_val(idx, tl, off), VExpr::bvar(off), a0, off);
     by crush
 }
 
 /// `bvar_subst_val` cons-step for `tl.len() < idx - off`.
 pub law bvar_subst_cons_gt(idx: Nat, a0: VExpr, tl: Seq<VExpr>, off: Nat)
     requires !(idx < off) && tl.len() < idx - off
-    ensures bvar_subst_val(idx, tl, off).inst_at(a0, off) == bvar_subst_val(idx, Seq::cons(a0, tl), off)
+    ensures bvar_subst_val(idx, tl, off).instN(a0, off) == bvar_subst_val(idx, Seq::cons(a0, tl), off)
 {
     let m: Nat = tl.len();
     assert(off <= idx);
@@ -1914,16 +1940,16 @@ pub law bvar_subst_cons_gt(idx: Nat, a0: VExpr, tl: Seq<VExpr>, off: Nat)
     nat_sub_sub_1_ge(idx, m);
     bvar_subst_val_out(idx, tl, off);
     bvar_subst_val_out(idx, Seq::cons(a0, tl), off);
-    assert(VExpr::BVar(idx - m).inst_at(a0, off) == inst_var(idx - m, a0, off));
-    assert(inst_var(idx - m, a0, off) == VExpr::BVar((idx - m) - 1));
-    vexpr_inst_at_eq(bvar_subst_val(idx, tl, off), VExpr::BVar(idx - m), a0, off);
+    assert(VExpr::bvar(idx - m).instN(a0, off) == VExpr::instVar(idx - m, a0, off));
+    assert(VExpr::instVar(idx - m, a0, off) == VExpr::bvar((idx - m) - 1));
+    vexpr_inst_at_eq(bvar_subst_val(idx, tl, off), VExpr::bvar(idx - m), a0, off);
     by crush
 }
 
 /// Exact `BVar` formula for `inst_args_at` on closed substitutions (matching reverse-order `instantiate_rev`).
 pub law inst_args_at_bvar(idx: Nat, subst: Seq<VExpr>, off: Nat)
     requires subst_closed(subst)
-    ensures inst_args_at(VExpr::BVar(idx), subst, off) == bvar_subst_val(idx, subst, off)
+    ensures inst_args_at(VExpr::bvar(idx), subst, off) == bvar_subst_val(idx, subst, off)
     decreases subst.len()
 {
     if subst.len() == 0 {
@@ -1944,7 +1970,7 @@ pub law inst_args_at_bvar(idx: Nat, subst: Seq<VExpr>, off: Nat)
             }
         };
         inst_args_at_bvar(idx, tl, off);
-        inst_args_at_cons(VExpr::BVar(idx), a0, tl, off);
+        inst_args_at_cons(VExpr::bvar(idx), a0, tl, off);
         if idx < off {
             bvar_subst_cons_lt(idx, a0, tl, off);
             by crush
@@ -2585,12 +2611,12 @@ pub law expr_meta_mdata(lvl_hp: Seq<bool>, nodes: Seq<ExprNode>, meta: Seq<ExprM
 /// One-step unfolding lemmas for `denote_name_go`.
 pub law denote_name_go_str(k: Nat, nodes: Seq<NameNode>, id: Nat, p: u32, s: String)
     requires id < nodes.len() && nodes.index_at(id) == NameNode::Str(p, s)
-    ensures denote_name_go(k + 1, nodes, id) == VName::Str(denote_name_go(k, nodes, p as Nat), denote_name_str_bytes(s))
+    ensures denote_name_go(k + 1, nodes, id) == VName::str(denote_name_go(k, nodes, p as Nat), s)
     by crush([denote_name_go]);
 
 pub law denote_name_go_num(k: Nat, nodes: Seq<NameNode>, id: Nat, p: u32, n: u64)
     requires id < nodes.len() && nodes.index_at(id) == NameNode::Num(p, n)
-    ensures denote_name_go(k + 1, nodes, id) == VName::Num(denote_name_go(k, nodes, p as Nat), n as Nat)
+    ensures denote_name_go(k + 1, nodes, id) == VName::num(denote_name_go(k, nodes, p as Nat), n as Nat)
     by crush([denote_name_go]);
 
 /// Fuel-indexed monotonicity for `denote_name_go` under well-formed name arenas.
@@ -2820,7 +2846,7 @@ pub law denote_val_go_bvar(
     i: u32,
 )
     requires id < nodes.len() && nodes.index_at(id) == ExprNode::BVar(i)
-    ensures denote_val_go(k + 1, names, lvls, nodes, id) == VExpr::BVar(i as Nat)
+    ensures denote_val_go(k + 1, names, lvls, nodes, id) == VExpr::bvar(i as Nat)
     by crush([denote_val_go]);
 
 pub law denote_val_go_fvar(
@@ -2832,7 +2858,7 @@ pub law denote_val_go_fvar(
     fid: u32,
 )
     requires id < nodes.len() && nodes.index_at(id) == ExprNode::FVar(fid)
-    ensures denote_val_go(k + 1, names, lvls, nodes, id) == VExpr::BVar(0)
+    ensures denote_val_go(k + 1, names, lvls, nodes, id) == VExpr::bvar(0)
     by crush([denote_val_go]);
 
 pub law denote_val_go_sort(
@@ -2844,7 +2870,7 @@ pub law denote_val_go_sort(
     l: u32,
 )
     requires id < nodes.len() && nodes.index_at(id) == ExprNode::Sort(l)
-    ensures denote_val_go(k + 1, names, lvls, nodes, id) == VExpr::Sort(denote_level(lvls, l as Nat))
+    ensures denote_val_go(k + 1, names, lvls, nodes, id) == VExpr::sort(denote_level(lvls, l as Nat))
     by crush([denote_val_go]);
 
 pub law denote_val_go_const(
@@ -2858,7 +2884,7 @@ pub law denote_val_go_const(
 )
     requires id < nodes.len() && nodes.index_at(id) == ExprNode::Const(nid, us)
     ensures denote_val_go(k + 1, names, lvls, nodes, id)
-        == VExpr::Const(denote_name(names, nid as Nat), denote_levels(lvls, us.view()))
+        == VExpr::r#const(denote_name(names, nid as Nat), denote_levels(lvls, us.view()))
     by crush([denote_val_go]);
 
 pub law denote_val_go_lit_nat(
@@ -2882,7 +2908,7 @@ pub law denote_val_go_lit_str(
     s: String,
 )
     requires id < nodes.len() && nodes.index_at(id) == ExprNode::LitStr(s)
-    ensures denote_val_go(k + 1, names, lvls, nodes, id) == VExpr::BVar(0)
+    ensures denote_val_go(k + 1, names, lvls, nodes, id) == VExpr::bvar(0)
     by crush([denote_val_go]);
 
 pub law denote_val_go_proj(
@@ -2896,7 +2922,7 @@ pub law denote_val_go_proj(
     s: u32,
 )
     requires id < nodes.len() && nodes.index_at(id) == ExprNode::Proj(nm, idx, s)
-    ensures denote_val_go(k + 1, names, lvls, nodes, id) == VExpr::BVar(0)
+    ensures denote_val_go(k + 1, names, lvls, nodes, id) == VExpr::bvar(0)
     by crush([denote_val_go]);
 
 pub law denote_val_go_app(
@@ -2910,7 +2936,7 @@ pub law denote_val_go_app(
 )
     requires id < nodes.len() && nodes.index_at(id) == ExprNode::App(f, a)
     ensures denote_val_go(k + 1, names, lvls, nodes, id)
-        == VExpr::App(
+        == VExpr::app(
             denote_val_go(k, names, lvls, nodes, f as Nat),
             denote_val_go(k, names, lvls, nodes, a as Nat),
         )
@@ -2929,7 +2955,7 @@ pub law denote_val_go_lam(
 )
     requires id < nodes.len() && nodes.index_at(id) == ExprNode::Lam(nm, ty, body, bi)
     ensures denote_val_go(k + 1, names, lvls, nodes, id)
-        == VExpr::Lam(
+        == VExpr::lam(
             denote_val_go(k, names, lvls, nodes, ty as Nat),
             denote_val_go(k, names, lvls, nodes, body as Nat),
         )
@@ -2948,7 +2974,7 @@ pub law denote_val_go_forall(
 )
     requires id < nodes.len() && nodes.index_at(id) == ExprNode::ForallE(nm, ty, body, bi)
     ensures denote_val_go(k + 1, names, lvls, nodes, id)
-        == VExpr::ForallE(
+        == VExpr::forallE(
             denote_val_go(k, names, lvls, nodes, ty as Nat),
             denote_val_go(k, names, lvls, nodes, body as Nat),
         )
@@ -4544,7 +4570,7 @@ pub law mk_bvar_sound(
             meta.push(ExprMeta { loose_bvar_range: lbr, has_fvar: false, has_lvl_param: false }),
         )
         && denote_expr(names, lvls, nodes.push(ExprNode::BVar(idx)), nodes.len())
-            == Option::Some(VExpr::BVar(idx as Nat))
+            == Option::Some(VExpr::bvar(idx as Nat))
 {
     let nd: ExprNode = ExprNode::BVar(idx);
     let md: ExprMeta = ExprMeta { loose_bvar_range: lbr, has_fvar: false, has_lvl_param: false };
@@ -4564,7 +4590,7 @@ pub law mk_bvar_sound(
     assert(n2.index_at(nodes.len()) == ExprNode::BVar(idx));
     has_denote_go_bvar(nodes.len(), n2, nodes.len(), idx);
     denote_val_go_bvar(nodes.len(), names, lvls, n2, nodes.len(), idx);
-    denote_expr_some_intro(names, lvls, n2, nodes.len(), VExpr::BVar(idx as Nat));
+    denote_expr_some_intro(names, lvls, n2, nodes.len(), VExpr::bvar(idx as Nat));
     by crush
 }
 
@@ -4589,7 +4615,7 @@ pub law mk_sort_sound(
             }),
         )
         && denote_expr(names, lvls, nodes.push(ExprNode::Sort(lvl)), nodes.len())
-            == Option::Some(VExpr::Sort(denote_level(lvls, lvl as Nat)))
+            == Option::Some(VExpr::sort(denote_level(lvls, lvl as Nat)))
 {
     expr_dag_wf_parts(lvls, lvl_hp, nodes, meta);
     level_hp_len_eq(lvls, lvl_hp);
@@ -4616,7 +4642,7 @@ pub law mk_sort_sound(
     assert(n2.index_at(nodes.len()) == ExprNode::Sort(lvl));
     has_denote_go_sort(nodes.len(), n2, nodes.len(), lvl);
     denote_val_go_sort(nodes.len(), names, lvls, n2, nodes.len(), lvl);
-    denote_expr_some_intro(names, lvls, n2, nodes.len(), VExpr::Sort(denote_level(lvls, lvl as Nat)));
+    denote_expr_some_intro(names, lvls, n2, nodes.len(), VExpr::sort(denote_level(lvls, lvl as Nat)));
     by crush
 }
 
@@ -4643,7 +4669,7 @@ pub law mk_const_sound(
             }),
         )
         && denote_expr(names, lvls, nodes.push(ExprNode::Const(nid, us)), nodes.len())
-            == Option::Some(VExpr::Const(denote_name(names, nid as Nat), denote_levels(lvls, us.view())))
+            == Option::Some(VExpr::r#const(denote_name(names, nid as Nat), denote_levels(lvls, us.view())))
 {
     let nd: ExprNode = ExprNode::Const(nid, us);
     let md: ExprMeta = ExprMeta {
@@ -4672,7 +4698,7 @@ pub law mk_const_sound(
         lvls,
         n2,
         nodes.len(),
-        VExpr::Const(denote_name(names, nid as Nat), denote_levels(lvls, us.view())),
+        VExpr::r#const(denote_name(names, nid as Nat), denote_levels(lvls, us.view())),
     );
     by crush
 }
@@ -4862,7 +4888,7 @@ pub law mk_app_sound(
             }),
         )
         && denote_expr(names, lvls, nodes.push(ExprNode::App(f, a)), nodes.len())
-            == Option::Some(VExpr::App(df, da))
+            == Option::Some(VExpr::app(df, da))
 {
     expr_dag_wf_parts(lvls, lvl_hp, nodes, meta);
     let nd: ExprNode = ExprNode::App(f, a);
@@ -4885,8 +4911,8 @@ pub law mk_app_sound(
     nat_and1_congr(has_denote_go(nodes.len(), n2, f as Nat), 1, has_denote_go(nodes.len(), n2, a as Nat), 1);
     assert(has_denote_go(nodes.len() + 1, n2, nodes.len()) == 1) by { by crush([nat_and1]) };
     denote_val_go_app(nodes.len(), names, lvls, n2, nodes.len(), f, a);
-    assert(denote_val_go(nodes.len() + 1, names, lvls, n2, nodes.len()) == VExpr::App(df, da));
-    denote_expr_some_intro(names, lvls, n2, nodes.len(), VExpr::App(df, da));
+    assert(denote_val_go(nodes.len() + 1, names, lvls, n2, nodes.len()) == VExpr::app(df, da));
+    denote_expr_some_intro(names, lvls, n2, nodes.len(), VExpr::app(df, da));
     by crush
 }
 
@@ -4926,7 +4952,7 @@ pub law mk_lam_sound(
             }),
         )
         && denote_expr(names, lvls, nodes.push(ExprNode::Lam(nm, ty, body, bi)), nodes.len())
-            == Option::Some(VExpr::Lam(dt, db))
+            == Option::Some(VExpr::lam(dt, db))
 {
     expr_dag_wf_parts(lvls, lvl_hp, nodes, meta);
     let nd: ExprNode = ExprNode::Lam(nm, ty, body, bi);
@@ -4951,8 +4977,8 @@ pub law mk_lam_sound(
     nat_and1_congr(has_denote_go(nodes.len(), n2, ty as Nat), 1, has_denote_go(nodes.len(), n2, body as Nat), 1);
     assert(has_denote_go(nodes.len() + 1, n2, nodes.len()) == 1) by { by crush([nat_and1]) };
     denote_val_go_lam(nodes.len(), names, lvls, n2, nodes.len(), nm, ty, body, bi);
-    assert(denote_val_go(nodes.len() + 1, names, lvls, n2, nodes.len()) == VExpr::Lam(dt, db));
-    denote_expr_some_intro(names, lvls, n2, nodes.len(), VExpr::Lam(dt, db));
+    assert(denote_val_go(nodes.len() + 1, names, lvls, n2, nodes.len()) == VExpr::lam(dt, db));
+    denote_expr_some_intro(names, lvls, n2, nodes.len(), VExpr::lam(dt, db));
     by crush
 }
 
@@ -4992,7 +5018,7 @@ pub law mk_forall_sound(
             }),
         )
         && denote_expr(names, lvls, nodes.push(ExprNode::ForallE(nm, ty, body, bi)), nodes.len())
-            == Option::Some(VExpr::ForallE(dt, db))
+            == Option::Some(VExpr::forallE(dt, db))
 {
     expr_dag_wf_parts(lvls, lvl_hp, nodes, meta);
     let nd: ExprNode = ExprNode::ForallE(nm, ty, body, bi);
@@ -5017,8 +5043,8 @@ pub law mk_forall_sound(
     nat_and1_congr(has_denote_go(nodes.len(), n2, ty as Nat), 1, has_denote_go(nodes.len(), n2, body as Nat), 1);
     assert(has_denote_go(nodes.len() + 1, n2, nodes.len()) == 1) by { by crush([nat_and1]) };
     denote_val_go_forall(nodes.len(), names, lvls, n2, nodes.len(), nm, ty, body, bi);
-    assert(denote_val_go(nodes.len() + 1, names, lvls, n2, nodes.len()) == VExpr::ForallE(dt, db));
-    denote_expr_some_intro(names, lvls, n2, nodes.len(), VExpr::ForallE(dt, db));
+    assert(denote_val_go(nodes.len() + 1, names, lvls, n2, nodes.len()) == VExpr::forallE(dt, db));
+    denote_expr_some_intro(names, lvls, n2, nodes.len(), VExpr::forallE(dt, db));
     by crush
 }
 
@@ -5152,18 +5178,18 @@ pub law nat_le_rw_l(a: Nat, b: Nat, c: Nat)
     by crush;
 
 pub law vexpr_closed_n_rw(a: VExpr, b: VExpr, k: Nat)
-    requires a == b && a.closed_n(k)
-    ensures b.closed_n(k)
+    requires a == b && a.ClosedN(k)
+    ensures b.ClosedN(k)
     by crush;
 
 pub law vexpr_level_wf_rw(a: VExpr, b: VExpr, n: Nat)
-    requires a == b && a.level_wf(n)
-    ensures b.level_wf(n)
+    requires a == b && a.LevelWF(n)
+    ensures b.LevelWF(n)
     by crush;
 
 pub law vlevel_wf_rw(a: VLevel, b: VLevel, n: Nat)
-    requires a == b && a.wf(n)
-    ensures b.wf(n)
+    requires a == b && a.WF(n)
+    ensures b.WF(n)
     by crush;
 
 pub law expr_arena_wf_dag(names: NameArena, lvls: LevelArena, arena: ExprArena)
@@ -5171,7 +5197,7 @@ pub law expr_arena_wf_dag(names: NameArena, lvls: LevelArena, arena: ExprArena)
     ensures expr_dag_wf(lvls.nodes.view(), lvls.has_param.view(), arena.nodes.view(), arena.meta.view())
     by crush([expr_arena_wf]);
 
-/// Fuel-indexed `loose_bvar_range` soundness: `meta[id].loose_bvar_range <= k ==> denote_val_go(...).closed_n(k)`.
+/// Fuel-indexed `loose_bvar_range` soundness: `meta[id].loose_bvar_range <= k ==> denote_val_go(...).ClosedN(k)`.
 pub law closed_step_bvar(
     f: Nat,
     names: Seq<NameNode>,
@@ -5184,11 +5210,11 @@ pub law closed_step_bvar(
     requires id < nodes.len()
         && nodes.index_at(id) == ExprNode::BVar(i)
         && (i as Nat) < n
-    ensures denote_val_go(f + 1, names, lvls, nodes, id).closed_n(n)
+    ensures denote_val_go(f + 1, names, lvls, nodes, id).ClosedN(n)
 {
     denote_val_go_bvar(f, names, lvls, nodes, id, i);
-    assert(VExpr::BVar(i as Nat).closed_n(n)) by { by crush([VExpr::closed_n]) };
-    vexpr_closed_n_rw(VExpr::BVar(i as Nat), denote_val_go(f + 1, names, lvls, nodes, id), n);
+    assert(VExpr::bvar(i as Nat).ClosedN(n)) by { by crush([VExpr::ClosedN]) };
+    vexpr_closed_n_rw(VExpr::bvar(i as Nat), denote_val_go(f + 1, names, lvls, nodes, id), n);
     by crush
 }
 
@@ -5202,12 +5228,12 @@ pub law closed_step_sort(
     n: Nat,
 )
     requires id < nodes.len() && nodes.index_at(id) == ExprNode::Sort(l)
-    ensures denote_val_go(f + 1, names, lvls, nodes, id).closed_n(n)
+    ensures denote_val_go(f + 1, names, lvls, nodes, id).ClosedN(n)
 {
     denote_val_go_sort(f, names, lvls, nodes, id, l);
-    assert(VExpr::Sort(denote_level(lvls, l as Nat)).closed_n(n)) by { by crush([VExpr::closed_n]) };
+    assert(VExpr::sort(denote_level(lvls, l as Nat)).ClosedN(n)) by { by crush([VExpr::ClosedN]) };
     vexpr_closed_n_rw(
-        VExpr::Sort(denote_level(lvls, l as Nat)),
+        VExpr::sort(denote_level(lvls, l as Nat)),
         denote_val_go(f + 1, names, lvls, nodes, id),
         n,
     );
@@ -5225,13 +5251,13 @@ pub law closed_step_const(
     n: Nat,
 )
     requires id < nodes.len() && nodes.index_at(id) == ExprNode::Const(nid, us)
-    ensures denote_val_go(f + 1, names, lvls, nodes, id).closed_n(n)
+    ensures denote_val_go(f + 1, names, lvls, nodes, id).ClosedN(n)
 {
     denote_val_go_const(f, names, lvls, nodes, id, nid, us);
-    assert(VExpr::Const(denote_name(names, nid as Nat), denote_levels(lvls, us.view())).closed_n(n))
-        by { by crush([VExpr::closed_n]) };
+    assert(VExpr::r#const(denote_name(names, nid as Nat), denote_levels(lvls, us.view())).ClosedN(n))
+        by { by crush([VExpr::ClosedN]) };
     vexpr_closed_n_rw(
-        VExpr::Const(denote_name(names, nid as Nat), denote_levels(lvls, us.view())),
+        VExpr::r#const(denote_name(names, nid as Nat), denote_levels(lvls, us.view())),
         denote_val_go(f + 1, names, lvls, nodes, id),
         n,
     );
@@ -5248,7 +5274,7 @@ pub law closed_step_lit_nat(
     n: Nat,
 )
     requires id < nodes.len() && nodes.index_at(id) == ExprNode::LitNat(bn)
-    ensures denote_val_go(f + 1, names, lvls, nodes, id).closed_n(n)
+    ensures denote_val_go(f + 1, names, lvls, nodes, id).ClosedN(n)
 {
     denote_val_go_lit_nat(f, names, lvls, nodes, id, bn);
     denote_nat_lit_closed(bignat_denote(bn), n);
@@ -5268,17 +5294,17 @@ pub law closed_step_app(
 )
     requires id < nodes.len()
         && nodes.index_at(id) == ExprNode::App(fa, aa)
-        && denote_val_go(f, names, lvls, nodes, fa as Nat).closed_n(n)
-        && denote_val_go(f, names, lvls, nodes, aa as Nat).closed_n(n)
-    ensures denote_val_go(f + 1, names, lvls, nodes, id).closed_n(n)
+        && denote_val_go(f, names, lvls, nodes, fa as Nat).ClosedN(n)
+        && denote_val_go(f, names, lvls, nodes, aa as Nat).ClosedN(n)
+    ensures denote_val_go(f + 1, names, lvls, nodes, id).ClosedN(n)
 {
     denote_val_go_app(f, names, lvls, nodes, id, fa, aa);
-    assert(VExpr::App(
+    assert(VExpr::app(
         denote_val_go(f, names, lvls, nodes, fa as Nat),
         denote_val_go(f, names, lvls, nodes, aa as Nat),
-    ).closed_n(n)) by { by crush([VExpr::closed_n]) };
+    ).ClosedN(n)) by { by crush([VExpr::ClosedN]) };
     vexpr_closed_n_rw(
-        VExpr::App(
+        VExpr::app(
             denote_val_go(f, names, lvls, nodes, fa as Nat),
             denote_val_go(f, names, lvls, nodes, aa as Nat),
         ),
@@ -5302,17 +5328,17 @@ pub law closed_step_lam(
 )
     requires id < nodes.len()
         && nodes.index_at(id) == ExprNode::Lam(nm, ty, body, bi)
-        && denote_val_go(f, names, lvls, nodes, ty as Nat).closed_n(n)
-        && denote_val_go(f, names, lvls, nodes, body as Nat).closed_n(n + 1)
-    ensures denote_val_go(f + 1, names, lvls, nodes, id).closed_n(n)
+        && denote_val_go(f, names, lvls, nodes, ty as Nat).ClosedN(n)
+        && denote_val_go(f, names, lvls, nodes, body as Nat).ClosedN(n + 1)
+    ensures denote_val_go(f + 1, names, lvls, nodes, id).ClosedN(n)
 {
     denote_val_go_lam(f, names, lvls, nodes, id, nm, ty, body, bi);
-    assert(VExpr::Lam(
+    assert(VExpr::lam(
         denote_val_go(f, names, lvls, nodes, ty as Nat),
         denote_val_go(f, names, lvls, nodes, body as Nat),
-    ).closed_n(n)) by { by crush([VExpr::closed_n]) };
+    ).ClosedN(n)) by { by crush([VExpr::ClosedN]) };
     vexpr_closed_n_rw(
-        VExpr::Lam(
+        VExpr::lam(
             denote_val_go(f, names, lvls, nodes, ty as Nat),
             denote_val_go(f, names, lvls, nodes, body as Nat),
         ),
@@ -5336,17 +5362,17 @@ pub law closed_step_forall(
 )
     requires id < nodes.len()
         && nodes.index_at(id) == ExprNode::ForallE(nm, ty, body, bi)
-        && denote_val_go(f, names, lvls, nodes, ty as Nat).closed_n(n)
-        && denote_val_go(f, names, lvls, nodes, body as Nat).closed_n(n + 1)
-    ensures denote_val_go(f + 1, names, lvls, nodes, id).closed_n(n)
+        && denote_val_go(f, names, lvls, nodes, ty as Nat).ClosedN(n)
+        && denote_val_go(f, names, lvls, nodes, body as Nat).ClosedN(n + 1)
+    ensures denote_val_go(f + 1, names, lvls, nodes, id).ClosedN(n)
 {
     denote_val_go_forall(f, names, lvls, nodes, id, nm, ty, body, bi);
-    assert(VExpr::ForallE(
+    assert(VExpr::forallE(
         denote_val_go(f, names, lvls, nodes, ty as Nat),
         denote_val_go(f, names, lvls, nodes, body as Nat),
-    ).closed_n(n)) by { by crush([VExpr::closed_n]) };
+    ).ClosedN(n)) by { by crush([VExpr::ClosedN]) };
     vexpr_closed_n_rw(
-        VExpr::ForallE(
+        VExpr::forallE(
             denote_val_go(f, names, lvls, nodes, ty as Nat),
             denote_val_go(f, names, lvls, nodes, body as Nat),
         ),
@@ -5371,9 +5397,9 @@ pub law closed_step_let(
 )
     requires id < nodes.len()
         && nodes.index_at(id) == ExprNode::LetE(nm, ty, val, body, nd)
-        && denote_val_go(f, names, lvls, nodes, val as Nat).closed_n(n)
-        && denote_val_go(f, names, lvls, nodes, body as Nat).closed_n(n + 1)
-    ensures denote_val_go(f + 1, names, lvls, nodes, id).closed_n(n)
+        && denote_val_go(f, names, lvls, nodes, val as Nat).ClosedN(n)
+        && denote_val_go(f, names, lvls, nodes, body as Nat).ClosedN(n + 1)
+    ensures denote_val_go(f + 1, names, lvls, nodes, id).ClosedN(n)
 {
     denote_val_go_let(f, names, lvls, nodes, id, nm, ty, val, body, nd);
     closed_n_inst(
@@ -5401,8 +5427,8 @@ pub law closed_step_mdata(
 )
     requires id < nodes.len()
         && nodes.index_at(id) == ExprNode::MData(inner)
-        && denote_val_go(f, names, lvls, nodes, inner as Nat).closed_n(n)
-    ensures denote_val_go(f + 1, names, lvls, nodes, id).closed_n(n)
+        && denote_val_go(f, names, lvls, nodes, inner as Nat).ClosedN(n)
+    ensures denote_val_go(f + 1, names, lvls, nodes, id).ClosedN(n)
 {
     denote_val_go_mdata(f, names, lvls, nodes, id, inner);
     vexpr_closed_n_rw(
@@ -5427,7 +5453,7 @@ pub law loose_bvar_range_sound_go(
         && id < nodes.len()
         && has_denote_go(fuel, nodes, id) == 1
         && (meta.index_at(id).loose_bvar_range as Nat) <= k
-    ensures denote_val_go(fuel, names, lvls, nodes, id).closed_n(k)
+    ensures denote_val_go(fuel, names, lvls, nodes, id).ClosedN(k)
     decreases fuel
 {
     if fuel == 0 {
@@ -5580,7 +5606,7 @@ pub law loose_bvar_range_sound_go(
     }
 }
 
-/// DAG-level `loose_bvar_range` soundness: `meta[id].loose_bvar_range <= k ==> e.closed_n(k)`.
+/// DAG-level `loose_bvar_range` soundness: `meta[id].loose_bvar_range <= k ==> e.ClosedN(k)`.
 pub law loose_bvar_range_sound_dag(
     names: Seq<NameNode>,
     lvls: Seq<LevelNode>,
@@ -5595,7 +5621,7 @@ pub law loose_bvar_range_sound_dag(
         && id < nodes.len()
         && denote_expr(names, lvls, nodes, id) == Option::Some(e)
         && (meta.index_at(id).loose_bvar_range as Nat) <= k
-    ensures e.closed_n(k)
+    ensures e.ClosedN(k)
 {
     denote_expr_some_inv(names, lvls, nodes, id, e);
     loose_bvar_range_sound_go(id + 1, names, lvls, lvl_hp, nodes, meta, id, k);
@@ -5615,7 +5641,7 @@ pub law loose_bvar_range_sound(
         && id < arena.nodes.view().len()
         && denote_expr(names.nodes.view(), lvls.nodes.view(), arena.nodes.view(), id) == Option::Some(e)
         && (arena.meta.view().index_at(id).loose_bvar_range as Nat) <= k
-    ensures e.closed_n(k)
+    ensures e.ClosedN(k)
 {
     expr_arena_wf_dag(names, lvls, arena);
     loose_bvar_range_sound_dag(
@@ -5648,7 +5674,7 @@ pub law loose_bvar_range_zero_closed(
         && id < arena.nodes.view().len()
         && denote_expr(names.nodes.view(), lvls.nodes.view(), arena.nodes.view(), id) == Option::Some(e)
         && arena.meta.view().index_at(id).loose_bvar_range == 0u32
-    ensures e.closed_n(0) && e.lift_n(delta, start) == e && e.inst_at(arg, k) == e
+    ensures e.ClosedN(0) && e.liftN(delta, start) == e && e.instN(arg, k) == e
 {
     loose_bvar_range_sound(names, lvls, arena, id, e, 0);
     closed_lift_noop(e, delta, 0, start);
@@ -5660,15 +5686,15 @@ pub law loose_bvar_range_zero_closed(
 
 /// One-step unfolding lemmas for `lift_val_go` (fast path, leaves & compounds).
 pub law lift_bvar_nat_eq_lift_var(i: Nat, start: Nat, delta: Nat)
-    ensures lift_bvar_nat(i, start, delta) == lift_var(delta, i, start)
+    ensures lift_bvar_nat(i, start, delta) == liftVar(delta, i, start)
 {
     if i < start {
         assert(!(i >= start));
-        by crush([lift_bvar_nat, lift_var])
+        by crush([lift_bvar_nat, liftVar])
     } else {
         assert(i >= start);
         assert(i + delta == delta + i);
-        by crush([lift_bvar_nat, lift_var])
+        by crush([lift_bvar_nat, liftVar])
     }
 }
 
@@ -5703,7 +5729,7 @@ pub law lift_val_go_bvar(
         && !((meta.index_at(id).loose_bvar_range as Nat) <= start)
         && nodes.index_at(id) == ExprNode::BVar(i)
     ensures lift_val_go(k + 1, names, lvls, nodes, meta, id, start, delta)
-        == VExpr::BVar(lift_bvar_nat(i as Nat, start, delta))
+        == VExpr::bvar(lift_bvar_nat(i as Nat, start, delta))
     by crush([lift_val_go]);
 
 pub law lift_val_go_sort(
@@ -5721,7 +5747,7 @@ pub law lift_val_go_sort(
         && !((meta.index_at(id).loose_bvar_range as Nat) <= start)
         && nodes.index_at(id) == ExprNode::Sort(l)
     ensures lift_val_go(k + 1, names, lvls, nodes, meta, id, start, delta)
-        == VExpr::Sort(denote_level(lvls, l as Nat))
+        == VExpr::sort(denote_level(lvls, l as Nat))
     by crush([lift_val_go]);
 
 pub law lift_val_go_const(
@@ -5740,7 +5766,7 @@ pub law lift_val_go_const(
         && !((meta.index_at(id).loose_bvar_range as Nat) <= start)
         && nodes.index_at(id) == ExprNode::Const(nid, us)
     ensures lift_val_go(k + 1, names, lvls, nodes, meta, id, start, delta)
-        == VExpr::Const(denote_name(names, nid as Nat), denote_levels(lvls, us.view()))
+        == VExpr::r#const(denote_name(names, nid as Nat), denote_levels(lvls, us.view()))
     by crush([lift_val_go]);
 
 pub law lift_val_go_lit_nat(
@@ -5777,7 +5803,7 @@ pub law lift_val_go_app(
         && !((meta.index_at(id).loose_bvar_range as Nat) <= start)
         && nodes.index_at(id) == ExprNode::App(f, a)
     ensures lift_val_go(k + 1, names, lvls, nodes, meta, id, start, delta)
-        == VExpr::App(
+        == VExpr::app(
             lift_val_go(k, names, lvls, nodes, meta, f as Nat, start, delta),
             lift_val_go(k, names, lvls, nodes, meta, a as Nat, start, delta),
         )
@@ -5801,7 +5827,7 @@ pub law lift_val_go_lam(
         && !((meta.index_at(id).loose_bvar_range as Nat) <= start)
         && nodes.index_at(id) == ExprNode::Lam(nm, ty, body, bi)
     ensures lift_val_go(k + 1, names, lvls, nodes, meta, id, start, delta)
-        == VExpr::Lam(
+        == VExpr::lam(
             lift_val_go(k, names, lvls, nodes, meta, ty as Nat, start, delta),
             lift_val_go(k, names, lvls, nodes, meta, body as Nat, start + 1, delta),
         )
@@ -5825,7 +5851,7 @@ pub law lift_val_go_forall(
         && !((meta.index_at(id).loose_bvar_range as Nat) <= start)
         && nodes.index_at(id) == ExprNode::ForallE(nm, ty, body, bi)
     ensures lift_val_go(k + 1, names, lvls, nodes, meta, id, start, delta)
-        == VExpr::ForallE(
+        == VExpr::forallE(
             lift_val_go(k, names, lvls, nodes, meta, ty as Nat, start, delta),
             lift_val_go(k, names, lvls, nodes, meta, body as Nat, start + 1, delta),
         )
@@ -5874,17 +5900,17 @@ pub law lift_val_go_mdata(
 
 pub law vexpr_app_congr(f1: VExpr, f2: VExpr, a1: VExpr, a2: VExpr)
     requires f1 == f2 && a1 == a2
-    ensures VExpr::App(f1, a1) == VExpr::App(f2, a2)
+    ensures VExpr::app(f1, a1) == VExpr::app(f2, a2)
     by crush;
 
 pub law vexpr_lam_congr(t1: VExpr, t2: VExpr, b1: VExpr, b2: VExpr)
     requires t1 == t2 && b1 == b2
-    ensures VExpr::Lam(t1, b1) == VExpr::Lam(t2, b2)
+    ensures VExpr::lam(t1, b1) == VExpr::lam(t2, b2)
     by crush;
 
 pub law vexpr_forall_congr(t1: VExpr, t2: VExpr, b1: VExpr, b2: VExpr)
     requires t1 == t2 && b1 == b2
-    ensures VExpr::ForallE(t1, b1) == VExpr::ForallE(t2, b2)
+    ensures VExpr::forallE(t1, b1) == VExpr::forallE(t2, b2)
     by crush;
 
 pub law vexpr_inst_congr(b1: VExpr, b2: VExpr, v1: VExpr, v2: VExpr)
@@ -5894,7 +5920,7 @@ pub law vexpr_inst_congr(b1: VExpr, b2: VExpr, v1: VExpr, v2: VExpr)
 
 pub law vexpr_inst_l_eq(e1: VExpr, e2: VExpr, ls: Seq<VLevel>)
     requires e1 == e2
-    ensures e1.inst_l(ls) == e2.inst_l(ls)
+    ensures e1.instL(ls) == e2.instL(ls)
     by crush;
 
 pub law inst_args_at_eq_arg(e1: VExpr, e2: VExpr, subst: Seq<VExpr>, off: Nat)
@@ -5934,14 +5960,14 @@ pub law lift_step_bvar(
         && !((meta.index_at(id).loose_bvar_range as Nat) <= start)
         && nodes.index_at(id) == ExprNode::BVar(i)
     ensures lift_val_go(k + 1, names, lvls, nodes, meta, id, start, delta)
-        == denote_val_go(k + 1, names, lvls, nodes, id).lift_n(delta, start)
+        == denote_val_go(k + 1, names, lvls, nodes, id).liftN(delta, start)
 {
     denote_val_go_bvar(k, names, lvls, nodes, id, i);
     lift_val_go_bvar(k, names, lvls, nodes, meta, id, start, delta, i);
     lift_bvar_nat_eq_lift_var(i as Nat, start, delta);
-    assert(VExpr::BVar(i as Nat).lift_n(delta, start) == VExpr::BVar(lift_var(delta, i as Nat, start)))
-        by { by crush([VExpr::lift_n]) };
-    vexpr_lift_n_eq(denote_val_go(k + 1, names, lvls, nodes, id), VExpr::BVar(i as Nat), delta, start);
+    assert(VExpr::bvar(i as Nat).liftN(delta, start) == VExpr::bvar(liftVar(delta, i as Nat, start)))
+        by { by crush([VExpr::liftN]) };
+    vexpr_lift_n_eq(denote_val_go(k + 1, names, lvls, nodes, id), VExpr::bvar(i as Nat), delta, start);
     by crush
 }
 
@@ -5961,31 +5987,31 @@ pub law lift_step_app(
         && !((meta.index_at(id).loose_bvar_range as Nat) <= start)
         && nodes.index_at(id) == ExprNode::App(f, a)
         && lift_val_go(k, names, lvls, nodes, meta, f as Nat, start, delta)
-            == denote_val_go(k, names, lvls, nodes, f as Nat).lift_n(delta, start)
+            == denote_val_go(k, names, lvls, nodes, f as Nat).liftN(delta, start)
         && lift_val_go(k, names, lvls, nodes, meta, a as Nat, start, delta)
-            == denote_val_go(k, names, lvls, nodes, a as Nat).lift_n(delta, start)
+            == denote_val_go(k, names, lvls, nodes, a as Nat).liftN(delta, start)
     ensures lift_val_go(k + 1, names, lvls, nodes, meta, id, start, delta)
-        == denote_val_go(k + 1, names, lvls, nodes, id).lift_n(delta, start)
+        == denote_val_go(k + 1, names, lvls, nodes, id).liftN(delta, start)
 {
     denote_val_go_app(k, names, lvls, nodes, id, f, a);
     lift_val_go_app(k, names, lvls, nodes, meta, id, start, delta, f, a);
     vexpr_app_congr(
         lift_val_go(k, names, lvls, nodes, meta, f as Nat, start, delta),
-        denote_val_go(k, names, lvls, nodes, f as Nat).lift_n(delta, start),
+        denote_val_go(k, names, lvls, nodes, f as Nat).liftN(delta, start),
         lift_val_go(k, names, lvls, nodes, meta, a as Nat, start, delta),
-        denote_val_go(k, names, lvls, nodes, a as Nat).lift_n(delta, start),
+        denote_val_go(k, names, lvls, nodes, a as Nat).liftN(delta, start),
     );
-    assert(VExpr::App(
+    assert(VExpr::app(
         denote_val_go(k, names, lvls, nodes, f as Nat),
         denote_val_go(k, names, lvls, nodes, a as Nat),
-    ).lift_n(delta, start)
-        == VExpr::App(
-            denote_val_go(k, names, lvls, nodes, f as Nat).lift_n(delta, start),
-            denote_val_go(k, names, lvls, nodes, a as Nat).lift_n(delta, start),
-        )) by { by crush([VExpr::lift_n]) };
+    ).liftN(delta, start)
+        == VExpr::app(
+            denote_val_go(k, names, lvls, nodes, f as Nat).liftN(delta, start),
+            denote_val_go(k, names, lvls, nodes, a as Nat).liftN(delta, start),
+        )) by { by crush([VExpr::liftN]) };
     vexpr_lift_n_eq(
         denote_val_go(k + 1, names, lvls, nodes, id),
-        VExpr::App(denote_val_go(k, names, lvls, nodes, f as Nat), denote_val_go(k, names, lvls, nodes, a as Nat)),
+        VExpr::app(denote_val_go(k, names, lvls, nodes, f as Nat), denote_val_go(k, names, lvls, nodes, a as Nat)),
         delta,
         start,
     );
@@ -6010,31 +6036,31 @@ pub law lift_step_lam(
         && !((meta.index_at(id).loose_bvar_range as Nat) <= start)
         && nodes.index_at(id) == ExprNode::Lam(nm, ty, body, bi)
         && lift_val_go(k, names, lvls, nodes, meta, ty as Nat, start, delta)
-            == denote_val_go(k, names, lvls, nodes, ty as Nat).lift_n(delta, start)
+            == denote_val_go(k, names, lvls, nodes, ty as Nat).liftN(delta, start)
         && lift_val_go(k, names, lvls, nodes, meta, body as Nat, start + 1, delta)
-            == denote_val_go(k, names, lvls, nodes, body as Nat).lift_n(delta, start + 1)
+            == denote_val_go(k, names, lvls, nodes, body as Nat).liftN(delta, start + 1)
     ensures lift_val_go(k + 1, names, lvls, nodes, meta, id, start, delta)
-        == denote_val_go(k + 1, names, lvls, nodes, id).lift_n(delta, start)
+        == denote_val_go(k + 1, names, lvls, nodes, id).liftN(delta, start)
 {
     denote_val_go_lam(k, names, lvls, nodes, id, nm, ty, body, bi);
     lift_val_go_lam(k, names, lvls, nodes, meta, id, start, delta, nm, ty, body, bi);
     vexpr_lam_congr(
         lift_val_go(k, names, lvls, nodes, meta, ty as Nat, start, delta),
-        denote_val_go(k, names, lvls, nodes, ty as Nat).lift_n(delta, start),
+        denote_val_go(k, names, lvls, nodes, ty as Nat).liftN(delta, start),
         lift_val_go(k, names, lvls, nodes, meta, body as Nat, start + 1, delta),
-        denote_val_go(k, names, lvls, nodes, body as Nat).lift_n(delta, start + 1),
+        denote_val_go(k, names, lvls, nodes, body as Nat).liftN(delta, start + 1),
     );
-    assert(VExpr::Lam(
+    assert(VExpr::lam(
         denote_val_go(k, names, lvls, nodes, ty as Nat),
         denote_val_go(k, names, lvls, nodes, body as Nat),
-    ).lift_n(delta, start)
-        == VExpr::Lam(
-            denote_val_go(k, names, lvls, nodes, ty as Nat).lift_n(delta, start),
-            denote_val_go(k, names, lvls, nodes, body as Nat).lift_n(delta, start + 1),
-        )) by { by crush([VExpr::lift_n]) };
+    ).liftN(delta, start)
+        == VExpr::lam(
+            denote_val_go(k, names, lvls, nodes, ty as Nat).liftN(delta, start),
+            denote_val_go(k, names, lvls, nodes, body as Nat).liftN(delta, start + 1),
+        )) by { by crush([VExpr::liftN]) };
     vexpr_lift_n_eq(
         denote_val_go(k + 1, names, lvls, nodes, id),
-        VExpr::Lam(denote_val_go(k, names, lvls, nodes, ty as Nat), denote_val_go(k, names, lvls, nodes, body as Nat)),
+        VExpr::lam(denote_val_go(k, names, lvls, nodes, ty as Nat), denote_val_go(k, names, lvls, nodes, body as Nat)),
         delta,
         start,
     );
@@ -6059,31 +6085,31 @@ pub law lift_step_forall(
         && !((meta.index_at(id).loose_bvar_range as Nat) <= start)
         && nodes.index_at(id) == ExprNode::ForallE(nm, ty, body, bi)
         && lift_val_go(k, names, lvls, nodes, meta, ty as Nat, start, delta)
-            == denote_val_go(k, names, lvls, nodes, ty as Nat).lift_n(delta, start)
+            == denote_val_go(k, names, lvls, nodes, ty as Nat).liftN(delta, start)
         && lift_val_go(k, names, lvls, nodes, meta, body as Nat, start + 1, delta)
-            == denote_val_go(k, names, lvls, nodes, body as Nat).lift_n(delta, start + 1)
+            == denote_val_go(k, names, lvls, nodes, body as Nat).liftN(delta, start + 1)
     ensures lift_val_go(k + 1, names, lvls, nodes, meta, id, start, delta)
-        == denote_val_go(k + 1, names, lvls, nodes, id).lift_n(delta, start)
+        == denote_val_go(k + 1, names, lvls, nodes, id).liftN(delta, start)
 {
     denote_val_go_forall(k, names, lvls, nodes, id, nm, ty, body, bi);
     lift_val_go_forall(k, names, lvls, nodes, meta, id, start, delta, nm, ty, body, bi);
     vexpr_forall_congr(
         lift_val_go(k, names, lvls, nodes, meta, ty as Nat, start, delta),
-        denote_val_go(k, names, lvls, nodes, ty as Nat).lift_n(delta, start),
+        denote_val_go(k, names, lvls, nodes, ty as Nat).liftN(delta, start),
         lift_val_go(k, names, lvls, nodes, meta, body as Nat, start + 1, delta),
-        denote_val_go(k, names, lvls, nodes, body as Nat).lift_n(delta, start + 1),
+        denote_val_go(k, names, lvls, nodes, body as Nat).liftN(delta, start + 1),
     );
-    assert(VExpr::ForallE(
+    assert(VExpr::forallE(
         denote_val_go(k, names, lvls, nodes, ty as Nat),
         denote_val_go(k, names, lvls, nodes, body as Nat),
-    ).lift_n(delta, start)
-        == VExpr::ForallE(
-            denote_val_go(k, names, lvls, nodes, ty as Nat).lift_n(delta, start),
-            denote_val_go(k, names, lvls, nodes, body as Nat).lift_n(delta, start + 1),
-        )) by { by crush([VExpr::lift_n]) };
+    ).liftN(delta, start)
+        == VExpr::forallE(
+            denote_val_go(k, names, lvls, nodes, ty as Nat).liftN(delta, start),
+            denote_val_go(k, names, lvls, nodes, body as Nat).liftN(delta, start + 1),
+        )) by { by crush([VExpr::liftN]) };
     vexpr_lift_n_eq(
         denote_val_go(k + 1, names, lvls, nodes, id),
-        VExpr::ForallE(
+        VExpr::forallE(
             denote_val_go(k, names, lvls, nodes, ty as Nat),
             denote_val_go(k, names, lvls, nodes, body as Nat),
         ),
@@ -6112,19 +6138,19 @@ pub law lift_step_let(
         && !((meta.index_at(id).loose_bvar_range as Nat) <= start)
         && nodes.index_at(id) == ExprNode::LetE(nm, ty, val, body, nd)
         && lift_val_go(k, names, lvls, nodes, meta, val as Nat, start, delta)
-            == denote_val_go(k, names, lvls, nodes, val as Nat).lift_n(delta, start)
+            == denote_val_go(k, names, lvls, nodes, val as Nat).liftN(delta, start)
         && lift_val_go(k, names, lvls, nodes, meta, body as Nat, start + 1, delta)
-            == denote_val_go(k, names, lvls, nodes, body as Nat).lift_n(delta, start + 1)
+            == denote_val_go(k, names, lvls, nodes, body as Nat).liftN(delta, start + 1)
     ensures lift_val_go(k + 1, names, lvls, nodes, meta, id, start, delta)
-        == denote_val_go(k + 1, names, lvls, nodes, id).lift_n(delta, start)
+        == denote_val_go(k + 1, names, lvls, nodes, id).liftN(delta, start)
 {
     denote_val_go_let(k, names, lvls, nodes, id, nm, ty, val, body, nd);
     lift_val_go_let(k, names, lvls, nodes, meta, id, start, delta, nm, ty, val, body, nd);
     vexpr_inst_congr(
         lift_val_go(k, names, lvls, nodes, meta, body as Nat, start + 1, delta),
-        denote_val_go(k, names, lvls, nodes, body as Nat).lift_n(delta, start + 1),
+        denote_val_go(k, names, lvls, nodes, body as Nat).liftN(delta, start + 1),
         lift_val_go(k, names, lvls, nodes, meta, val as Nat, start, delta),
-        denote_val_go(k, names, lvls, nodes, val as Nat).lift_n(delta, start),
+        denote_val_go(k, names, lvls, nodes, val as Nat).liftN(delta, start),
     );
     inst_lift_n_comm(
         denote_val_go(k, names, lvls, nodes, body as Nat),
@@ -6156,9 +6182,9 @@ pub law lift_step_mdata(
         && !((meta.index_at(id).loose_bvar_range as Nat) <= start)
         && nodes.index_at(id) == ExprNode::MData(inner)
         && lift_val_go(k, names, lvls, nodes, meta, inner as Nat, start, delta)
-            == denote_val_go(k, names, lvls, nodes, inner as Nat).lift_n(delta, start)
+            == denote_val_go(k, names, lvls, nodes, inner as Nat).liftN(delta, start)
     ensures lift_val_go(k + 1, names, lvls, nodes, meta, id, start, delta)
-        == denote_val_go(k + 1, names, lvls, nodes, id).lift_n(delta, start)
+        == denote_val_go(k + 1, names, lvls, nodes, id).liftN(delta, start)
 {
     denote_val_go_mdata(k, names, lvls, nodes, id, inner);
     lift_val_go_mdata(k, names, lvls, nodes, meta, id, start, delta, inner);
@@ -6183,9 +6209,9 @@ pub law lift_step_fast(
 )
     requires id < nodes.len()
         && (meta.index_at(id).loose_bvar_range as Nat) <= start
-        && denote_val_go(k + 1, names, lvls, nodes, id).closed_n(start)
+        && denote_val_go(k + 1, names, lvls, nodes, id).ClosedN(start)
     ensures lift_val_go(k + 1, names, lvls, nodes, meta, id, start, delta)
-        == denote_val_go(k + 1, names, lvls, nodes, id).lift_n(delta, start)
+        == denote_val_go(k + 1, names, lvls, nodes, id).liftN(delta, start)
 {
     lift_val_go_fast(k, names, lvls, nodes, meta, id, start, delta);
     closed_lift_noop(denote_val_go(k + 1, names, lvls, nodes, id), delta, start, start);
@@ -6207,15 +6233,15 @@ pub law lift_step_sort(
         && !((meta.index_at(id).loose_bvar_range as Nat) <= start)
         && nodes.index_at(id) == ExprNode::Sort(l)
     ensures lift_val_go(k + 1, names, lvls, nodes, meta, id, start, delta)
-        == denote_val_go(k + 1, names, lvls, nodes, id).lift_n(delta, start)
+        == denote_val_go(k + 1, names, lvls, nodes, id).liftN(delta, start)
 {
     denote_val_go_sort(k, names, lvls, nodes, id, l);
     lift_val_go_sort(k, names, lvls, nodes, meta, id, start, delta, l);
-    assert(VExpr::Sort(denote_level(lvls, l as Nat)).lift_n(delta, start)
-        == VExpr::Sort(denote_level(lvls, l as Nat))) by { by crush([VExpr::lift_n]) };
+    assert(VExpr::sort(denote_level(lvls, l as Nat)).liftN(delta, start)
+        == VExpr::sort(denote_level(lvls, l as Nat))) by { by crush([VExpr::liftN]) };
     vexpr_lift_n_eq(
         denote_val_go(k + 1, names, lvls, nodes, id),
-        VExpr::Sort(denote_level(lvls, l as Nat)),
+        VExpr::sort(denote_level(lvls, l as Nat)),
         delta,
         start,
     );
@@ -6238,16 +6264,16 @@ pub law lift_step_const(
         && !((meta.index_at(id).loose_bvar_range as Nat) <= start)
         && nodes.index_at(id) == ExprNode::Const(nid, us)
     ensures lift_val_go(k + 1, names, lvls, nodes, meta, id, start, delta)
-        == denote_val_go(k + 1, names, lvls, nodes, id).lift_n(delta, start)
+        == denote_val_go(k + 1, names, lvls, nodes, id).liftN(delta, start)
 {
     denote_val_go_const(k, names, lvls, nodes, id, nid, us);
     lift_val_go_const(k, names, lvls, nodes, meta, id, start, delta, nid, us);
-    assert(VExpr::Const(denote_name(names, nid as Nat), denote_levels(lvls, us.view())).lift_n(delta, start)
-        == VExpr::Const(denote_name(names, nid as Nat), denote_levels(lvls, us.view())))
-        by { by crush([VExpr::lift_n]) };
+    assert(VExpr::r#const(denote_name(names, nid as Nat), denote_levels(lvls, us.view())).liftN(delta, start)
+        == VExpr::r#const(denote_name(names, nid as Nat), denote_levels(lvls, us.view())))
+        by { by crush([VExpr::liftN]) };
     vexpr_lift_n_eq(
         denote_val_go(k + 1, names, lvls, nodes, id),
-        VExpr::Const(denote_name(names, nid as Nat), denote_levels(lvls, us.view())),
+        VExpr::r#const(denote_name(names, nid as Nat), denote_levels(lvls, us.view())),
         delta,
         start,
     );
@@ -6269,7 +6295,7 @@ pub law lift_step_lit_nat(
         && !((meta.index_at(id).loose_bvar_range as Nat) <= start)
         && nodes.index_at(id) == ExprNode::LitNat(bn)
     ensures lift_val_go(k + 1, names, lvls, nodes, meta, id, start, delta)
-        == denote_val_go(k + 1, names, lvls, nodes, id).lift_n(delta, start)
+        == denote_val_go(k + 1, names, lvls, nodes, id).liftN(delta, start)
 {
     denote_val_go_lit_nat(k, names, lvls, nodes, id, bn);
     lift_val_go_lit_nat(k, names, lvls, nodes, meta, id, start, delta, bn);
@@ -6283,7 +6309,7 @@ pub law lift_step_lit_nat(
     by crush
 }
 
-/// Fuel-indexed soundness of `lift_val_go` against `VExpr::lift_n(delta, start)`.
+/// Fuel-indexed soundness of `lift_val_go` against `VExpr::liftN(delta, start)`.
 pub law lift_val_go_sound(
     fuel: Nat,
     names: Seq<NameNode>,
@@ -6299,7 +6325,7 @@ pub law lift_val_go_sound(
         && id < nodes.len()
         && has_denote_go(fuel, nodes, id) == 1
     ensures lift_val_go(fuel, names, lvls, nodes, meta, id, start, delta)
-        == denote_val_go(fuel, names, lvls, nodes, id).lift_n(delta, start)
+        == denote_val_go(fuel, names, lvls, nodes, id).liftN(delta, start)
     decreases fuel
 {
     if fuel == 0 {
@@ -6416,7 +6442,7 @@ pub law lift_expr_spec_nonzero(
         == Option::Some(lift_val_go(id + 1, names, lvls, nodes, meta, id, start, delta))
     by crush([lift_expr_spec]);
 
-/// DAG-level soundness of `lift_expr_spec` against `VExpr::lift_n(delta, start)`.
+/// DAG-level soundness of `lift_expr_spec` against `VExpr::liftN(delta, start)`.
 pub law lift_expr_sound_dag(
     names: Seq<NameNode>,
     lvls: Seq<LevelNode>,
@@ -6432,7 +6458,7 @@ pub law lift_expr_sound_dag(
         && id < nodes.len()
         && denote_expr(names, lvls, nodes, id) == Option::Some(e)
     ensures lift_expr_spec(names, lvls, nodes, meta, id, start, delta)
-        == Option::Some(e.lift_n(delta, start))
+        == Option::Some(e.liftN(delta, start))
 {
     expr_dag_wf_parts(lvls, lvl_hp, nodes, meta);
     expr_nat_lt_rw_r(id, nodes.len(), meta.len());
@@ -6448,7 +6474,7 @@ pub law lift_expr_sound_dag(
     }
 }
 
-/// Arena-level soundness of `ExprArena::lift_loose_bvars` against `VExpr::lift_n`.
+/// Arena-level soundness of `ExprArena::lift_loose_bvars` against `VExpr::liftN`.
 pub law lift_expr_sound(
     names: NameArena,
     lvls: LevelArena,
@@ -6470,7 +6496,7 @@ pub law lift_expr_sound(
             start,
             delta,
         )
-        == Option::Some(e.lift_n(delta, start))
+        == Option::Some(e.liftN(delta, start))
 {
     expr_arena_wf_dag(names, lvls, arena);
     lift_expr_sound_dag(
@@ -6511,9 +6537,9 @@ pub law nat_eq_zero_of_lt1(x: Nat)
     by crush
 }
 
-/// `bvar_subst_val` for a singleton substitution `[arg]` agrees identically with `inst_var`.
+/// `bvar_subst_val` for a singleton substitution `[arg]` agrees identically with `instVar`.
 pub law bvar_subst_singleton(idx: Nat, arg: VExpr, off: Nat)
-    ensures bvar_subst_val(idx, Seq::singleton(arg), off) == inst_var(idx, arg, off)
+    ensures bvar_subst_val(idx, Seq::singleton(arg), off) == VExpr::instVar(idx, arg, off)
 {
     let s: Seq<VExpr> = Seq::singleton(arg);
     assert(s.len() == 1);
@@ -6522,8 +6548,8 @@ pub law bvar_subst_singleton(idx: Nat, arg: VExpr, off: Nat)
     assert(s.index_at(0) == arg);
     assert(seq_expr_get_or(s, 0) == arg) by { by crush([seq_expr_get_or]) };
     if idx < off {
-        assert(bvar_subst_val(idx, s, off) == VExpr::BVar(idx)) by { by crush([bvar_subst_val]) };
-        assert(inst_var(idx, arg, off) == VExpr::BVar(idx)) by { by crush([inst_var]) };
+        assert(bvar_subst_val(idx, s, off) == VExpr::bvar(idx)) by { by crush([bvar_subst_val]) };
+        assert(VExpr::instVar(idx, arg, off) == VExpr::bvar(idx)) by { by crush([VExpr::instVar]) };
         by crush
     } else if idx == off {
         nat_sub_self(off);
@@ -6536,7 +6562,7 @@ pub law bvar_subst_singleton(idx: Nat, arg: VExpr, off: Nat)
         seq_expr_get_eq(s, (s.len() - 1) - (idx - off), 0);
         assert(seq_expr_get_or(s, (s.len() - 1) - (idx - off)) == arg);
         vexpr_lift_n_eq(seq_expr_get_or(s, (s.len() - 1) - (idx - off)), arg, off, 0);
-        assert(inst_var(idx, arg, off) == arg.lift_n(off, 0)) by { by crush([inst_var]) };
+        assert(VExpr::instVar(idx, arg, off) == arg.liftN(off, 0)) by { by crush([VExpr::instVar]) };
         by crush
     } else {
         nat_gt_of_not_lt_ne(idx, off);
@@ -6552,7 +6578,7 @@ pub law bvar_subst_singleton(idx: Nat, arg: VExpr, off: Nat)
             by crush
         } else {
             bvar_subst_val_out(idx, s, off);
-            assert(inst_var(idx, arg, off) == VExpr::BVar(idx.saturating_sub(1))) by { by crush([inst_var]) };
+            assert(VExpr::instVar(idx, arg, off) == VExpr::bvar(idx.saturating_sub(1))) by { by crush([VExpr::instVar]) };
             assert(idx - s.len() == idx.saturating_sub(1));
             by crush
         }
@@ -6609,7 +6635,7 @@ pub law inst_rev_val_go_sort(
         && !((meta.index_at(id).loose_bvar_range as Nat) <= off)
         && nodes.index_at(id) == ExprNode::Sort(l)
     ensures inst_rev_val_go(k + 1, names, lvls, nodes, meta, id, subst, off)
-        == VExpr::Sort(denote_level(lvls, l as Nat))
+        == VExpr::sort(denote_level(lvls, l as Nat))
     by crush([inst_rev_val_go]);
 
 pub law inst_rev_val_go_const(
@@ -6628,7 +6654,7 @@ pub law inst_rev_val_go_const(
         && !((meta.index_at(id).loose_bvar_range as Nat) <= off)
         && nodes.index_at(id) == ExprNode::Const(nid, us)
     ensures inst_rev_val_go(k + 1, names, lvls, nodes, meta, id, subst, off)
-        == VExpr::Const(denote_name(names, nid as Nat), denote_levels(lvls, us.view()))
+        == VExpr::r#const(denote_name(names, nid as Nat), denote_levels(lvls, us.view()))
     by crush([inst_rev_val_go]);
 
 pub law inst_rev_val_go_lit_nat(
@@ -6665,7 +6691,7 @@ pub law inst_rev_val_go_app(
         && !((meta.index_at(id).loose_bvar_range as Nat) <= off)
         && nodes.index_at(id) == ExprNode::App(f, a)
     ensures inst_rev_val_go(k + 1, names, lvls, nodes, meta, id, subst, off)
-        == VExpr::App(
+        == VExpr::app(
             inst_rev_val_go(k, names, lvls, nodes, meta, f as Nat, subst, off),
             inst_rev_val_go(k, names, lvls, nodes, meta, a as Nat, subst, off),
         )
@@ -6689,7 +6715,7 @@ pub law inst_rev_val_go_lam(
         && !((meta.index_at(id).loose_bvar_range as Nat) <= off)
         && nodes.index_at(id) == ExprNode::Lam(nm, ty, body, bi)
     ensures inst_rev_val_go(k + 1, names, lvls, nodes, meta, id, subst, off)
-        == VExpr::Lam(
+        == VExpr::lam(
             inst_rev_val_go(k, names, lvls, nodes, meta, ty as Nat, subst, off),
             inst_rev_val_go(k, names, lvls, nodes, meta, body as Nat, subst, off + 1),
         )
@@ -6713,7 +6739,7 @@ pub law inst_rev_val_go_forall(
         && !((meta.index_at(id).loose_bvar_range as Nat) <= off)
         && nodes.index_at(id) == ExprNode::ForallE(nm, ty, body, bi)
     ensures inst_rev_val_go(k + 1, names, lvls, nodes, meta, id, subst, off)
-        == VExpr::ForallE(
+        == VExpr::forallE(
             inst_rev_val_go(k, names, lvls, nodes, meta, ty as Nat, subst, off),
             inst_rev_val_go(k, names, lvls, nodes, meta, body as Nat, subst, off + 1),
         )
@@ -6792,14 +6818,14 @@ pub law inst1_step_bvar(
         && !((meta.index_at(id).loose_bvar_range as Nat) <= off)
         && nodes.index_at(id) == ExprNode::BVar(i)
     ensures inst_rev_val_go(k + 1, names, lvls, nodes, meta, id, Seq::singleton(arg), off)
-        == denote_val_go(k + 1, names, lvls, nodes, id).inst_at(arg, off)
+        == denote_val_go(k + 1, names, lvls, nodes, id).instN(arg, off)
 {
     denote_val_go_bvar(k, names, lvls, nodes, id, i);
     inst_rev_val_go_bvar(k, names, lvls, nodes, meta, id, Seq::singleton(arg), off, i);
     bvar_subst_singleton(i as Nat, arg, off);
-    assert(VExpr::BVar(i as Nat).inst_at(arg, off) == inst_var(i as Nat, arg, off))
-        by { by crush([VExpr::inst_at]) };
-    vexpr_inst_at_eq(denote_val_go(k + 1, names, lvls, nodes, id), VExpr::BVar(i as Nat), arg, off);
+    assert(VExpr::bvar(i as Nat).instN(arg, off) == VExpr::instVar(i as Nat, arg, off))
+        by { by crush([VExpr::instN]) };
+    vexpr_inst_at_eq(denote_val_go(k + 1, names, lvls, nodes, id), VExpr::bvar(i as Nat), arg, off);
     by crush
 }
 
@@ -6819,31 +6845,31 @@ pub law inst1_step_app(
         && !((meta.index_at(id).loose_bvar_range as Nat) <= off)
         && nodes.index_at(id) == ExprNode::App(f, a)
         && inst_rev_val_go(k, names, lvls, nodes, meta, f as Nat, Seq::singleton(arg), off)
-            == denote_val_go(k, names, lvls, nodes, f as Nat).inst_at(arg, off)
+            == denote_val_go(k, names, lvls, nodes, f as Nat).instN(arg, off)
         && inst_rev_val_go(k, names, lvls, nodes, meta, a as Nat, Seq::singleton(arg), off)
-            == denote_val_go(k, names, lvls, nodes, a as Nat).inst_at(arg, off)
+            == denote_val_go(k, names, lvls, nodes, a as Nat).instN(arg, off)
     ensures inst_rev_val_go(k + 1, names, lvls, nodes, meta, id, Seq::singleton(arg), off)
-        == denote_val_go(k + 1, names, lvls, nodes, id).inst_at(arg, off)
+        == denote_val_go(k + 1, names, lvls, nodes, id).instN(arg, off)
 {
     denote_val_go_app(k, names, lvls, nodes, id, f, a);
     inst_rev_val_go_app(k, names, lvls, nodes, meta, id, Seq::singleton(arg), off, f, a);
     vexpr_app_congr(
         inst_rev_val_go(k, names, lvls, nodes, meta, f as Nat, Seq::singleton(arg), off),
-        denote_val_go(k, names, lvls, nodes, f as Nat).inst_at(arg, off),
+        denote_val_go(k, names, lvls, nodes, f as Nat).instN(arg, off),
         inst_rev_val_go(k, names, lvls, nodes, meta, a as Nat, Seq::singleton(arg), off),
-        denote_val_go(k, names, lvls, nodes, a as Nat).inst_at(arg, off),
+        denote_val_go(k, names, lvls, nodes, a as Nat).instN(arg, off),
     );
-    assert(VExpr::App(
+    assert(VExpr::app(
         denote_val_go(k, names, lvls, nodes, f as Nat),
         denote_val_go(k, names, lvls, nodes, a as Nat),
-    ).inst_at(arg, off)
-        == VExpr::App(
-            denote_val_go(k, names, lvls, nodes, f as Nat).inst_at(arg, off),
-            denote_val_go(k, names, lvls, nodes, a as Nat).inst_at(arg, off),
-        )) by { by crush([VExpr::inst_at]) };
+    ).instN(arg, off)
+        == VExpr::app(
+            denote_val_go(k, names, lvls, nodes, f as Nat).instN(arg, off),
+            denote_val_go(k, names, lvls, nodes, a as Nat).instN(arg, off),
+        )) by { by crush([VExpr::instN]) };
     vexpr_inst_at_eq(
         denote_val_go(k + 1, names, lvls, nodes, id),
-        VExpr::App(denote_val_go(k, names, lvls, nodes, f as Nat), denote_val_go(k, names, lvls, nodes, a as Nat)),
+        VExpr::app(denote_val_go(k, names, lvls, nodes, f as Nat), denote_val_go(k, names, lvls, nodes, a as Nat)),
         arg,
         off,
     );
@@ -6868,31 +6894,31 @@ pub law inst1_step_lam(
         && !((meta.index_at(id).loose_bvar_range as Nat) <= off)
         && nodes.index_at(id) == ExprNode::Lam(nm, ty, body, bi)
         && inst_rev_val_go(k, names, lvls, nodes, meta, ty as Nat, Seq::singleton(arg), off)
-            == denote_val_go(k, names, lvls, nodes, ty as Nat).inst_at(arg, off)
+            == denote_val_go(k, names, lvls, nodes, ty as Nat).instN(arg, off)
         && inst_rev_val_go(k, names, lvls, nodes, meta, body as Nat, Seq::singleton(arg), off + 1)
-            == denote_val_go(k, names, lvls, nodes, body as Nat).inst_at(arg, off + 1)
+            == denote_val_go(k, names, lvls, nodes, body as Nat).instN(arg, off + 1)
     ensures inst_rev_val_go(k + 1, names, lvls, nodes, meta, id, Seq::singleton(arg), off)
-        == denote_val_go(k + 1, names, lvls, nodes, id).inst_at(arg, off)
+        == denote_val_go(k + 1, names, lvls, nodes, id).instN(arg, off)
 {
     denote_val_go_lam(k, names, lvls, nodes, id, nm, ty, body, bi);
     inst_rev_val_go_lam(k, names, lvls, nodes, meta, id, Seq::singleton(arg), off, nm, ty, body, bi);
     vexpr_lam_congr(
         inst_rev_val_go(k, names, lvls, nodes, meta, ty as Nat, Seq::singleton(arg), off),
-        denote_val_go(k, names, lvls, nodes, ty as Nat).inst_at(arg, off),
+        denote_val_go(k, names, lvls, nodes, ty as Nat).instN(arg, off),
         inst_rev_val_go(k, names, lvls, nodes, meta, body as Nat, Seq::singleton(arg), off + 1),
-        denote_val_go(k, names, lvls, nodes, body as Nat).inst_at(arg, off + 1),
+        denote_val_go(k, names, lvls, nodes, body as Nat).instN(arg, off + 1),
     );
-    assert(VExpr::Lam(
+    assert(VExpr::lam(
         denote_val_go(k, names, lvls, nodes, ty as Nat),
         denote_val_go(k, names, lvls, nodes, body as Nat),
-    ).inst_at(arg, off)
-        == VExpr::Lam(
-            denote_val_go(k, names, lvls, nodes, ty as Nat).inst_at(arg, off),
-            denote_val_go(k, names, lvls, nodes, body as Nat).inst_at(arg, off + 1),
-        )) by { by crush([VExpr::inst_at]) };
+    ).instN(arg, off)
+        == VExpr::lam(
+            denote_val_go(k, names, lvls, nodes, ty as Nat).instN(arg, off),
+            denote_val_go(k, names, lvls, nodes, body as Nat).instN(arg, off + 1),
+        )) by { by crush([VExpr::instN]) };
     vexpr_inst_at_eq(
         denote_val_go(k + 1, names, lvls, nodes, id),
-        VExpr::Lam(denote_val_go(k, names, lvls, nodes, ty as Nat), denote_val_go(k, names, lvls, nodes, body as Nat)),
+        VExpr::lam(denote_val_go(k, names, lvls, nodes, ty as Nat), denote_val_go(k, names, lvls, nodes, body as Nat)),
         arg,
         off,
     );
@@ -6917,31 +6943,31 @@ pub law inst1_step_forall(
         && !((meta.index_at(id).loose_bvar_range as Nat) <= off)
         && nodes.index_at(id) == ExprNode::ForallE(nm, ty, body, bi)
         && inst_rev_val_go(k, names, lvls, nodes, meta, ty as Nat, Seq::singleton(arg), off)
-            == denote_val_go(k, names, lvls, nodes, ty as Nat).inst_at(arg, off)
+            == denote_val_go(k, names, lvls, nodes, ty as Nat).instN(arg, off)
         && inst_rev_val_go(k, names, lvls, nodes, meta, body as Nat, Seq::singleton(arg), off + 1)
-            == denote_val_go(k, names, lvls, nodes, body as Nat).inst_at(arg, off + 1)
+            == denote_val_go(k, names, lvls, nodes, body as Nat).instN(arg, off + 1)
     ensures inst_rev_val_go(k + 1, names, lvls, nodes, meta, id, Seq::singleton(arg), off)
-        == denote_val_go(k + 1, names, lvls, nodes, id).inst_at(arg, off)
+        == denote_val_go(k + 1, names, lvls, nodes, id).instN(arg, off)
 {
     denote_val_go_forall(k, names, lvls, nodes, id, nm, ty, body, bi);
     inst_rev_val_go_forall(k, names, lvls, nodes, meta, id, Seq::singleton(arg), off, nm, ty, body, bi);
     vexpr_forall_congr(
         inst_rev_val_go(k, names, lvls, nodes, meta, ty as Nat, Seq::singleton(arg), off),
-        denote_val_go(k, names, lvls, nodes, ty as Nat).inst_at(arg, off),
+        denote_val_go(k, names, lvls, nodes, ty as Nat).instN(arg, off),
         inst_rev_val_go(k, names, lvls, nodes, meta, body as Nat, Seq::singleton(arg), off + 1),
-        denote_val_go(k, names, lvls, nodes, body as Nat).inst_at(arg, off + 1),
+        denote_val_go(k, names, lvls, nodes, body as Nat).instN(arg, off + 1),
     );
-    assert(VExpr::ForallE(
+    assert(VExpr::forallE(
         denote_val_go(k, names, lvls, nodes, ty as Nat),
         denote_val_go(k, names, lvls, nodes, body as Nat),
-    ).inst_at(arg, off)
-        == VExpr::ForallE(
-            denote_val_go(k, names, lvls, nodes, ty as Nat).inst_at(arg, off),
-            denote_val_go(k, names, lvls, nodes, body as Nat).inst_at(arg, off + 1),
-        )) by { by crush([VExpr::inst_at]) };
+    ).instN(arg, off)
+        == VExpr::forallE(
+            denote_val_go(k, names, lvls, nodes, ty as Nat).instN(arg, off),
+            denote_val_go(k, names, lvls, nodes, body as Nat).instN(arg, off + 1),
+        )) by { by crush([VExpr::instN]) };
     vexpr_inst_at_eq(
         denote_val_go(k + 1, names, lvls, nodes, id),
-        VExpr::ForallE(
+        VExpr::forallE(
             denote_val_go(k, names, lvls, nodes, ty as Nat),
             denote_val_go(k, names, lvls, nodes, body as Nat),
         ),
@@ -6970,19 +6996,19 @@ pub law inst1_step_let(
         && !((meta.index_at(id).loose_bvar_range as Nat) <= off)
         && nodes.index_at(id) == ExprNode::LetE(nm, ty, val, body, nd)
         && inst_rev_val_go(k, names, lvls, nodes, meta, val as Nat, Seq::singleton(arg), off)
-            == denote_val_go(k, names, lvls, nodes, val as Nat).inst_at(arg, off)
+            == denote_val_go(k, names, lvls, nodes, val as Nat).instN(arg, off)
         && inst_rev_val_go(k, names, lvls, nodes, meta, body as Nat, Seq::singleton(arg), off + 1)
-            == denote_val_go(k, names, lvls, nodes, body as Nat).inst_at(arg, off + 1)
+            == denote_val_go(k, names, lvls, nodes, body as Nat).instN(arg, off + 1)
     ensures inst_rev_val_go(k + 1, names, lvls, nodes, meta, id, Seq::singleton(arg), off)
-        == denote_val_go(k + 1, names, lvls, nodes, id).inst_at(arg, off)
+        == denote_val_go(k + 1, names, lvls, nodes, id).instN(arg, off)
 {
     denote_val_go_let(k, names, lvls, nodes, id, nm, ty, val, body, nd);
     inst_rev_val_go_let(k, names, lvls, nodes, meta, id, Seq::singleton(arg), off, nm, ty, val, body, nd);
     vexpr_inst_congr(
         inst_rev_val_go(k, names, lvls, nodes, meta, body as Nat, Seq::singleton(arg), off + 1),
-        denote_val_go(k, names, lvls, nodes, body as Nat).inst_at(arg, off + 1),
+        denote_val_go(k, names, lvls, nodes, body as Nat).instN(arg, off + 1),
         inst_rev_val_go(k, names, lvls, nodes, meta, val as Nat, Seq::singleton(arg), off),
-        denote_val_go(k, names, lvls, nodes, val as Nat).inst_at(arg, off),
+        denote_val_go(k, names, lvls, nodes, val as Nat).instN(arg, off),
     );
     inst_comm_inst_at(
         denote_val_go(k, names, lvls, nodes, body as Nat),
@@ -7014,9 +7040,9 @@ pub law inst1_step_mdata(
         && !((meta.index_at(id).loose_bvar_range as Nat) <= off)
         && nodes.index_at(id) == ExprNode::MData(inner)
         && inst_rev_val_go(k, names, lvls, nodes, meta, inner as Nat, Seq::singleton(arg), off)
-            == denote_val_go(k, names, lvls, nodes, inner as Nat).inst_at(arg, off)
+            == denote_val_go(k, names, lvls, nodes, inner as Nat).instN(arg, off)
     ensures inst_rev_val_go(k + 1, names, lvls, nodes, meta, id, Seq::singleton(arg), off)
-        == denote_val_go(k + 1, names, lvls, nodes, id).inst_at(arg, off)
+        == denote_val_go(k + 1, names, lvls, nodes, id).instN(arg, off)
 {
     denote_val_go_mdata(k, names, lvls, nodes, id, inner);
     inst_rev_val_go_mdata(k, names, lvls, nodes, meta, id, Seq::singleton(arg), off, inner);
@@ -7043,9 +7069,9 @@ pub law inst1_step_fast(
 )
     requires id < nodes.len()
         && (meta.index_at(id).loose_bvar_range as Nat) <= off
-        && denote_val_go(k + 1, names, lvls, nodes, id).closed_n(off)
+        && denote_val_go(k + 1, names, lvls, nodes, id).ClosedN(off)
     ensures inst_rev_val_go(k + 1, names, lvls, nodes, meta, id, Seq::singleton(arg), off)
-        == denote_val_go(k + 1, names, lvls, nodes, id).inst_at(arg, off)
+        == denote_val_go(k + 1, names, lvls, nodes, id).instN(arg, off)
 {
     inst_rev_val_go_fast(k, names, lvls, nodes, meta, id, Seq::singleton(arg), off);
     closed_inst_at_noop(denote_val_go(k + 1, names, lvls, nodes, id), arg, off, off);
@@ -7067,15 +7093,15 @@ pub law inst1_step_sort(
         && !((meta.index_at(id).loose_bvar_range as Nat) <= off)
         && nodes.index_at(id) == ExprNode::Sort(l)
     ensures inst_rev_val_go(k + 1, names, lvls, nodes, meta, id, Seq::singleton(arg), off)
-        == denote_val_go(k + 1, names, lvls, nodes, id).inst_at(arg, off)
+        == denote_val_go(k + 1, names, lvls, nodes, id).instN(arg, off)
 {
     denote_val_go_sort(k, names, lvls, nodes, id, l);
     inst_rev_val_go_sort(k, names, lvls, nodes, meta, id, Seq::singleton(arg), off, l);
-    assert(VExpr::Sort(denote_level(lvls, l as Nat)).inst_at(arg, off)
-        == VExpr::Sort(denote_level(lvls, l as Nat))) by { by crush([VExpr::inst_at]) };
+    assert(VExpr::sort(denote_level(lvls, l as Nat)).instN(arg, off)
+        == VExpr::sort(denote_level(lvls, l as Nat))) by { by crush([VExpr::instN]) };
     vexpr_inst_at_eq(
         denote_val_go(k + 1, names, lvls, nodes, id),
-        VExpr::Sort(denote_level(lvls, l as Nat)),
+        VExpr::sort(denote_level(lvls, l as Nat)),
         arg,
         off,
     );
@@ -7098,16 +7124,16 @@ pub law inst1_step_const(
         && !((meta.index_at(id).loose_bvar_range as Nat) <= off)
         && nodes.index_at(id) == ExprNode::Const(nid, us)
     ensures inst_rev_val_go(k + 1, names, lvls, nodes, meta, id, Seq::singleton(arg), off)
-        == denote_val_go(k + 1, names, lvls, nodes, id).inst_at(arg, off)
+        == denote_val_go(k + 1, names, lvls, nodes, id).instN(arg, off)
 {
     denote_val_go_const(k, names, lvls, nodes, id, nid, us);
     inst_rev_val_go_const(k, names, lvls, nodes, meta, id, Seq::singleton(arg), off, nid, us);
-    assert(VExpr::Const(denote_name(names, nid as Nat), denote_levels(lvls, us.view())).inst_at(arg, off)
-        == VExpr::Const(denote_name(names, nid as Nat), denote_levels(lvls, us.view())))
-        by { by crush([VExpr::inst_at]) };
+    assert(VExpr::r#const(denote_name(names, nid as Nat), denote_levels(lvls, us.view())).instN(arg, off)
+        == VExpr::r#const(denote_name(names, nid as Nat), denote_levels(lvls, us.view())))
+        by { by crush([VExpr::instN]) };
     vexpr_inst_at_eq(
         denote_val_go(k + 1, names, lvls, nodes, id),
-        VExpr::Const(denote_name(names, nid as Nat), denote_levels(lvls, us.view())),
+        VExpr::r#const(denote_name(names, nid as Nat), denote_levels(lvls, us.view())),
         arg,
         off,
     );
@@ -7129,7 +7155,7 @@ pub law inst1_step_lit_nat(
         && !((meta.index_at(id).loose_bvar_range as Nat) <= off)
         && nodes.index_at(id) == ExprNode::LitNat(bn)
     ensures inst_rev_val_go(k + 1, names, lvls, nodes, meta, id, Seq::singleton(arg), off)
-        == denote_val_go(k + 1, names, lvls, nodes, id).inst_at(arg, off)
+        == denote_val_go(k + 1, names, lvls, nodes, id).instN(arg, off)
 {
     denote_val_go_lit_nat(k, names, lvls, nodes, id, bn);
     inst_rev_val_go_lit_nat(k, names, lvls, nodes, meta, id, Seq::singleton(arg), off, bn);
@@ -7158,7 +7184,7 @@ pub law inst_rev_singleton_val_go_sound(
         && id < nodes.len()
         && has_denote_go(fuel, nodes, id) == 1
     ensures inst_rev_val_go(fuel, names, lvls, nodes, meta, id, Seq::singleton(arg), off)
-        == denote_val_go(fuel, names, lvls, nodes, id).inst_at(arg, off)
+        == denote_val_go(fuel, names, lvls, nodes, id).instN(arg, off)
     decreases fuel
 {
     if fuel == 0 {
@@ -7320,7 +7346,7 @@ pub law instantiate1_sound(
         arg,
         0,
     );
-    assert(body.inst(arg) == body.inst_at(arg, 0)) by { by crush([VExpr::inst]) };
+    assert(body.inst(arg) == body.instN(arg, 0)) by { by crush([VExpr::inst]) };
     inst_rev_spec_nonempty(
         names.nodes.view(),
         lvls.nodes.view(),
@@ -7339,7 +7365,7 @@ pub law instantiate1_sound(
         id,
         Seq::singleton(arg),
         0,
-    ) == body.inst_at(arg, 0));
+    ) == body.instN(arg, 0));
     assert(inst_rev_val_go(
         id + 1,
         names.nodes.view(),
@@ -7375,7 +7401,7 @@ pub law inst_rev_step_bvar(
     denote_val_go_bvar(k, names, lvls, nodes, id, i);
     inst_rev_val_go_bvar(k, names, lvls, nodes, meta, id, subst, off, i);
     inst_args_at_bvar(i as Nat, subst, off);
-    inst_args_at_eq_arg(denote_val_go(k + 1, names, lvls, nodes, id), VExpr::BVar(i as Nat), subst, off);
+    inst_args_at_eq_arg(denote_val_go(k + 1, names, lvls, nodes, id), VExpr::bvar(i as Nat), subst, off);
     by crush
 }
 
@@ -7417,7 +7443,7 @@ pub law inst_rev_step_app(
     );
     inst_args_at_eq_arg(
         denote_val_go(k + 1, names, lvls, nodes, id),
-        VExpr::App(denote_val_go(k, names, lvls, nodes, f as Nat), denote_val_go(k, names, lvls, nodes, a as Nat)),
+        VExpr::app(denote_val_go(k, names, lvls, nodes, f as Nat), denote_val_go(k, names, lvls, nodes, a as Nat)),
         subst,
         off,
     );
@@ -7464,7 +7490,7 @@ pub law inst_rev_step_lam(
     );
     inst_args_at_eq_arg(
         denote_val_go(k + 1, names, lvls, nodes, id),
-        VExpr::Lam(denote_val_go(k, names, lvls, nodes, ty as Nat), denote_val_go(k, names, lvls, nodes, body as Nat)),
+        VExpr::lam(denote_val_go(k, names, lvls, nodes, ty as Nat), denote_val_go(k, names, lvls, nodes, body as Nat)),
         subst,
         off,
     );
@@ -7511,7 +7537,7 @@ pub law inst_rev_step_forall(
     );
     inst_args_at_eq_arg(
         denote_val_go(k + 1, names, lvls, nodes, id),
-        VExpr::ForallE(
+        VExpr::forallE(
             denote_val_go(k, names, lvls, nodes, ty as Nat),
             denote_val_go(k, names, lvls, nodes, body as Nat),
         ),
@@ -7612,7 +7638,7 @@ pub law inst_rev_step_fast(
 )
     requires id < nodes.len()
         && (meta.index_at(id).loose_bvar_range as Nat) <= off
-        && denote_val_go(k + 1, names, lvls, nodes, id).closed_n(off)
+        && denote_val_go(k + 1, names, lvls, nodes, id).ClosedN(off)
     ensures inst_rev_val_go(k + 1, names, lvls, nodes, meta, id, subst, off)
         == inst_args_at(denote_val_go(k + 1, names, lvls, nodes, id), subst, off)
 {
@@ -7640,11 +7666,11 @@ pub law inst_rev_step_sort(
 {
     denote_val_go_sort(k, names, lvls, nodes, id, l);
     inst_rev_val_go_sort(k, names, lvls, nodes, meta, id, subst, off, l);
-    assert(VExpr::Sort(denote_level(lvls, l as Nat)).closed_n(0)) by { by crush([VExpr::closed_n]) };
-    inst_args_at_closed_noop(VExpr::Sort(denote_level(lvls, l as Nat)), subst, 0, off);
+    assert(VExpr::sort(denote_level(lvls, l as Nat)).ClosedN(0)) by { by crush([VExpr::ClosedN]) };
+    inst_args_at_closed_noop(VExpr::sort(denote_level(lvls, l as Nat)), subst, 0, off);
     inst_args_at_eq_arg(
         denote_val_go(k + 1, names, lvls, nodes, id),
-        VExpr::Sort(denote_level(lvls, l as Nat)),
+        VExpr::sort(denote_level(lvls, l as Nat)),
         subst,
         off,
     );
@@ -7671,17 +7697,17 @@ pub law inst_rev_step_const(
 {
     denote_val_go_const(k, names, lvls, nodes, id, nid, us);
     inst_rev_val_go_const(k, names, lvls, nodes, meta, id, subst, off, nid, us);
-    assert(VExpr::Const(denote_name(names, nid as Nat), denote_levels(lvls, us.view())).closed_n(0))
-        by { by crush([VExpr::closed_n]) };
+    assert(VExpr::r#const(denote_name(names, nid as Nat), denote_levels(lvls, us.view())).ClosedN(0))
+        by { by crush([VExpr::ClosedN]) };
     inst_args_at_closed_noop(
-        VExpr::Const(denote_name(names, nid as Nat), denote_levels(lvls, us.view())),
+        VExpr::r#const(denote_name(names, nid as Nat), denote_levels(lvls, us.view())),
         subst,
         0,
         off,
     );
     inst_args_at_eq_arg(
         denote_val_go(k + 1, names, lvls, nodes, id),
-        VExpr::Const(denote_name(names, nid as Nat), denote_levels(lvls, us.view())),
+        VExpr::r#const(denote_name(names, nid as Nat), denote_levels(lvls, us.view())),
         subst,
         off,
     );
@@ -7819,11 +7845,11 @@ pub law inst_rev_val_go_sound(
 
 pub law inst_args_empty(body: VExpr, subst: Seq<VExpr>)
     requires subst.len() == 0
-    ensures inst_args(body, subst) == body
+    ensures VExpr::insts(body, subst) == body
     decreases subst.len()
 {
     if subst.len() == 0 {
-        by crush([inst_args])
+        by crush([VExpr::insts])
     } else {
         by crush
     }
@@ -7851,7 +7877,7 @@ pub law instantiate_rev_sound(
             subst,
             0,
         )
-        == Option::Some(inst_args(body, subst))
+        == Option::Some(VExpr::insts(body, subst))
 {
     expr_arena_wf_dag(names, lvls, arena);
     expr_dag_wf_parts(lvls.nodes.view(), lvls.has_param.view(), arena.nodes.view(), arena.meta.view());
@@ -7869,7 +7895,7 @@ pub law instantiate_rev_sound(
             0,
         );
         assert(denote_val_go(id + 1, names.nodes.view(), lvls.nodes.view(), arena.nodes.view(), id)
-            == inst_args(body, subst));
+            == VExpr::insts(body, subst));
         by crush
     } else {
         inst_args_at_zero(body, subst);
@@ -7918,7 +7944,7 @@ pub law instantiate_rev_sound(
             id,
             subst,
             0,
-        ) == inst_args(body, subst));
+        ) == VExpr::insts(body, subst));
         by crush
     }
 }
@@ -8011,7 +8037,7 @@ pub law level_no_param_implies_wf_zero(lvls: Seq<LevelNode>, has_param: Seq<bool
     requires level_has_param_accurate(lvls, has_param)
         && id < lvls.len()
         && has_param.index_at(id) == false
-    ensures denote_level(lvls, id).wf(0)
+    ensures denote_level(lvls, id).WF(0)
     by crush([level_has_param_accurate]);
 
 pub law seq_u32_eq_cons(ids: Seq<u32>)
@@ -8099,11 +8125,6 @@ pub law denote_levels_cons(lvls: Seq<LevelNode>, ids: Seq<u32>)
     by crush
 }
 
-pub law level_hp_len_eq(lvls: Seq<LevelNode>, has_param: Seq<bool>)
-    requires level_has_param_structural(lvls, has_param)
-    ensures has_param.len() == lvls.len()
-    by crush([level_has_param_structural]);
-
 /// Every output of `levels_any_param` under `level_has_param_structural` is a canonical boolean.
 pub law levels_any_param_canon(lvls: Seq<LevelNode>, has_param: Seq<bool>, ids: Seq<u32>)
     requires level_has_param_structural(lvls, has_param)
@@ -8137,8 +8158,8 @@ pub law levels_any_param_canon(lvls: Seq<LevelNode>, has_param: Seq<bool>, ids: 
 }
 
 pub law levels_wf_cons_at(h: VLevel, tl: Seq<VLevel>, i: Nat)
-    requires h.wf(0) && levels_wf(tl, 0) && i < Seq::cons(h, tl).len()
-    ensures Seq::cons(h, tl).index_at(i).wf(0)
+    requires h.WF(0) && levels_wf(tl, 0) && i < Seq::cons(h, tl).len()
+    ensures Seq::cons(h, tl).index_at(i).WF(0)
 {
     if i == 0 {
         assert(Seq::cons(h, tl).index_at(0) == h);
@@ -8152,16 +8173,16 @@ pub law levels_wf_cons_at(h: VLevel, tl: Seq<VLevel>, i: Nat)
         assert((i - 1) + 1 < tl.len() + 1);
         nat_lt_of_succ_lt_succ(i - 1, tl.len());
         assert(Seq::cons(h, tl).index_at(i) == tl.index_at(i - 1));
-        assert(tl.index_at(i - 1).wf(0)) by { by crush([levels_wf]) };
+        assert(tl.index_at(i - 1).WF(0)) by { by crush([levels_wf]) };
         by crush
     }
 }
 
 pub law levels_wf_cons(h: VLevel, tl: Seq<VLevel>)
-    requires h.wf(0) && levels_wf(tl, 0)
+    requires h.WF(0) && levels_wf(tl, 0)
     ensures levels_wf(Seq::cons(h, tl), 0)
 {
-    assert(forall i: Nat { i < Seq::cons(h, tl).len() ==> Seq::cons(h, tl).index_at(i).wf(0) }) by {
+    assert(forall i: Nat { i < Seq::cons(h, tl).len() ==> Seq::cons(h, tl).index_at(i).WF(0) }) by {
         forall i: Nat {
             if i < Seq::cons(h, tl).len() {
                 levels_wf_cons_at(h, tl, i);
@@ -8476,11 +8497,11 @@ pub law lvl_wf_step_bvar(
     i: u32,
 )
     requires id < nodes.len() && nodes.index_at(id) == ExprNode::BVar(i)
-    ensures denote_val_go(f + 1, names, lvls, nodes, id).level_wf(0)
+    ensures denote_val_go(f + 1, names, lvls, nodes, id).LevelWF(0)
 {
     denote_val_go_bvar(f, names, lvls, nodes, id, i);
-    assert(VExpr::BVar(i as Nat).level_wf(0)) by { by crush([VExpr::level_wf]) };
-    vexpr_level_wf_rw(VExpr::BVar(i as Nat), denote_val_go(f + 1, names, lvls, nodes, id), 0);
+    assert(VExpr::bvar(i as Nat).LevelWF(0)) by { by crush([VExpr::LevelWF]) };
+    vexpr_level_wf_rw(VExpr::bvar(i as Nat), denote_val_go(f + 1, names, lvls, nodes, id), 0);
     by crush
 }
 
@@ -8494,13 +8515,13 @@ pub law lvl_wf_step_sort(
 )
     requires id < nodes.len()
         && nodes.index_at(id) == ExprNode::Sort(l)
-        && denote_level(lvls, l as Nat).wf(0)
-    ensures denote_val_go(f + 1, names, lvls, nodes, id).level_wf(0)
+        && denote_level(lvls, l as Nat).WF(0)
+    ensures denote_val_go(f + 1, names, lvls, nodes, id).LevelWF(0)
 {
     denote_val_go_sort(f, names, lvls, nodes, id, l);
-    assert(VExpr::Sort(denote_level(lvls, l as Nat)).level_wf(0)) by { by crush([VExpr::level_wf]) };
+    assert(VExpr::sort(denote_level(lvls, l as Nat)).LevelWF(0)) by { by crush([VExpr::LevelWF]) };
     vexpr_level_wf_rw(
-        VExpr::Sort(denote_level(lvls, l as Nat)),
+        VExpr::sort(denote_level(lvls, l as Nat)),
         denote_val_go(f + 1, names, lvls, nodes, id),
         0,
     );
@@ -8519,13 +8540,13 @@ pub law lvl_wf_step_const(
     requires id < nodes.len()
         && nodes.index_at(id) == ExprNode::Const(nid, us)
         && levels_wf(denote_levels(lvls, us.view()), 0)
-    ensures denote_val_go(f + 1, names, lvls, nodes, id).level_wf(0)
+    ensures denote_val_go(f + 1, names, lvls, nodes, id).LevelWF(0)
 {
     denote_val_go_const(f, names, lvls, nodes, id, nid, us);
-    assert(VExpr::Const(denote_name(names, nid as Nat), denote_levels(lvls, us.view())).level_wf(0))
-        by { by crush([VExpr::level_wf]) };
+    assert(VExpr::r#const(denote_name(names, nid as Nat), denote_levels(lvls, us.view())).LevelWF(0))
+        by { by crush([VExpr::LevelWF]) };
     vexpr_level_wf_rw(
-        VExpr::Const(denote_name(names, nid as Nat), denote_levels(lvls, us.view())),
+        VExpr::r#const(denote_name(names, nid as Nat), denote_levels(lvls, us.view())),
         denote_val_go(f + 1, names, lvls, nodes, id),
         0,
     );
@@ -8541,7 +8562,7 @@ pub law lvl_wf_step_lit_nat(
     bn: BigNat,
 )
     requires id < nodes.len() && nodes.index_at(id) == ExprNode::LitNat(bn)
-    ensures denote_val_go(f + 1, names, lvls, nodes, id).level_wf(0)
+    ensures denote_val_go(f + 1, names, lvls, nodes, id).LevelWF(0)
 {
     denote_val_go_lit_nat(f, names, lvls, nodes, id, bn);
     denote_nat_lit_level_wf(bignat_denote(bn));
@@ -8560,17 +8581,17 @@ pub law lvl_wf_step_app(
 )
     requires id < nodes.len()
         && nodes.index_at(id) == ExprNode::App(fa, aa)
-        && denote_val_go(f, names, lvls, nodes, fa as Nat).level_wf(0)
-        && denote_val_go(f, names, lvls, nodes, aa as Nat).level_wf(0)
-    ensures denote_val_go(f + 1, names, lvls, nodes, id).level_wf(0)
+        && denote_val_go(f, names, lvls, nodes, fa as Nat).LevelWF(0)
+        && denote_val_go(f, names, lvls, nodes, aa as Nat).LevelWF(0)
+    ensures denote_val_go(f + 1, names, lvls, nodes, id).LevelWF(0)
 {
     denote_val_go_app(f, names, lvls, nodes, id, fa, aa);
-    assert(VExpr::App(
+    assert(VExpr::app(
         denote_val_go(f, names, lvls, nodes, fa as Nat),
         denote_val_go(f, names, lvls, nodes, aa as Nat),
-    ).level_wf(0)) by { by crush([VExpr::level_wf]) };
+    ).LevelWF(0)) by { by crush([VExpr::LevelWF]) };
     vexpr_level_wf_rw(
-        VExpr::App(
+        VExpr::app(
             denote_val_go(f, names, lvls, nodes, fa as Nat),
             denote_val_go(f, names, lvls, nodes, aa as Nat),
         ),
@@ -8593,17 +8614,17 @@ pub law lvl_wf_step_lam(
 )
     requires id < nodes.len()
         && nodes.index_at(id) == ExprNode::Lam(nm, ty, body, bi)
-        && denote_val_go(f, names, lvls, nodes, ty as Nat).level_wf(0)
-        && denote_val_go(f, names, lvls, nodes, body as Nat).level_wf(0)
-    ensures denote_val_go(f + 1, names, lvls, nodes, id).level_wf(0)
+        && denote_val_go(f, names, lvls, nodes, ty as Nat).LevelWF(0)
+        && denote_val_go(f, names, lvls, nodes, body as Nat).LevelWF(0)
+    ensures denote_val_go(f + 1, names, lvls, nodes, id).LevelWF(0)
 {
     denote_val_go_lam(f, names, lvls, nodes, id, nm, ty, body, bi);
-    assert(VExpr::Lam(
+    assert(VExpr::lam(
         denote_val_go(f, names, lvls, nodes, ty as Nat),
         denote_val_go(f, names, lvls, nodes, body as Nat),
-    ).level_wf(0)) by { by crush([VExpr::level_wf]) };
+    ).LevelWF(0)) by { by crush([VExpr::LevelWF]) };
     vexpr_level_wf_rw(
-        VExpr::Lam(
+        VExpr::lam(
             denote_val_go(f, names, lvls, nodes, ty as Nat),
             denote_val_go(f, names, lvls, nodes, body as Nat),
         ),
@@ -8626,17 +8647,17 @@ pub law lvl_wf_step_forall(
 )
     requires id < nodes.len()
         && nodes.index_at(id) == ExprNode::ForallE(nm, ty, body, bi)
-        && denote_val_go(f, names, lvls, nodes, ty as Nat).level_wf(0)
-        && denote_val_go(f, names, lvls, nodes, body as Nat).level_wf(0)
-    ensures denote_val_go(f + 1, names, lvls, nodes, id).level_wf(0)
+        && denote_val_go(f, names, lvls, nodes, ty as Nat).LevelWF(0)
+        && denote_val_go(f, names, lvls, nodes, body as Nat).LevelWF(0)
+    ensures denote_val_go(f + 1, names, lvls, nodes, id).LevelWF(0)
 {
     denote_val_go_forall(f, names, lvls, nodes, id, nm, ty, body, bi);
-    assert(VExpr::ForallE(
+    assert(VExpr::forallE(
         denote_val_go(f, names, lvls, nodes, ty as Nat),
         denote_val_go(f, names, lvls, nodes, body as Nat),
-    ).level_wf(0)) by { by crush([VExpr::level_wf]) };
+    ).LevelWF(0)) by { by crush([VExpr::LevelWF]) };
     vexpr_level_wf_rw(
-        VExpr::ForallE(
+        VExpr::forallE(
             denote_val_go(f, names, lvls, nodes, ty as Nat),
             denote_val_go(f, names, lvls, nodes, body as Nat),
         ),
@@ -8660,9 +8681,9 @@ pub law lvl_wf_step_let(
 )
     requires id < nodes.len()
         && nodes.index_at(id) == ExprNode::LetE(nm, ty, val, body, nd)
-        && denote_val_go(f, names, lvls, nodes, val as Nat).level_wf(0)
-        && denote_val_go(f, names, lvls, nodes, body as Nat).level_wf(0)
-    ensures denote_val_go(f + 1, names, lvls, nodes, id).level_wf(0)
+        && denote_val_go(f, names, lvls, nodes, val as Nat).LevelWF(0)
+        && denote_val_go(f, names, lvls, nodes, body as Nat).LevelWF(0)
+    ensures denote_val_go(f + 1, names, lvls, nodes, id).LevelWF(0)
 {
     denote_val_go_let(f, names, lvls, nodes, id, nm, ty, val, body, nd);
     level_wf_inst_at(
@@ -8673,7 +8694,7 @@ pub law lvl_wf_step_let(
     );
     assert(denote_val_go(f, names, lvls, nodes, body as Nat)
         .inst(denote_val_go(f, names, lvls, nodes, val as Nat))
-        .level_wf(0)) by { by crush([VExpr::inst]) };
+        .LevelWF(0)) by { by crush([VExpr::inst]) };
     vexpr_level_wf_rw(
         denote_val_go(f, names, lvls, nodes, body as Nat)
             .inst(denote_val_go(f, names, lvls, nodes, val as Nat)),
@@ -8693,8 +8714,8 @@ pub law lvl_wf_step_mdata(
 )
     requires id < nodes.len()
         && nodes.index_at(id) == ExprNode::MData(inner)
-        && denote_val_go(f, names, lvls, nodes, inner as Nat).level_wf(0)
-    ensures denote_val_go(f + 1, names, lvls, nodes, id).level_wf(0)
+        && denote_val_go(f, names, lvls, nodes, inner as Nat).LevelWF(0)
+    ensures denote_val_go(f + 1, names, lvls, nodes, id).LevelWF(0)
 {
     denote_val_go_mdata(f, names, lvls, nodes, id, inner);
     vexpr_level_wf_rw(
@@ -8705,7 +8726,7 @@ pub law lvl_wf_step_mdata(
     by crush
 }
 
-/// Fuel-indexed soundness of `has_lvl_param == false`: implies `denote_val_go(...).level_wf(0)`.
+/// Fuel-indexed soundness of `has_lvl_param == false`: implies `denote_val_go(...).LevelWF(0)`.
 pub law has_lvl_param_false_go(
     fuel: Nat,
     names: Seq<NameNode>,
@@ -8719,7 +8740,7 @@ pub law has_lvl_param_false_go(
         && id < nodes.len()
         && has_denote_go(fuel, nodes, id) == 1
         && meta.index_at(id).has_lvl_param == false
-    ensures denote_val_go(fuel, names, lvls, nodes, id).level_wf(0)
+    ensures denote_val_go(fuel, names, lvls, nodes, id).LevelWF(0)
     decreases fuel
 {
     if fuel == 0 {
@@ -8829,7 +8850,7 @@ pub law has_lvl_param_false_go(
 }
 
 /// Arena-level fast-path bailout soundness for `ExprArena::inst_level_params`:
-/// `has_lvl_param == false ==> e.level_wf(0) && e.inst_l(ls) == e`.
+/// `has_lvl_param == false ==> e.LevelWF(0) && e.instL(ls) == e`.
 pub law has_lvl_param_false_sound(
     names: NameArena,
     lvls: LevelArena,
@@ -8842,7 +8863,7 @@ pub law has_lvl_param_false_sound(
         && id < arena.nodes.view().len()
         && denote_expr(names.nodes.view(), lvls.nodes.view(), arena.nodes.view(), id) == Option::Some(e)
         && arena.meta.view().index_at(id).has_lvl_param == false
-    ensures e.level_wf(0) && e.inst_l(ls) == e
+    ensures e.LevelWF(0) && e.instL(ls) == e
 {
     expr_arena_wf_dag(names, lvls, arena);
     denote_expr_some_inv(names.nodes.view(), lvls.nodes.view(), arena.nodes.view(), id, e);
@@ -8892,7 +8913,7 @@ pub law inst_lvl_val_go_bvar(
     requires id < nodes.len()
         && meta.index_at(id).has_lvl_param
         && nodes.index_at(id) == ExprNode::BVar(i)
-    ensures inst_lvl_val_go(k + 1, names, lvls, nodes, meta, id, ls) == VExpr::BVar(i as Nat)
+    ensures inst_lvl_val_go(k + 1, names, lvls, nodes, meta, id, ls) == VExpr::bvar(i as Nat)
     by crush([inst_lvl_val_go]);
 
 pub law inst_lvl_val_go_sort(
@@ -8909,7 +8930,7 @@ pub law inst_lvl_val_go_sort(
         && meta.index_at(id).has_lvl_param
         && nodes.index_at(id) == ExprNode::Sort(l)
     ensures inst_lvl_val_go(k + 1, names, lvls, nodes, meta, id, ls)
-        == VExpr::Sort(denote_level(lvls, l as Nat).inst(ls))
+        == VExpr::sort(denote_level(lvls, l as Nat).inst(ls))
     by crush([inst_lvl_val_go]);
 
 pub law inst_lvl_val_go_const(
@@ -8927,7 +8948,7 @@ pub law inst_lvl_val_go_const(
         && meta.index_at(id).has_lvl_param
         && nodes.index_at(id) == ExprNode::Const(nid, us)
     ensures inst_lvl_val_go(k + 1, names, lvls, nodes, meta, id, ls)
-        == VExpr::Const(denote_name(names, nid as Nat), levels_inst(denote_levels(lvls, us.view()), ls))
+        == VExpr::r#const(denote_name(names, nid as Nat), levels_inst(denote_levels(lvls, us.view()), ls))
     by crush([inst_lvl_val_go]);
 
 pub law inst_lvl_val_go_lit_nat(
@@ -8962,7 +8983,7 @@ pub law inst_lvl_val_go_app(
         && meta.index_at(id).has_lvl_param
         && nodes.index_at(id) == ExprNode::App(f, a)
     ensures inst_lvl_val_go(k + 1, names, lvls, nodes, meta, id, ls)
-        == VExpr::App(
+        == VExpr::app(
             inst_lvl_val_go(k, names, lvls, nodes, meta, f as Nat, ls),
             inst_lvl_val_go(k, names, lvls, nodes, meta, a as Nat, ls),
         )
@@ -8985,7 +9006,7 @@ pub law inst_lvl_val_go_lam(
         && meta.index_at(id).has_lvl_param
         && nodes.index_at(id) == ExprNode::Lam(nm, ty, body, bi)
     ensures inst_lvl_val_go(k + 1, names, lvls, nodes, meta, id, ls)
-        == VExpr::Lam(
+        == VExpr::lam(
             inst_lvl_val_go(k, names, lvls, nodes, meta, ty as Nat, ls),
             inst_lvl_val_go(k, names, lvls, nodes, meta, body as Nat, ls),
         )
@@ -9008,7 +9029,7 @@ pub law inst_lvl_val_go_forall(
         && meta.index_at(id).has_lvl_param
         && nodes.index_at(id) == ExprNode::ForallE(nm, ty, body, bi)
     ensures inst_lvl_val_go(k + 1, names, lvls, nodes, meta, id, ls)
-        == VExpr::ForallE(
+        == VExpr::forallE(
             inst_lvl_val_go(k, names, lvls, nodes, meta, ty as Nat, ls),
             inst_lvl_val_go(k, names, lvls, nodes, meta, body as Nat, ls),
         )
@@ -9084,31 +9105,31 @@ pub law inst_lvl_step_app(
         && meta.index_at(id).has_lvl_param
         && nodes.index_at(id) == ExprNode::App(f, a)
         && inst_lvl_val_go(k, names, lvls, nodes, meta, f as Nat, ls)
-            == denote_val_go(k, names, lvls, nodes, f as Nat).inst_l(ls)
+            == denote_val_go(k, names, lvls, nodes, f as Nat).instL(ls)
         && inst_lvl_val_go(k, names, lvls, nodes, meta, a as Nat, ls)
-            == denote_val_go(k, names, lvls, nodes, a as Nat).inst_l(ls)
+            == denote_val_go(k, names, lvls, nodes, a as Nat).instL(ls)
     ensures inst_lvl_val_go(k + 1, names, lvls, nodes, meta, id, ls)
-        == denote_val_go(k + 1, names, lvls, nodes, id).inst_l(ls)
+        == denote_val_go(k + 1, names, lvls, nodes, id).instL(ls)
 {
     denote_val_go_app(k, names, lvls, nodes, id, f, a);
     inst_lvl_val_go_app(k, names, lvls, nodes, meta, id, ls, f, a);
     vexpr_app_congr(
         inst_lvl_val_go(k, names, lvls, nodes, meta, f as Nat, ls),
-        denote_val_go(k, names, lvls, nodes, f as Nat).inst_l(ls),
+        denote_val_go(k, names, lvls, nodes, f as Nat).instL(ls),
         inst_lvl_val_go(k, names, lvls, nodes, meta, a as Nat, ls),
-        denote_val_go(k, names, lvls, nodes, a as Nat).inst_l(ls),
+        denote_val_go(k, names, lvls, nodes, a as Nat).instL(ls),
     );
-    assert(VExpr::App(
+    assert(VExpr::app(
         denote_val_go(k, names, lvls, nodes, f as Nat),
         denote_val_go(k, names, lvls, nodes, a as Nat),
-    ).inst_l(ls)
-        == VExpr::App(
-            denote_val_go(k, names, lvls, nodes, f as Nat).inst_l(ls),
-            denote_val_go(k, names, lvls, nodes, a as Nat).inst_l(ls),
-        )) by { by crush([VExpr::inst_l]) };
+    ).instL(ls)
+        == VExpr::app(
+            denote_val_go(k, names, lvls, nodes, f as Nat).instL(ls),
+            denote_val_go(k, names, lvls, nodes, a as Nat).instL(ls),
+        )) by { by crush([VExpr::instL]) };
     vexpr_inst_l_eq(
         denote_val_go(k + 1, names, lvls, nodes, id),
-        VExpr::App(denote_val_go(k, names, lvls, nodes, f as Nat), denote_val_go(k, names, lvls, nodes, a as Nat)),
+        VExpr::app(denote_val_go(k, names, lvls, nodes, f as Nat), denote_val_go(k, names, lvls, nodes, a as Nat)),
         ls,
     );
     by crush
@@ -9131,31 +9152,31 @@ pub law inst_lvl_step_lam(
         && meta.index_at(id).has_lvl_param
         && nodes.index_at(id) == ExprNode::Lam(nm, ty, body, bi)
         && inst_lvl_val_go(k, names, lvls, nodes, meta, ty as Nat, ls)
-            == denote_val_go(k, names, lvls, nodes, ty as Nat).inst_l(ls)
+            == denote_val_go(k, names, lvls, nodes, ty as Nat).instL(ls)
         && inst_lvl_val_go(k, names, lvls, nodes, meta, body as Nat, ls)
-            == denote_val_go(k, names, lvls, nodes, body as Nat).inst_l(ls)
+            == denote_val_go(k, names, lvls, nodes, body as Nat).instL(ls)
     ensures inst_lvl_val_go(k + 1, names, lvls, nodes, meta, id, ls)
-        == denote_val_go(k + 1, names, lvls, nodes, id).inst_l(ls)
+        == denote_val_go(k + 1, names, lvls, nodes, id).instL(ls)
 {
     denote_val_go_lam(k, names, lvls, nodes, id, nm, ty, body, bi);
     inst_lvl_val_go_lam(k, names, lvls, nodes, meta, id, ls, nm, ty, body, bi);
     vexpr_lam_congr(
         inst_lvl_val_go(k, names, lvls, nodes, meta, ty as Nat, ls),
-        denote_val_go(k, names, lvls, nodes, ty as Nat).inst_l(ls),
+        denote_val_go(k, names, lvls, nodes, ty as Nat).instL(ls),
         inst_lvl_val_go(k, names, lvls, nodes, meta, body as Nat, ls),
-        denote_val_go(k, names, lvls, nodes, body as Nat).inst_l(ls),
+        denote_val_go(k, names, lvls, nodes, body as Nat).instL(ls),
     );
-    assert(VExpr::Lam(
+    assert(VExpr::lam(
         denote_val_go(k, names, lvls, nodes, ty as Nat),
         denote_val_go(k, names, lvls, nodes, body as Nat),
-    ).inst_l(ls)
-        == VExpr::Lam(
-            denote_val_go(k, names, lvls, nodes, ty as Nat).inst_l(ls),
-            denote_val_go(k, names, lvls, nodes, body as Nat).inst_l(ls),
-        )) by { by crush([VExpr::inst_l]) };
+    ).instL(ls)
+        == VExpr::lam(
+            denote_val_go(k, names, lvls, nodes, ty as Nat).instL(ls),
+            denote_val_go(k, names, lvls, nodes, body as Nat).instL(ls),
+        )) by { by crush([VExpr::instL]) };
     vexpr_inst_l_eq(
         denote_val_go(k + 1, names, lvls, nodes, id),
-        VExpr::Lam(denote_val_go(k, names, lvls, nodes, ty as Nat), denote_val_go(k, names, lvls, nodes, body as Nat)),
+        VExpr::lam(denote_val_go(k, names, lvls, nodes, ty as Nat), denote_val_go(k, names, lvls, nodes, body as Nat)),
         ls,
     );
     by crush
@@ -9178,31 +9199,31 @@ pub law inst_lvl_step_forall(
         && meta.index_at(id).has_lvl_param
         && nodes.index_at(id) == ExprNode::ForallE(nm, ty, body, bi)
         && inst_lvl_val_go(k, names, lvls, nodes, meta, ty as Nat, ls)
-            == denote_val_go(k, names, lvls, nodes, ty as Nat).inst_l(ls)
+            == denote_val_go(k, names, lvls, nodes, ty as Nat).instL(ls)
         && inst_lvl_val_go(k, names, lvls, nodes, meta, body as Nat, ls)
-            == denote_val_go(k, names, lvls, nodes, body as Nat).inst_l(ls)
+            == denote_val_go(k, names, lvls, nodes, body as Nat).instL(ls)
     ensures inst_lvl_val_go(k + 1, names, lvls, nodes, meta, id, ls)
-        == denote_val_go(k + 1, names, lvls, nodes, id).inst_l(ls)
+        == denote_val_go(k + 1, names, lvls, nodes, id).instL(ls)
 {
     denote_val_go_forall(k, names, lvls, nodes, id, nm, ty, body, bi);
     inst_lvl_val_go_forall(k, names, lvls, nodes, meta, id, ls, nm, ty, body, bi);
     vexpr_forall_congr(
         inst_lvl_val_go(k, names, lvls, nodes, meta, ty as Nat, ls),
-        denote_val_go(k, names, lvls, nodes, ty as Nat).inst_l(ls),
+        denote_val_go(k, names, lvls, nodes, ty as Nat).instL(ls),
         inst_lvl_val_go(k, names, lvls, nodes, meta, body as Nat, ls),
-        denote_val_go(k, names, lvls, nodes, body as Nat).inst_l(ls),
+        denote_val_go(k, names, lvls, nodes, body as Nat).instL(ls),
     );
-    assert(VExpr::ForallE(
+    assert(VExpr::forallE(
         denote_val_go(k, names, lvls, nodes, ty as Nat),
         denote_val_go(k, names, lvls, nodes, body as Nat),
-    ).inst_l(ls)
-        == VExpr::ForallE(
-            denote_val_go(k, names, lvls, nodes, ty as Nat).inst_l(ls),
-            denote_val_go(k, names, lvls, nodes, body as Nat).inst_l(ls),
-        )) by { by crush([VExpr::inst_l]) };
+    ).instL(ls)
+        == VExpr::forallE(
+            denote_val_go(k, names, lvls, nodes, ty as Nat).instL(ls),
+            denote_val_go(k, names, lvls, nodes, body as Nat).instL(ls),
+        )) by { by crush([VExpr::instL]) };
     vexpr_inst_l_eq(
         denote_val_go(k + 1, names, lvls, nodes, id),
-        VExpr::ForallE(
+        VExpr::forallE(
             denote_val_go(k, names, lvls, nodes, ty as Nat),
             denote_val_go(k, names, lvls, nodes, body as Nat),
         ),
@@ -9229,19 +9250,19 @@ pub law inst_lvl_step_let(
         && meta.index_at(id).has_lvl_param
         && nodes.index_at(id) == ExprNode::LetE(nm, ty, val, body, nd)
         && inst_lvl_val_go(k, names, lvls, nodes, meta, val as Nat, ls)
-            == denote_val_go(k, names, lvls, nodes, val as Nat).inst_l(ls)
+            == denote_val_go(k, names, lvls, nodes, val as Nat).instL(ls)
         && inst_lvl_val_go(k, names, lvls, nodes, meta, body as Nat, ls)
-            == denote_val_go(k, names, lvls, nodes, body as Nat).inst_l(ls)
+            == denote_val_go(k, names, lvls, nodes, body as Nat).instL(ls)
     ensures inst_lvl_val_go(k + 1, names, lvls, nodes, meta, id, ls)
-        == denote_val_go(k + 1, names, lvls, nodes, id).inst_l(ls)
+        == denote_val_go(k + 1, names, lvls, nodes, id).instL(ls)
 {
     denote_val_go_let(k, names, lvls, nodes, id, nm, ty, val, body, nd);
     inst_lvl_val_go_let(k, names, lvls, nodes, meta, id, ls, nm, ty, val, body, nd);
     vexpr_inst_congr(
         inst_lvl_val_go(k, names, lvls, nodes, meta, body as Nat, ls),
-        denote_val_go(k, names, lvls, nodes, body as Nat).inst_l(ls),
+        denote_val_go(k, names, lvls, nodes, body as Nat).instL(ls),
         inst_lvl_val_go(k, names, lvls, nodes, meta, val as Nat, ls),
-        denote_val_go(k, names, lvls, nodes, val as Nat).inst_l(ls),
+        denote_val_go(k, names, lvls, nodes, val as Nat).instL(ls),
     );
     inst_l_commutes_inst(
         denote_val_go(k, names, lvls, nodes, body as Nat),
@@ -9270,9 +9291,9 @@ pub law inst_lvl_step_mdata(
         && meta.index_at(id).has_lvl_param
         && nodes.index_at(id) == ExprNode::MData(inner)
         && inst_lvl_val_go(k, names, lvls, nodes, meta, inner as Nat, ls)
-            == denote_val_go(k, names, lvls, nodes, inner as Nat).inst_l(ls)
+            == denote_val_go(k, names, lvls, nodes, inner as Nat).instL(ls)
     ensures inst_lvl_val_go(k + 1, names, lvls, nodes, meta, id, ls)
-        == denote_val_go(k + 1, names, lvls, nodes, id).inst_l(ls)
+        == denote_val_go(k + 1, names, lvls, nodes, id).instL(ls)
 {
     denote_val_go_mdata(k, names, lvls, nodes, id, inner);
     inst_lvl_val_go_mdata(k, names, lvls, nodes, meta, id, ls, inner);
@@ -9284,7 +9305,7 @@ pub law inst_lvl_step_mdata(
     by crush
 }
 
-/// Fuel-indexed soundness of `inst_lvl_val_go` against `VExpr::inst_l(ls)`.
+/// Fuel-indexed soundness of `inst_lvl_val_go` against `VExpr::instL(ls)`.
 pub law inst_lvl_step_fast(
     k: Nat,
     names: Seq<NameNode>,
@@ -9296,9 +9317,9 @@ pub law inst_lvl_step_fast(
 )
     requires id < nodes.len()
         && !meta.index_at(id).has_lvl_param
-        && denote_val_go(k + 1, names, lvls, nodes, id).level_wf(0)
+        && denote_val_go(k + 1, names, lvls, nodes, id).LevelWF(0)
     ensures inst_lvl_val_go(k + 1, names, lvls, nodes, meta, id, ls)
-        == denote_val_go(k + 1, names, lvls, nodes, id).inst_l(ls)
+        == denote_val_go(k + 1, names, lvls, nodes, id).instL(ls)
 {
     inst_lvl_val_go_fast(k, names, lvls, nodes, meta, id, ls);
     expr_wf_zero_inst_l_noop(denote_val_go(k + 1, names, lvls, nodes, id), ls);
@@ -9319,12 +9340,12 @@ pub law inst_lvl_step_bvar(
         && meta.index_at(id).has_lvl_param
         && nodes.index_at(id) == ExprNode::BVar(i)
     ensures inst_lvl_val_go(k + 1, names, lvls, nodes, meta, id, ls)
-        == denote_val_go(k + 1, names, lvls, nodes, id).inst_l(ls)
+        == denote_val_go(k + 1, names, lvls, nodes, id).instL(ls)
 {
     denote_val_go_bvar(k, names, lvls, nodes, id, i);
     inst_lvl_val_go_bvar(k, names, lvls, nodes, meta, id, ls, i);
-    assert(VExpr::BVar(i as Nat).inst_l(ls) == VExpr::BVar(i as Nat)) by { by crush([VExpr::inst_l]) };
-    vexpr_inst_l_eq(denote_val_go(k + 1, names, lvls, nodes, id), VExpr::BVar(i as Nat), ls);
+    assert(VExpr::bvar(i as Nat).instL(ls) == VExpr::bvar(i as Nat)) by { by crush([VExpr::instL]) };
+    vexpr_inst_l_eq(denote_val_go(k + 1, names, lvls, nodes, id), VExpr::bvar(i as Nat), ls);
     by crush
 }
 
@@ -9342,15 +9363,15 @@ pub law inst_lvl_step_sort(
         && meta.index_at(id).has_lvl_param
         && nodes.index_at(id) == ExprNode::Sort(l)
     ensures inst_lvl_val_go(k + 1, names, lvls, nodes, meta, id, ls)
-        == denote_val_go(k + 1, names, lvls, nodes, id).inst_l(ls)
+        == denote_val_go(k + 1, names, lvls, nodes, id).instL(ls)
 {
     denote_val_go_sort(k, names, lvls, nodes, id, l);
     inst_lvl_val_go_sort(k, names, lvls, nodes, meta, id, ls, l);
-    assert(VExpr::Sort(denote_level(lvls, l as Nat)).inst_l(ls)
-        == VExpr::Sort(denote_level(lvls, l as Nat).inst(ls))) by { by crush([VExpr::inst_l]) };
+    assert(VExpr::sort(denote_level(lvls, l as Nat)).instL(ls)
+        == VExpr::sort(denote_level(lvls, l as Nat).inst(ls))) by { by crush([VExpr::instL]) };
     vexpr_inst_l_eq(
         denote_val_go(k + 1, names, lvls, nodes, id),
-        VExpr::Sort(denote_level(lvls, l as Nat)),
+        VExpr::sort(denote_level(lvls, l as Nat)),
         ls,
     );
     by crush
@@ -9371,16 +9392,16 @@ pub law inst_lvl_step_const(
         && meta.index_at(id).has_lvl_param
         && nodes.index_at(id) == ExprNode::Const(nid, us)
     ensures inst_lvl_val_go(k + 1, names, lvls, nodes, meta, id, ls)
-        == denote_val_go(k + 1, names, lvls, nodes, id).inst_l(ls)
+        == denote_val_go(k + 1, names, lvls, nodes, id).instL(ls)
 {
     denote_val_go_const(k, names, lvls, nodes, id, nid, us);
     inst_lvl_val_go_const(k, names, lvls, nodes, meta, id, ls, nid, us);
-    assert(VExpr::Const(denote_name(names, nid as Nat), denote_levels(lvls, us.view())).inst_l(ls)
-        == VExpr::Const(denote_name(names, nid as Nat), levels_inst(denote_levels(lvls, us.view()), ls)))
-        by { by crush([VExpr::inst_l]) };
+    assert(VExpr::r#const(denote_name(names, nid as Nat), denote_levels(lvls, us.view())).instL(ls)
+        == VExpr::r#const(denote_name(names, nid as Nat), levels_inst(denote_levels(lvls, us.view()), ls)))
+        by { by crush([VExpr::instL]) };
     vexpr_inst_l_eq(
         denote_val_go(k + 1, names, lvls, nodes, id),
-        VExpr::Const(denote_name(names, nid as Nat), denote_levels(lvls, us.view())),
+        VExpr::r#const(denote_name(names, nid as Nat), denote_levels(lvls, us.view())),
         ls,
     );
     by crush
@@ -9400,7 +9421,7 @@ pub law inst_lvl_step_lit_nat(
         && meta.index_at(id).has_lvl_param
         && nodes.index_at(id) == ExprNode::LitNat(bn)
     ensures inst_lvl_val_go(k + 1, names, lvls, nodes, meta, id, ls)
-        == denote_val_go(k + 1, names, lvls, nodes, id).inst_l(ls)
+        == denote_val_go(k + 1, names, lvls, nodes, id).instL(ls)
 {
     denote_val_go_lit_nat(k, names, lvls, nodes, id, bn);
     inst_lvl_val_go_lit_nat(k, names, lvls, nodes, meta, id, ls, bn);
@@ -9428,7 +9449,7 @@ pub law inst_lvl_val_go_sound(
         && id < nodes.len()
         && has_denote_go(fuel, nodes, id) == 1
     ensures inst_lvl_val_go(fuel, names, lvls, nodes, meta, id, ls)
-        == denote_val_go(fuel, names, lvls, nodes, id).inst_l(ls)
+        == denote_val_go(fuel, names, lvls, nodes, id).instL(ls)
     decreases fuel
 {
     if fuel == 0 {
@@ -9528,7 +9549,7 @@ pub law inst_level_params_spec_some(
         == Option::Some(inst_lvl_val_go(id + 1, names, lvls, nodes, meta, id, ls))
     by crush([inst_level_params_spec]);
 
-/// Arena-level soundness of `ExprArena::inst_level_params` against `VExpr::inst_l`.
+/// Arena-level soundness of `ExprArena::inst_level_params` against `VExpr::instL`.
 pub law inst_level_params_sound(
     names: NameArena,
     lvls: LevelArena,
@@ -9548,7 +9569,7 @@ pub law inst_level_params_sound(
             id,
             ls,
         )
-        == Option::Some(e.inst_l(ls))
+        == Option::Some(e.instL(ls))
 {
     expr_arena_wf_dag(names, lvls, arena);
     expr_dag_wf_parts(lvls.nodes.view(), lvls.has_param.view(), arena.nodes.view(), arena.meta.view());
@@ -9575,7 +9596,7 @@ pub law inst_level_params_sound(
     by crush
 }
 
-/// Real UTF-8 `denote_name_str_bytes` distinguishes `Quot.sound` from `Classical.choice`:
+/// `denote_name` distinguishes `Quot.sound` from `Classical.choice`:
 /// `[Anon, Str(0, "Quot"), Str(1, "sound")]` denotes to `quot_sound_name()`, differs from
 /// `[Anon, Str(0, "Classical"), Str(1, "choice")]`, and `Classical.choice` is rejected by `AllowedAxiomName`.
 pub law denote_name_distinguishes_quot_sound_from_choice()
@@ -9621,7 +9642,6 @@ pub law denote_name_distinguishes_quot_sound_from_choice()
             ),
         )
     by crush([
-        denote_name, denote_name_go, denote_name_str_bytes,
+        denote_name, denote_name_go,
         AllowedAxiomName, propext_name, quot_sound_name,
-        bytes_propext, bytes_quot, bytes_sound,
     ]);

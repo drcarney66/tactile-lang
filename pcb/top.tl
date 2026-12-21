@@ -1208,8 +1208,8 @@ pub law extract_safe_obligation(
 // ---- Normative L0 `tcb::spec::top` Projection & Equivalence Bridges ---------------------------------
 
 /// Projects `pcb::top::Slide` onto normative L0 `tcb::spec::top::Slide`.
-pub open(pub) ghost fn to_tcb_slide(s: Slide) -> TcbSlide {
-    TcbSlide(s.byte_offset)
+pub open(pub) ghost fn to_tcb_slide(s: Slide, img: &Image) -> TcbSlide {
+    TcbSlide(s.byte_offset(img))
 }
 
 /// Projects `pcb::top::ExeOutcome` onto normative L0 `tcb::spec::top::ExeOutcome`.

@@ -2280,7 +2280,9 @@ inductive A64Insn : Type where
 /-- 32-bit A64 machine-word decoder (GMP-accelerated bit masks, `tcb/spec/isa/a64/decode.tl`).
     Decodes exact ARM64 encodings for `nop`, `ret`, `svc`, `brk #imm16`, `b`, `bl`, `blr`,
     `b.cond`, `add`/`adds`/`sub`/`subs` (imm & reg, incl. shifted `#imm12, lsl #12`),
-    unsigned-offset `ldr`/`str` (`str xzr, [sp]`), `movz`, and bit/ALU register ops. -/
+    unsigned-offset `ldr`/`str` (`str xzr, [sp]`), `movz`, and bit/ALU register ops.
+    Fail closed: a word whose fields `A64Insn` or `a64StepInsn` do not model, and any
+    unallocated or CONSTRAINED UNPREDICTABLE encoding in these groups, decodes to `none`. -/
 def a64DecodeWord (word : Nat) : Option A64Insn :=
   if Nat.beq (Nat.land word 0x1fe0fc00) 0x0b000000 then
     let w     := match Nat.beq (Nat.land (Nat.shiftRight word 31) 1) 1 with | true => W.W64 | false => W.W32
@@ -2352,7 +2354,9 @@ def a64DecodeWord (word : Nat) : Option A64Insn :=
     let hw  := Nat.land (Nat.shiftRight word 21) 3
     let imm := Nat.land (Nat.shiftRight word 5) 0xffff
     let rd  := Nat.land word 0x1f
-    if Nat.beq opc 2 then some (.Movz w rd imm (Nat.mul hw 16))
+    -- `sf = 0` with `hw >= 2` is unallocated.
+    if Nat.beq (Nat.land word 0x80400000) 0x00400000 then none
+    else if Nat.beq opc 2 then some (.Movz w rd imm (Nat.mul hw 16))
     else if Nat.beq opc 3 then some (.Movk w rd imm (Nat.mul hw 16))
     else none
   else if Nat.beq word 0xd65f03c0 then some .Ret
@@ -2368,10 +2372,13 @@ def a64DecodeWord (word : Nat) : Option A64Insn :=
     let code := Nat.land (Nat.shiftRight word 10) 0x3f
     let rn   := Nat.land (Nat.shiftRight word 5) 0x1f
     let rd   := Nat.land word 0x1f
-    some (.ExtWord w code rd rn 0)
+    -- Only `rbit` (0) and `clz` (4) are modelled; `rev`/`rev16`/`cls` share this group.
+    if Nat.beq code 0 || Nat.beq code 4 then some (.ExtWord w code rd rn 0)
+    else none
   else if Nat.beq (Nat.land word 0x1f200000) 0x0b000000 then
     let shift := Nat.land (Nat.shiftRight word 22) 3
-    if Nat.blt shift 3 then
+    -- `sf = 0` with `imm6 >= 32` is unallocated, as is `shift = 3`.
+    if Nat.blt shift 3 && !(Nat.beq (Nat.land word 0x80008000) 0x00008000) then
       let w     := match Nat.beq (Nat.land (Nat.shiftRight word 31) 1) 1 with | true => W.W64 | false => W.W32
       let isSub := Nat.beq (Nat.land (Nat.shiftRight word 30) 1) 1
       let setF  := Nat.beq (Nat.land (Nat.shiftRight word 29) 1) 1
@@ -2390,7 +2397,9 @@ def a64DecodeWord (word : Nat) : Option A64Insn :=
     match isNz with
     | true  => some (.Cbnz w rt relWords)
     | false => some (.Cbz w rt relWords)
-  else if Nat.beq (Nat.land word 0x3f200c00) 0x38200800 then
+  -- Register offset: only `option = 0b011` (`lsl`, 64-bit index) is modelled;
+  -- `uxtw`/`sxtw`/`sxtx` extend the index differently.
+  else if Nat.beq (Nat.land word 0x3f20ec00) 0x38206800 then
     let sz     := Nat.land (Nat.shiftRight word 30) 3
     let opc    := Nat.land (Nat.shiftRight word 22) 3
     let rm     := Nat.land (Nat.shiftRight word 16) 0x1f
@@ -2445,7 +2454,10 @@ def a64DecodeWord (word : Nat) : Option A64Insn :=
       else if Nat.beq modeBits 3 then some 1
       else if Nat.beq modeBits 1 then some 2
       else none
-    match wOpt, modeOpt with
+    -- CONSTRAINED UNPREDICTABLE: `ldp` with `rt1 = rt2`, or writeback over a transferred register.
+    if (isLoad && Nat.beq rt1 rt2) ||
+       (!(Nat.beq modeBits 2) && !(Nat.beq rn 31) && (Nat.beq rn rt1 || Nat.beq rn rt2)) then none
+    else match wOpt, modeOpt with
     | some w, some mode =>
       match isLoad with
       | false => some (.Stp w rt1 rt2 rn imm7 mode)
@@ -2477,7 +2489,10 @@ def a64DecodeWord (word : Nat) : Option A64Insn :=
     let imms := Nat.land (Nat.shiftRight word 10) 0x3f
     let rn   := Nat.land (Nat.shiftRight word 5) 0x1f
     let rd   := Nat.land word 0x1f
-    some (.Ubfm w rd rn immr imms)
+    -- `N` must equal `sf`; with `sf = 0` also `immr < 32` and `imms < 32`.
+    if Nat.beq (Nat.land word 0x80400000) 0x80400000 || Nat.beq (Nat.land word 0x80608000) 0 then
+      some (.Ubfm w rd rn immr imms)
+    else none
   else
     none
 

@@ -1,0 +1,19 @@
+[package]
+name = "h1_dep_spec_invariant"
+version = "0.1.0"
+kind = "bin"
+entry = "main.tl"
+
+[dependencies]
+speclib = { path = "speclib" }
+door = { path = "../../../door" }
+ir = { path = "../../../ir" }
+lang = { path = "../../../lang" }
+std = { path = "../../../std" }
+tactics = { path = "../../../tactics" }
+tactics_api = { path = "../../../tactics_api" }
+term = { path = "../../../term" }
+
+[proof]
+tactics = ["tactics"]
+default = "tactics::crush"

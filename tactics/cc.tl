@@ -1335,16 +1335,16 @@ pub fn solve_cc_dag(
         let node_id = u32::narrow(ni);
         match prob.nodes.get(ni).copied() {
             Option::Some(CcNode::App1(_, x)) if x < node_id => {
-                use_list.update(x as usize, |u| {
+                use_list.update(x as usize, |u: &mut Vec<u32>| {
                     u.push(node_id);
                 });
             }
             Option::Some(CcNode::App2(_, x, y)) if x < node_id && y < node_id => {
-                use_list.update(x as usize, |u| {
+                use_list.update(x as usize, |u: &mut Vec<u32>| {
                     u.push(node_id);
                 });
                 if y != x {
-                    use_list.update(y as usize, |u| {
+                    use_list.update(y as usize, |u: &mut Vec<u32>| {
                         u.push(node_id);
                     });
                 }
@@ -1352,16 +1352,16 @@ pub fn solve_cc_dag(
             Option::Some(CcNode::App3(_, x, y, z))
                 if x < node_id && y < node_id && z < node_id =>
             {
-                use_list.update(x as usize, |u| {
+                use_list.update(x as usize, |u: &mut Vec<u32>| {
                     u.push(node_id);
                 });
                 if y != x {
-                    use_list.update(y as usize, |u| {
+                    use_list.update(y as usize, |u: &mut Vec<u32>| {
                         u.push(node_id);
                     });
                 }
                 if z != x && z != y {
-                    use_list.update(z as usize, |u| {
+                    use_list.update(z as usize, |u: &mut Vec<u32>| {
                         u.push(node_id);
                     });
                 }
@@ -1452,13 +1452,13 @@ pub fn solve_cc_dag(
             *slot = large;
         });
         let add_sz = uf_size[small as usize];
-        uf_size.update(large as usize, |slot| {
+        uf_size.update(large as usize, |slot: &mut u32| {
             *slot = slot.saturating_add(add_sz);
         });
 
         // Re-index every application node in `use_list[small]` under its updated signature.
         let mut moved_uses: Vec<u32> = Vec::new();
-        use_list.update(small as usize, |u| {
+        use_list.update(small as usize, |u: &mut Vec<u32>| {
             let mut ui: usize = 0usize;
             while ui < u.len()
                 invariant ui <= u.len()
@@ -1498,7 +1498,7 @@ pub fn solve_cc_dag(
                     }
                 }
             }
-            use_list.update(large as usize, |u| {
+            use_list.update(large as usize, |u: &mut Vec<u32>| {
                 u.push(app_node);
             });
             mi += 1usize;

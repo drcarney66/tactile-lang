@@ -1,0 +1,12 @@
+array_block not-v1: a block parameter type outside shape v1
+bump not-v1: the signature does not use the register ABI
+converts not-v1: a block edge converts a value
+leaf_frame v1
+probed_frame not-v1: the stack frame is larger than 4096 bytes
+row_param not-v1: a parameter or result type outside shape v1
+seven not-v1: the signature does not use the register ABI
+six v1
+switched not-v1: a switch
+touched_frame not-v1: the prologue touches the stack (a caller with a frame over 1024 bytes)
+wide_block not-v1: a block takes more than 9 words
+writes_back not-v1: a runtime check without a Core0 site

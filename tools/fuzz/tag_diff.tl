@@ -1135,7 +1135,7 @@ pub fn audit_full_op_table_matrix(
                             op_index: 0usize,
                             source_spelling: sp,
                             expected_tag: tag,
-                            operand_ty: src_ty,
+                            operand_ty: operand_ty_at(si),
                             expected_prim_key: pk,
                             expected_safety: safety,
                             expect_trap_site: expect_trap,

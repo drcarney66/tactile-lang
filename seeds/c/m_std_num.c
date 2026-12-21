@@ -29,24 +29,28 @@ static void tl_memcpy(void *d, const void *s, tl_usize n){if(n>0UL)memcpy(d,s,n)
 static u8 *tl_ptr_add(u8 *p, u64 b){return (u8 *)((tl_usize)p+(tl_usize)b);}
 static void tl_st_u32(u8 *p, u32 v){memcpy(p,&v,4);}
 static void tl_st_u64(u8 *p, u64 v){memcpy(p,&v,8);}
-static u32 tl_add_u32(u32 a,u32 b){return a+b;}
-static u32 tl_sub_u32(u32 a,u32 b){return a-b;}
-static u64 tl_add_u64(u64 a,u64 b){return a+b;}
-static u64 tl_sub_u64(u64 a,u64 b){return a-b;}
-static u64 tl_mul_u64(u64 a,u64 b){return a*b;}
+static u32 tl_add_u32(u32 a,u32 b){u32 r=a+b;if(r<a){tl_a64_trap(5UL);}return r;}
+static u32 tl_sub_u32(u32 a,u32 b){if(a<b){tl_a64_trap(5UL);}return a-b;}
+static u64 tl_add_u64(u64 a,u64 b){u64 r=a+b;if(r<a){tl_a64_trap(5UL);}return r;}
+static u64 tl_sub_u64(u64 a,u64 b){if(a<b){tl_a64_trap(5UL);}return a-b;}
+static u64 tl_mul_u64(u64 a,u64 b){if(((a|b)>>32)!=0UL&&a!=0UL&&b>18446744073709551615UL/a){tl_a64_trap(5UL);}return a*b;}
 static u64 tl_div_u64(u64 a,u64 b){if(b==0UL){tl_a64_trap(4UL);return 0UL;}return a/b;}
-static u64 tl_shl_u64(u64 a,u32 s){return a<<(s&63u);}
+static u64 tl_shl_u64(u64 a,u64 s){if(s>=64UL){tl_a64_trap(5UL);}return a<<(s&63UL);}
 void tl_std_num__checked_add__94ff9399(u8 *__ret, u64 p0, u64 p1);
 void tl_std_num__checked_mul__6953b92a(u8 *__ret, u64 p0, u64 p1);
 u32 tl_std_num__leading_zeros__b059881a(u64 p0);
 u64 tl_std_num__next_power_of_two__2b7a7b6a(u64 p0);
 u64 tl_std_num__next_power_of_two__b8114897(u64 p0);
+u32 tl_std_num__saturating_add__94d42112(u32 p0, u32 p1);
+u64 tl_std_num__saturating_mul__81b0e1f9(u64 p0, u64 p1);
 u64 tl_std_num__saturating_sub__179f413d(u64 p0, u64 p1);
 
 /* <u64>::checked_add */
 void tl_std_num__checked_add__94ff9399(u8 *__ret, u64 p0, u64 p1){
+ u64 v4=0;
  u64 v2[2];
- if((((u8)((p0)<=(tl_sub_u64(18446744073709551615UL,p1))?1u:0u)))==0u) goto L0;
+ v4=tl_sub_u64(18446744073709551615UL,p1);
+ if((((u8)((p0)<=(v4)?1u:0u)))==0u) goto L0;
  memset((u8*)v2,0,16u);
  tl_st_u32((u8*)v2,1u);
  tl_st_u64(tl_ptr_add((u8*)v2,8UL),tl_add_u64(p0,p1));
@@ -84,12 +88,15 @@ L1:;
 }
 /* <u64>::leading_zeros */
 u32 tl_std_num__leading_zeros__b059881a(u64 p0){
- u32 v1=0,v2=0;
+ u32 v1=0,v2=0,v7=0;
+ u64 v8=0;
  v1=64u;
  v2=0u;
 L0:;
  if((((u8)((v1)>(0u)?1u:0u)))==0u) goto L1;
- if((((u8)((p0)<(tl_shl_u64(1UL,(u32)(tl_sub_u32(v1,1u))))?1u:0u)))==0u) goto L1;
+ v7=tl_sub_u32(v1,1u);
+ v8=tl_shl_u64(1UL,(u64)(v7));
+ if((((u8)((p0)<(v8)?1u:0u)))==0u) goto L1;
  v2=tl_add_u32(v2,1u);
  v1=tl_sub_u32(v1,1u);
  goto L0;
@@ -104,16 +111,49 @@ u64 tl_std_num__next_power_of_two__2b7a7b6a(u64 p0){
 }
 /* <u64>::next_power_of_two */
 u64 tl_std_num__next_power_of_two__b8114897(u64 p0){
- u32 v8=0;
- u64 v1=0;
+ u32 v4=0,v9=0;
+ u64 v1=0,v8=0;
  if((((u8)((p0)<=(1UL)?1u:0u)))==0u) goto L0;
  v1=1UL;
  goto L1;
 L0:;
- v8=tl_std_num__leading_zeros__b059881a(tl_sub_u64(p0,1UL));
- v1=tl_shl_u64(1UL,(u32)(tl_sub_u32(64u,v8)));
+ v8=tl_sub_u64(p0,1UL);
+ v9=tl_std_num__leading_zeros__b059881a(v8);
+ v4=tl_sub_u32(64u,v9);
+ v1=tl_shl_u64(1UL,(u64)(v4));
 L1:;
  return v1;
+}
+/* <u32>::saturating_add */
+u32 tl_std_num__saturating_add__94d42112(u32 p0, u32 p1){
+ u32 v2=0,v4=0;
+ v4=tl_sub_u32(4294967295u,p1);
+ if((((u8)((p0)<=(v4)?1u:0u)))==0u) goto L0;
+ v2=tl_add_u32(p0,p1);
+ goto L1;
+L0:;
+ v2=4294967295u;
+L1:;
+ return v2;
+}
+/* <u64>::saturating_mul */
+u64 tl_std_num__saturating_mul__81b0e1f9(u64 p0, u64 p1){
+ u8 v3=0;
+ u64 v2=0,v7=0;
+ if((((u8)((p1)==(0UL)?1u:0u)))!=0u) goto L2;
+ v7=tl_div_u64(18446744073709551615UL,p1);
+ v3=((u8)((p0)<=(v7)?1u:0u));
+ goto L3;
+L2:;
+ v3=(u8)1u;
+L3:;
+ if((v3)==0u) goto L0;
+ v2=tl_mul_u64(p0,p1);
+ goto L1;
+L0:;
+ v2=18446744073709551615UL;
+L1:;
+ return v2;
 }
 /* <u64>::saturating_sub */
 u64 tl_std_num__saturating_sub__179f413d(u64 p0, u64 p1){

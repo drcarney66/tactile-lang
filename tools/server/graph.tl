@@ -943,7 +943,7 @@ impl ServerGraph {
         ensures true
     {
         let cur_rev = self.driver.current_rev;
-        let updated_info = self.nodes.update(&id, |node: &mut BuildUnitNode| -> (QueryKey, QueryRev) {
+        let updated_info: Option<(QueryKey, QueryRev)> = self.nodes.update(&id, |node: &mut BuildUnitNode| -> (QueryKey, QueryRev) {
             let changed = match node.artifact_key {
                 Option::Some(prev) => !prev.eq(&artifact_key),
                 Option::None => true,

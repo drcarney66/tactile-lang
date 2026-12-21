@@ -480,7 +480,8 @@ fn span_text(src: &str, sp: Span) -> (s: Option<&str>) from src {
     }
 }
 
-/// Returns whether expression `eid` is a `BlockLike` syntax form.
+/// Returns whether expression `eid` is a `BlockLike` syntax form, as the parser's
+/// `at_block_like_start` takes it: a quantifier is not one, so its arm keeps the comma.
 fn expr_is_block_like(arena: &AstArena, eid: ExprId) -> bool {
     let Option::Some(expr) = arena.exprs.get(eid) else {
         return false;
@@ -493,7 +494,6 @@ fn expr_is_block_like(arena: &AstArena, eid: ExprId) -> bool {
         | ExprKind::While { .. }
         | ExprKind::For { .. }
         | ExprKind::Handle { .. }
-        | ExprKind::Quant { .. }
         | ExprKind::Calc { .. }
         | ExprKind::Induction { .. }
         | ExprKind::Labeled { .. } => true,

@@ -44,7 +44,7 @@ verified_inductives = 25
 
 [digests]
 # SHA-256 over the canonical `shasum -a 256 machine/lean/*.lean` table.
-sources_table_sha256 = "3c942fb464bdb4a85a62ff25975c5935bbed1605c8f71f649b69e108fbbb4f1d"
+sources_table_sha256 = "28db404b8f49d10a4e97a5e2f7999b8ac260c6f98c80c2bce41a212f35487ea6"
 # Domain-separated interface digest (`tactile.machine.interface.v1` || `lean:4.35.0` || `pcb:2.0.0:<pcb_domain_sha256>` || sources).
 interface_domain_sha256 = "9c2463aa31ef79db5420f2e10a04f5f6689604c51613450f714841d5ff02f8b7"
 root_module = "machine.lean.MachineA64"
@@ -63,8 +63,8 @@ topological_order = [
 # Exact SHA-256 source hashes of every `machine/lean/*.lean` file.
 [sources]
 "machine/lean/CoreMir.lean" = "fe0619ef2c1244e94555efa4e4c94bff828e8c3ef3bae3d212742b14a3c5f8a6"
-"machine/lean/MachineA64.lean" = "fea7866dd9909457ba3601fea94edeca9e13f64db127ae899fd55976437dc47c"
-"machine/lean/MirA64.lean" = "21644154fae61f668902c73bc50a6c10fc05b5bb9e1418a374901debee18ce7a"
+"machine/lean/MachineA64.lean" = "ac7859f026d64a32fe44c98e8470bc0cc67f1da842330c25534fbad9db5776d7"
+"machine/lean/MirA64.lean" = "89cc8ee3d93e75fb560ce83c2a4221d5b71639bc821ad6bc13568202a7bd8953"
 "machine/lean/Probe.lean" = "1d206a35a37512776deb5a1521d7ae60659653ddb7337688ab31f517d670ca2b"
 "machine/lean/Ra.lean" = "51b18cbc4db214af1b0fd2d0ee1b36f041f5e80ca0c02d275dd937f6a02ce7cf"
 "machine/lean/Rules.lean" = "89e106bf476d061ccb27b86de5223f2f03501f23400b2d005a1faea5bd2891ea"

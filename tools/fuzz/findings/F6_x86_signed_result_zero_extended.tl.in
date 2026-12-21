@@ -1,0 +1,10 @@
+// x86_64: the result of a signed `wrapping_*` method or `cast_signed`, used directly as the operand
+// of a conversion, is zero-extended (-1i8 arrives as 255). Through a `let` it is right.
+use lang::int::{u8, i8, i64};
+fn f(p: i8) -> i64 {
+    i64::narrow(p.wrapping_sub(1i8))
+}
+pub fn main() -> u8 {
+    if f(0i8) != (-1i64) { return 1u8; }
+    0u8
+}

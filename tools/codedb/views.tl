@@ -961,7 +961,7 @@ pub fn render_static_index_html(
 {
     let escaped_title = html_escape(cfg.title.as_str());
     let escaped_crate = html_escape(snap.crate_name.as_str());
-    let hash_hex = snap.crate_source_hash.to_hex_buf();
+    let hash_hex = snap.crate_source_hash.to_hex_string();
     let short_hash = hash_hex.as_str().sub_slice(0usize, 12usize);
 
     let dsm_json_val = render_dsm_json(dsm);

@@ -19,6 +19,7 @@ pub const SIG_KILL: u8 = 9;
 pub const SIG_SEGV: u8 = 11;
 
 /// Which pinned external checker binary is being supervised.
+#[derive(Copy)]
 pub enum CheckerKind { LeanGen, LeanGenRef, TlReplay, Nanoda }
 /// Target host platform for selecting the pinned Nix binary digest (`identity.toml`).
 pub enum HostPlatform { Aarch64Macos, X86_64Linux }

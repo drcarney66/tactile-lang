@@ -20,7 +20,7 @@ use crate::witness::{InstWitness, SimWitness};
 use derive::copy::derive;
 use derive::recorder::Recorder;
 use door::api::Quote;
-use door::types::{DiagSeverity, Diagnostic};
+use door::types::{DiagSeverity, Diagnostic, DoorDiag};
 use lang::bool::bool;
 use lang::cmp::Eq;
 use lang::copy::Copy;
@@ -189,7 +189,7 @@ impl PassErr {
     {
         PassErr::new(
             String::from_str(pass_path),
-            Diagnostic::error(String::from_str(code), String::from_str(message)),
+            DoorDiag::error(String::from_str(code), String::from_str(message)),
         )
     }
 }

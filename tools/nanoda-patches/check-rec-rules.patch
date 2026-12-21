@@ -1,0 +1,31 @@
+Upstream compares each exported recursor rule with the rule it derives by definitional equality,
+without type checking the exported one. Proof irrelevance infers types without checking arguments,
+so an ill typed proof inside a rule compares equal, iota reduction then uses it, and a proof of
+False is accepted. Reproducers: tcb/replay/fixtures/rec_rule_ill_typed_false*.ndjson.
+
+--- a/src/inductive.rs	2026-12-20 18:57:15.384096927 +0000
++++ b/src/inductive.rs	2026-12-20 19:05:17.685549090 +0000
+@@ -136,7 +136,22 @@
+                     tc.assert_nonnested_recursors_def_eq(&st, &recursors);
+                 }
+             })
+-        })
++        });
++        // Iota reduction substitutes the exported recursor rules, and definitional equality assumes
++        // well typed terms (proof irrelevance infers types without checking them). The comparison
++        // above does not type check them, so do it here, against the exported declarations: the
++        // temporary environment above shadows them with the specialized types of nested inductives.
++        let (start, size) = *self.mutual_block_sizes.get(&ind.info.name).unwrap();
++        for index in start..start + size {
++            if let Some((_, Declar::Recursor(r))) = self.declars.get_index(index) {
++                self.with_tc(crate::env::EnvLimit::ByIndex(start + size), |tc| {
++                    tc.declar_info = Some(r.info);
++                    for rule in r.rec_rules.iter() {
++                        tc.infer(rule.val, InferFlag::Check);
++                    }
++                });
++            }
++        }
+     }
+ }
+ 

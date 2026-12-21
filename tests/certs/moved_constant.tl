@@ -42,7 +42,7 @@ use pcb::layout::data::{
     check_val_bytes, data_check, read_word_bytes,
 };
 use pcb::layout::isa::{
-    Image as GhostImage, ObjArch as GhostObjArch, ObjOs as GhostObjOs, SegPerm as GhostSegPerm,
+    ByteMap as GhostByteMap, Image as GhostImage, ObjArch as GhostObjArch, ObjOs as GhostObjOs, SegPerm as GhostSegPerm,
     Segment as GhostSegment, SymId as GhostSymId, Symbol as GhostSymbol,
 };
 use pcb::radix::Radix as GhostRadix;
@@ -236,10 +236,10 @@ pub fn run_moved_constant_probe() -> (exit_code: u8) with World + Alloc {
 
 /// Ghost shifted `.rodata` segment (zeros at `0..8`, `0xdead_beef_cafe_babe` shifted to `8..16`).
 pub open(pub) ghost fn ghost_shifted_rodata_seg() -> GhostSegment {
-    let bytes = GhostRadix::of_seq(Seq::from([
+    let bytes = GhostByteMap::Bytes(GhostRadix::of_seq(Seq::from([
         0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
         0xbeu8, 0xbau8, 0xfeu8, 0xcau8, 0xefu8, 0xbeu8, 0xadu8, 0xdeu8,
-    ]));
+    ])));
     GhostSegment {
         name: GhostName(2u64),
         vaddr: 0x40_2000,
@@ -260,10 +260,10 @@ pub open(pub) ghost fn ghost_moved_const_image() -> GhostImage {
         memsz: 8,
         align: 4096,
         perm: GhostSegPerm::RX,
-        bytes: GhostRadix::of_seq(Seq::from([
+        bytes: GhostByteMap::Bytes(GhostRadix::of_seq(Seq::from([
             0x1fu8, 0x20u8, 0x03u8, 0xd5u8,
             0xc0u8, 0x03u8, 0x5fu8, 0xd6u8,
-        ])),
+        ]))),
     };
     let const_sym = GhostSymbol {
         id: GhostSymId { raw: 1u32 },

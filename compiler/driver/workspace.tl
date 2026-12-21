@@ -19,7 +19,7 @@ use compiler::front::parse::{
     Parser, PathSegKind, UsePath, UseTree, UseTreeKind, VisAst,
 };
 use compiler::front::resolve::{CrateId, DefId};
-use door::types::DiagSeverity;
+use door::types::{DiagSeverity, Diagnostic};
 use ir::pass::Diag;
 use lang::bool::bool;
 use lang::cmp::Eq;
@@ -1133,6 +1133,8 @@ pub struct LoadedFile {
     pub line_count: usize,
     pub lex_errors: usize,
     pub parse_errors: usize,
+    /// The first lex or parse error as `path[:line]: message`; empty when the file is clean.
+    pub first_error: String,
     pub ast: AstFile,
     pub mod_decls: Vec<String>,
 }
@@ -1150,10 +1152,11 @@ impl Drop for LoadedFile {
             line_count: _,
             lex_errors: _,
             parse_errors: _,
+            first_error,
             ast,
             mod_decls,
         } = self;
-        let _ = (path, rel_path, mod_path, mod_path_str, source, ast, mod_decls);
+        let _ = (path, rel_path, mod_path, mod_path_str, source, ast, mod_decls, first_error);
     }
 }
 
@@ -1427,6 +1430,11 @@ fn discover_tl_files_rec(
             } else {
                 path_join(rel_prefix, name)
             };
+            // A nested package's files are that package's, not this crate's.
+            let nested = path_join(path_join(root_dir, next_rel.as_str()).as_str(), "tl.toml");
+            if fs_exists(nested.as_str()) {
+                continue;
+            }
             discover_tl_files_rec(root_dir, next_rel.as_str(), out)?;
         } else if has_tl_ext(name) {
             if name == "mod.tl" {
@@ -1451,6 +1459,51 @@ fn discover_tl_files_rec(
     Result::Ok(())
 }
 
+/// Records `d` in `first` unless an earlier error is already there.
+pub fn note_syntax_error(first: &mut String, path: &str, src: &[u8], d: &Diagnostic) with Alloc {
+    if !first.is_empty() {
+        return;
+    }
+    first.push_str(path);
+    if let Option::Some(sp) = &d.span {
+        let mut line = sp.line as usize;
+        if line == 0usize {
+            // A parser span: `col` holds the 1-based byte offset.
+            line = 1usize;
+            let offset = if sp.col > 0u32 { (sp.col - 1u32) as usize } else { 0usize };
+            for i in 0usize..src.len() {
+                if i < offset && src[i] == b'\n' && line < src.len() {
+                    line += 1usize;
+                }
+            }
+        }
+        first.push(':');
+        push_usize_dec(first, line);
+    }
+    first.push_str(": ");
+    first.push_str(d.message.as_str());
+}
+
+/// The refusal for a workspace holding a file that did not lex or parse. Code generation must
+/// stop on it: error recovery leaves out source that would otherwise vanish from the program.
+pub fn workspace_syntax_error(ws: &LoadedWorkspace) -> Option<String> with Alloc {
+    for ci in 0usize..ws.crates.len() {
+        for fi in 0usize..ws.crates[ci].files.len() {
+            let f = &ws.crates[ci].files[fi];
+            if f.lex_errors > 0usize || f.parse_errors > 0usize {
+                let mut msg = String::from_str("syntax error: ");
+                if f.first_error.is_empty() {
+                    msg.push_str(f.path.as_str());
+                } else {
+                    msg.push_str(f.first_error.as_str());
+                }
+                return Option::Some(msg);
+            }
+        }
+    }
+    Option::None
+}
+
 /// Lexes and parses one `.tl` file into `arena`, returning a `LoadedFile`.
 fn load_and_parse_one_file(
     file_id: FileId,
@@ -1470,6 +1523,7 @@ fn load_and_parse_one_file(
     let src_bytes = source.as_bytes();
     let src_digest = blake3_hash(src_bytes);
 
+    let mut first_error = String::new();
     let mut lex_errors: usize = 0usize;
     let lex_res: Result<LexOutput, LexErr> = handle {
         let out = handle {
@@ -1477,6 +1531,7 @@ fn load_and_parse_one_file(
         } with {
             Diag::report(d) => {
                 if d.severity == DiagSeverity::Error {
+                    note_syntax_error(&mut first_error, abs_path, src_bytes, &d);
                     lex_errors += 1usize;
                 }
                 resume
@@ -1493,10 +1548,11 @@ fn load_and_parse_one_file(
             let pr: Result<AstFile, ParseErr> = handle {
                 let out = handle {
                     let mut parser = Parser::new(lex_out);
-                    parser.parse_source_file(arena)
+                    parser.parse_source_file(arena, src_bytes)
                 } with {
                     Diag::report(d) => {
                         if d.severity == DiagSeverity::Error {
+                            note_syntax_error(&mut first_error, abs_path, src_bytes, &d);
                             parse_errors += 1usize;
                         }
                         resume
@@ -1561,6 +1617,7 @@ fn load_and_parse_one_file(
         line_count,
         lex_errors,
         parse_errors,
+        first_error,
         ast,
         mod_decls,
     })
@@ -2008,6 +2065,8 @@ struct CratePlanNode {
     pub dep_names: Vec<String>,
     pub dep_dirs: Vec<String>,
     pub is_root: bool,
+    /// The crate is this file alone: `root_dir` is not searched.
+    only_file: Option<String>,
 }
 
 impl Drop for CratePlanNode {
@@ -2021,8 +2080,9 @@ impl Drop for CratePlanNode {
             dep_names,
             dep_dirs,
             is_root: _,
+            only_file,
         } = self;
-        let _ = (root_dir, canonical_name, aliases, manifest, dep_names, dep_dirs);
+        let _ = (root_dir, canonical_name, aliases, manifest, dep_names, dep_dirs, only_file);
     }
 }
 
@@ -2146,6 +2206,7 @@ fn visit_crate_dfs(
         dep_names,
         dep_dirs,
         is_root,
+        only_file: Option::None,
     });
     let _ = dir_to_plan.insert(norm_dir.clone(), plan_idx);
     let _ = state.insert(norm_dir, 2u8);
@@ -2189,6 +2250,7 @@ fn load_single_crate(
         dep_names,
         dep_dirs,
         is_root,
+        only_file,
     } = node;
 
     let mut dep_crate_ids: Vec<CrateId> = Vec::with_capacity(dep_dirs.len());
@@ -2215,6 +2277,12 @@ fn load_single_crate(
     let mut arena = AstArena::new();
     let mut files: Vec<LoadedFile> = Vec::new();
     let mut loaded_rel: HashMap<String, bool> = HashMap::new();
+    if let Option::Some(path) = &only_file {
+        let fid = FileId::from_raw(*next_file_id);
+        *next_file_id += 1u32;
+        let name = path_basename(path.as_str());
+        files.push(load_and_parse_one_file(fid, path.as_str(), name.as_str(), &mut arena)?);
+    }
 
     // 1. If the crate specifies an explicit `entry`, load it as `files[0]` and its declared `mod`
     //    children immediately after in declaration order.
@@ -2242,7 +2310,9 @@ fn load_single_crate(
 
     // 2. Recursively discover all remaining `.tl` files in the crate root directory in sorted order.
     let mut discovered: Vec<String> = Vec::new();
-    discover_tl_files_rec(root_dir.as_str(), "", &mut discovered)?;
+    if only_file.is_none() {
+        discover_tl_files_rec(root_dir.as_str(), "", &mut discovered)?;
+    }
     if files.capacity() < files.len() + discovered.len() {
         files.reserve(discovered.len());
     }
@@ -2326,7 +2396,51 @@ pub fn load_workspace(manifest_path: &str) -> Result<LoadedWorkspace, String> wi
         &mut dir_to_plan,
         &mut topo,
     )?;
+    load_planned_crates(topo, root_manifest_copy, t0)
+}
 
+/// The standalone unit `file_path` as a workspace: the root crate is that one file, and it depends
+/// on the `lang` and `std` of `lib_root`.
+pub fn load_standalone_workspace(file_path: &str, lib_root: &str) -> Result<LoadedWorkspace, String>
+    with World + Alloc + div
+{
+    let t0 = now_ns();
+    let unit = path_normalize(file_path);
+    let manifest_path = path_join(path_dirname(unit.as_str()).as_str(), "tl.toml");
+    let manifest = parse_manifest("[package]\nname = \"unit\"\n", manifest_path.as_str())?;
+    let mut state: HashMap<String, u8> = HashMap::new();
+    let mut dir_to_plan: HashMap<String, usize> = HashMap::new();
+    let mut topo: Vec<CratePlanNode> = Vec::new();
+    let mut dep_names: Vec<String> = Vec::with_capacity(2usize);
+    let mut dep_dirs: Vec<String> = Vec::with_capacity(2usize);
+    for li in 0usize..2usize {
+        let name = if li == 0usize { "lang" } else { "std" };
+        let dir = path_normalize(path_join(lib_root, name).as_str());
+        visit_crate_dfs(dir.as_str(), name, Option::None, false, &mut state, &mut dir_to_plan, &mut topo)?;
+        dep_names.push(String::from_str(name));
+        dep_dirs.push(dir);
+    }
+    let mut aliases: Vec<String> = Vec::with_capacity(1usize);
+    aliases.push(String::from_str("unit"));
+    topo.push(CratePlanNode {
+        root_dir: unit.clone(),
+        canonical_name: String::from_str("unit"),
+        aliases,
+        manifest: Option::None,
+        dep_names,
+        dep_dirs,
+        is_root: true,
+        only_file: Option::Some(unit),
+    });
+    load_planned_crates(topo, manifest, t0)
+}
+
+/// Loads the crates of `topo`, which lists dependencies before the crates that use them.
+fn load_planned_crates(
+    mut topo: Vec<CratePlanNode>,
+    root_manifest_copy: Manifest,
+    t0: u64,
+) -> Result<LoadedWorkspace, String> with World + Alloc + div {
     let crate_count = topo.len();
     let mut crates: Vec<LoadedCrate> = Vec::with_capacity(crate_count);
     let mut dir_to_crate: HashMap<String, usize> = HashMap::with_capacity(crate_count * 2usize);
@@ -2440,6 +2554,76 @@ fn join_segs(segs: &Vec<String>, lo: usize, hi: usize) -> String with Alloc {
     out
 }
 
+fn copy_segs(segs: &Vec<String>) -> Vec<String> with Alloc {
+    let mut out: Vec<String> = Vec::with_capacity(segs.len() + 1usize);
+    for i in 0usize..segs.len() {
+        out.push(segs[i].clone());
+    }
+    out
+}
+
+/// Appends every `use` of `items`, inline modules included, to `out`, and the module path each is
+/// written in to `sites`.
+fn collect_uses(
+    src: &str,
+    ast: &AstArena,
+    items: std::alloc::arena::IdRange<Item>,
+    site: &Vec<String>,
+    sites: &mut Vec<Vec<String>>,
+    out: &mut Vec<FlatUseEntry>,
+    depth: u32,
+) with Alloc + div
+    decreases depth
+{
+    if depth == 0u32 {
+        return;
+    }
+    let empty_base: Vec<String> = Vec::new();
+    for ii in 0u32..items.len() {
+        let Option::Some(it) = ast.items.get(items.at(ii)) else { continue; };
+        match &it.kind {
+            ItemKind::Use(ut) => {
+                flatten_use_tree_rec(src, ut, &empty_base, out);
+                while sites.len() < out.len()
+                    decreases out.len() - sites.len()
+                {
+                    sites.push(copy_segs(site));
+                }
+            }
+            ItemKind::Mod(m) => {
+                if let Option::Some(ib) = &m.inline_body {
+                    let mut inner = copy_segs(site);
+                    inner.push(decl_ident_string(src, m.name));
+                    collect_uses(src, ast, ib.items, &inner, sites, out, depth - 1u32);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The key of a name bound in a module.
+fn use_key(module: &Vec<String>, name: &str) -> String with Alloc {
+    let mut key = join_segs(module, 0usize, module.len());
+    key.push('|');
+    key.push_str(name);
+    key
+}
+
+/// Whether `segs[start..]` under `base` names something its module imports, even privately, so a
+/// module inside it may import it again. `own` is the key of the importing `use` itself.
+fn imports_it(bound: &HashMap<String, bool>, own: &str, base: &Vec<String>, segs: &Vec<String>, start: usize) -> bool with Alloc {
+    if segs.len() <= start {
+        return false;
+    }
+    let mut module = copy_segs(base);
+    for i in start..(segs.len() - 1usize) {
+        module.push(segs[i].clone());
+    }
+    let key = use_key(&module, segs[segs.len() - 1usize].as_str());
+    (key.as_str() != own && bound.contains_key(&key)) || bound.contains_key(&use_key(&module, "*"))
+}
+
 /// Resolves relative path `segs[start..]` inside `crate_idx` (optionally prefixed by `base_mod`),
 /// returning `true` if it resolves to an exported item, module, enum variant/member, or pub-glob module.
 fn resolve_in_crate(
@@ -2515,6 +2699,11 @@ fn resolve_in_crate(
             }
         }
         Option::None => {}
+    }
+
+    // A module's missing item is not an item of whatever shares the module's name.
+    if ce.mod_by_path.contains_key(&mod_str) || ce.submod_names.contains_key(&mod_str) {
+        return false;
     }
 
     // 6. Enum variant or associated item `use dep::m::Type::Variant;`.
@@ -2687,156 +2876,95 @@ pub fn validate_workspace_cross_refs(ws: &LoadedWorkspace) -> WorkspaceCheckSumm
         Option::None => {}
     }
 
-    // 4. Validate `use dep::...` / `use crate::...` imports across all loaded crates and modules.
+    // 4. Validate `use dep::...` / `use crate::...` imports across all loaded crates and modules,
+    //    inline modules included.
     let empty_base: Vec<String> = Vec::new();
     for cidx in 0usize..ws.crates.len() {
         let krate = &ws.crates[cidx];
+        let mut sites: Vec<Vec<String>> = Vec::new();
+        let mut uses: Vec<FlatUseEntry> = Vec::new();
+        let mut files: Vec<usize> = Vec::new();
         for fi in 0usize..krate.files.len() {
             let lf = &krate.files[fi];
-            let mut parent_mod: Vec<String> = Vec::new();
-            if lf.mod_path.len() > 1usize {
-                for p in 0usize..(lf.mod_path.len() - 1usize) {
-                    parent_mod.push(lf.mod_path[p].clone());
-                }
+            collect_uses(lf.source.as_str(), &krate.arena, lf.ast.items, &lf.mod_path, &mut sites, &mut uses, 32u32);
+            while files.len() < uses.len()
+                decreases uses.len() - files.len()
+            {
+                files.push(fi);
             }
-            for ii in 0u32..lf.ast.items.len() {
-                let iid = lf.ast.items.at(ii);
-                let Option::Some(it) = krate.arena.items.get(iid) else {
-                    continue;
-                };
-                let ItemKind::Use(ut) = &it.kind else {
-                    continue;
-                };
-                let mut flat: Vec<FlatUseEntry> = Vec::new();
-                flatten_use_tree_rec(lf.source.as_str(), ut, &empty_base, &mut flat);
-                for ui in 0usize..flat.len() {
-                    let entry = &flat[ui];
-                    if entry.segs.len() == 0usize {
-                        continue;
+        }
+        // What each module imports, which the modules inside it may import again.
+        let mut bound: HashMap<String, bool> = HashMap::new();
+        for ui in 0usize..uses.len() {
+            if !uses[ui].is_underscore {
+                let name = if uses[ui].is_glob { "*" } else { uses[ui].bound_name.as_str() };
+                let _ = bound.insert(use_key(&sites[ui], name), true);
+            }
+        }
+        for ui in 0usize..uses.len() {
+            let entry = &uses[ui];
+            if entry.segs.len() == 0usize {
+                continue;
+            }
+            let lf = &krate.files[files[ui]];
+            let site = &sites[ui];
+            let inline = site.len() > lf.mod_path.len();
+            let mut parent_mod: Vec<String> = Vec::new();
+            for p in 1usize..site.len() {
+                parent_mod.push(site[p - 1usize].clone());
+            }
+            let own = use_key(site, entry.bound_name.as_str());
+            use_imports_checked += 1usize;
+            let head = entry.segs[0usize].as_str();
+            let mut what = "unresolved import in ";
+            let ok = if head == "crate" {
+                resolve_in_crate(&ws.exports, cidx, &empty_base, &entry.segs, 1usize, entry.is_glob)
+                    || imports_it(&bound, own.as_str(), &empty_base, &entry.segs, 1usize)
+                    || (parent_mod.len() > 0usize
+                        && (resolve_in_crate(&ws.exports, cidx, &parent_mod, &entry.segs, 1usize, entry.is_glob)
+                            || imports_it(&bound, own.as_str(), &parent_mod, &entry.segs, 1usize)))
+            } else if head == "self" {
+                resolve_in_crate(&ws.exports, cidx, site, &entry.segs, 1usize, entry.is_glob)
+                    || imports_it(&bound, own.as_str(), site, &entry.segs, 1usize)
+            } else if head == "super" {
+                resolve_in_crate(&ws.exports, cidx, &parent_mod, &entry.segs, 1usize, entry.is_glob)
+                    || imports_it(&bound, own.as_str(), &parent_mod, &entry.segs, 1usize)
+            } else {
+                let ckey = String::from_str(head);
+                match ws.exports.crate_by_name.get(&ckey) {
+                    Option::Some(target_cidx_ref) => {
+                        what = "unresolved cross-crate import in ";
+                        resolve_in_crate(&ws.exports, *target_cidx_ref, &empty_base, &entry.segs, 1usize, entry.is_glob)
                     }
-                    use_imports_checked += 1usize;
-                    let head = entry.segs[0usize].as_str();
-                    if head == "crate" {
-                        let ok_root = resolve_in_crate(
-                            &ws.exports,
-                            cidx,
-                            &empty_base,
-                            &entry.segs,
-                            1usize,
-                            entry.is_glob,
-                        );
-                        let ok_sub = if ok_root {
-                            true
-                        } else if parent_mod.len() > 0usize {
-                            resolve_in_crate(
-                                &ws.exports,
-                                cidx,
-                                &parent_mod,
-                                &entry.segs,
-                                1usize,
-                                entry.is_glob,
-                            )
-                        } else {
-                            false
-                        };
-                        if ok_sub {
-                            use_imports_resolved += 1usize;
-                        } else {
-                            use_imports_unresolved += 1usize;
-                            if diagnostics.len() < 64usize {
-                                let mut msg = String::from_str("unresolved import in ");
-                                msg.push_str(lf.path.as_str());
-                                msg.push_str(": ");
-                                let pstr = join_segs(&entry.segs, 0usize, entry.segs.len());
-                                msg.push_str(pstr.as_str());
-                                diagnostics.push(msg);
-                            }
+                    Option::None => {
+                        // A sibling `mod foo;` (`use foo::Bar;`), or, in an inline module, a path
+                        // from that module or through one of its imports.
+                        what = "unknown crate in import at ";
+                        let local = resolve_in_crate(&ws.exports, cidx, &empty_base, &entry.segs, 0usize, entry.is_glob)
+                            || (inline
+                                && (resolve_in_crate(&ws.exports, cidx, site, &entry.segs, 0usize, entry.is_glob)
+                                    || (head != entry.bound_name.as_str() && bound.contains_key(&use_key(site, head)))));
+                        if !local && !krate.is_root {
+                            // Non-root dependency crate without its own `tl.toml` referencing
+                            // a transitive crate not listed in the root manifest.
+                            use_imports_unloaded_dep += 1usize;
+                            continue;
                         }
-                    } else if head == "self" {
-                        let ok = resolve_in_crate(
-                            &ws.exports,
-                            cidx,
-                            &lf.mod_path,
-                            &entry.segs,
-                            1usize,
-                            entry.is_glob,
-                        );
-                        if ok {
-                            use_imports_resolved += 1usize;
-                        } else {
-                            use_imports_unresolved += 1usize;
-                        }
-                    } else if head == "super" {
-                        let ok = resolve_in_crate(
-                            &ws.exports,
-                            cidx,
-                            &parent_mod,
-                            &entry.segs,
-                            1usize,
-                            entry.is_glob,
-                        );
-                        if ok {
-                            use_imports_resolved += 1usize;
-                        } else {
-                            use_imports_unresolved += 1usize;
-                        }
-                    } else {
-                        let ckey = String::from_str(head);
-                        match ws.exports.crate_by_name.get(&ckey) {
-                            Option::Some(target_cidx_ref) => {
-                                let ok = resolve_in_crate(
-                                    &ws.exports,
-                                    *target_cidx_ref,
-                                    &empty_base,
-                                    &entry.segs,
-                                    1usize,
-                                    entry.is_glob,
-                                );
-                                if ok {
-                                    use_imports_resolved += 1usize;
-                                } else {
-                                    use_imports_unresolved += 1usize;
-                                    if diagnostics.len() < 64usize {
-                                        let mut msg = String::from_str("unresolved cross-crate import in ");
-                                        msg.push_str(lf.path.as_str());
-                                        msg.push_str(": ");
-                                        let pstr = join_segs(&entry.segs, 0usize, entry.segs.len());
-                                        msg.push_str(pstr.as_str());
-                                        diagnostics.push(msg);
-                                    }
-                                }
-                            }
-                            Option::None => {
-                                // Check if `head` is a local submodule declared in the current crate
-                                // (e.g. `use foo::Bar;` referring to sibling `mod foo;`).
-                                let ok_local = resolve_in_crate(
-                                    &ws.exports,
-                                    cidx,
-                                    &empty_base,
-                                    &entry.segs,
-                                    0usize,
-                                    entry.is_glob,
-                                );
-                                if ok_local {
-                                    use_imports_resolved += 1usize;
-                                } else if krate.is_root {
-                                    use_imports_unresolved += 1usize;
-                                    if diagnostics.len() < 64usize {
-                                        let mut msg = String::from_str("unknown crate in import at ");
-                                        msg.push_str(lf.path.as_str());
-                                        msg.push_str(": ");
-                                        let pstr = join_segs(&entry.segs, 0usize, entry.segs.len());
-                                        msg.push_str(pstr.as_str());
-                                        diagnostics.push(msg);
-                                    }
-                                } else {
-                                    // Non-root dependency crate without its own `tl.toml` referencing
-                                    // a transitive crate not listed in the root manifest.
-                                    use_imports_unloaded_dep += 1usize;
-                                }
-                            }
-                        }
+                        local
                     }
+                }
+            };
+            if ok {
+                use_imports_resolved += 1usize;
+            } else {
+                use_imports_unresolved += 1usize;
+                if diagnostics.len() < 64usize {
+                    let mut msg = String::from_str(what);
+                    msg.push_str(lf.path.as_str());
+                    msg.push_str(": ");
+                    let pstr = join_segs(&entry.segs, 0usize, entry.segs.len());
+                    msg.push_str(pstr.as_str());
+                    diagnostics.push(msg);
                 }
             }
         }
@@ -2863,4 +2991,96 @@ pub fn validate_workspace_cross_refs(ws: &LoadedWorkspace) -> WorkspaceCheckSumm
         use_imports_unloaded_dep,
         diagnostics,
     }
+}
+
+// ---- Library Imports Of A Standalone Unit -----------------------------------------------------------
+
+/// Appends to `out` the `use` paths of `items` into `lang` or `std`.
+fn collect_library_uses(
+    src: &str,
+    ast: &AstArena,
+    items: std::alloc::arena::IdRange<Item>,
+    out: &mut Vec<FlatUseEntry>,
+    depth: u32,
+) with Alloc + div
+    decreases depth
+{
+    if depth == 0u32 {
+        return;
+    }
+    let empty_base: Vec<String> = Vec::new();
+    for ii in 0u32..items.len() {
+        let Option::Some(it) = ast.items.get(items.at(ii)) else { continue; };
+        match &it.kind {
+            ItemKind::Use(ut) => {
+                let mut flat: Vec<FlatUseEntry> = Vec::new();
+                flatten_use_tree_rec(src, ut, &empty_base, &mut flat);
+                while let Option::Some(entry) = flat.pop() {
+                    if entry.segs.len() > 0usize && (entry.segs[0usize].as_str() == "lang" || entry.segs[0usize].as_str() == "std") {
+                        out.push(entry);
+                    }
+                }
+            }
+            ItemKind::Mod(m) => {
+                if let Option::Some(ib) = &m.inline_body {
+                    collect_library_uses(src, ast, ib.items, out, depth - 1u32);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The `use` paths of a standalone unit into the `lang` and `std` of `root_dir` that name nothing
+/// there.  A workspace checks these in `validate_workspace_cross_refs`; a standalone unit is
+/// checked without the libraries, so their imports are looked up here.
+pub fn unresolved_library_imports(
+    root_dir: Option<&str>,
+    src: &str,
+    ast: &AstArena,
+    file: &AstFile,
+) -> Result<Vec<String>, String> with World + Alloc + div {
+    let mut uses: Vec<FlatUseEntry> = Vec::new();
+    collect_library_uses(src, ast, file.items, &mut uses, 32u32);
+    let mut missing: Vec<String> = Vec::new();
+    if uses.len() == 0usize {
+        return Result::Ok(missing);
+    }
+    let Option::Some(root) = root_dir else {
+        return Result::Err(String::from_str("cannot find the library sources to check the imports"));
+    };
+    let mut exports = ExternCrateIndex::new();
+    let mut crates: Vec<LoadedCrate> = Vec::with_capacity(2usize);
+    let dir_to_crate: HashMap<String, usize> = HashMap::new();
+    let mut next_file_id: u32 = 1u32;
+    for li in 0usize..2usize {
+        let name = if li == 0usize { "lang" } else { "std" };
+        let node = CratePlanNode {
+            root_dir: path_join(root, name),
+            canonical_name: String::from_str(name),
+            aliases: Vec::new(),
+            manifest: Option::None,
+            dep_names: Vec::new(),
+            dep_dirs: Vec::new(),
+            is_root: false,
+            only_file: Option::None,
+        };
+        let cid = if li == 0usize { CrateId::LANG } else { CrateId(3u32) };
+        let krate = load_single_crate(cid, node, crates.as_slice(), &dir_to_crate, &mut next_file_id)?;
+        index_loaded_crate(&mut exports, &krate);
+        crates.push(krate);
+    }
+    let empty_base: Vec<String> = Vec::new();
+    for ui in 0usize..uses.len() {
+        let entry = &uses[ui];
+        let hkey = String::from_str(entry.segs[0usize].as_str());
+        let ok = match exports.crate_by_name.get(&hkey) {
+            Option::Some(cidx) => resolve_in_crate(&exports, *cidx, &empty_base, &entry.segs, 1usize, entry.is_glob),
+            Option::None => false,
+        };
+        if !ok {
+            missing.push(join_segs(&entry.segs, 0usize, entry.segs.len()));
+        }
+    }
+    Result::Ok(missing)
 }

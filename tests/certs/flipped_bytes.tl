@@ -35,7 +35,7 @@ use pcb::blk::syntax::{
 use pcb::corelang::ext::EmptyExts;
 use pcb::dialect::FunId as GhostFunId;
 use pcb::layout::isa::{
-    Image as GhostImage, LayoutWitness as GhostLayoutWitness, ObjArch as GhostObjArch,
+    ByteMap as GhostByteMap, Image as GhostImage, LayoutWitness as GhostLayoutWitness, ObjArch as GhostObjArch,
     ObjOs as GhostObjOs, SegPerm as GhostSegPerm, Segment as GhostSegment,
 };
 use pcb::layout::layout::layout_check;
@@ -68,9 +68,9 @@ pub fn build_clean_phys_fun() -> (fp: FunArena<A64PhysD<DefaultOracle, EmptyExts
     let spec = A64FunSpecX::new(0u32, 0u32, Vec::new(), 0u32, false);
     let mut fp = FunArena::<A64PhysD<DefaultOracle, EmptyExts>>::new(0u32, 0u32, spec);
     let mut body: Vec<(Inst<A64PhysD<DefaultOracle, EmptyExts>>, Vec<MirRegTyX>)> = Vec::new();
-    let nop_inst = Inst::Op(A64PhysOpX::Sel(A64SelOpX::Mir(MirOpX::BNot)), Vec::new());
+    let nop_inst: Inst<A64PhysD<DefaultOracle, EmptyExts>> = Inst::Op(A64PhysOpX::Sel(A64SelOpX::Mir(MirOpX::BNot)), Vec::new());
     body.push((nop_inst, Vec::new()));
-    let blk0 = Block::new(Vec::new(), body, Term::Return(Vec::new()));
+    let blk0: Block<A64PhysD<DefaultOracle, EmptyExts>> = Block::new(Vec::new(), body, Term::Return(Vec::new()));
     let _ = fp.insert_block(0u32, blk0);
     fp
 }
@@ -145,10 +145,10 @@ pub fn run_flipped_bytes_probe() -> (exit_code: u8) with World + Alloc {
 
 /// Ghost tampered `Image` placing the 1-bit-flipped `nop` word (`0xd503_201e`) at `RX` offset `0`.
 pub open(pub) ghost fn ghost_flipped_image() -> GhostImage {
-    let bytes = GhostRadix::of_seq(Seq::from([
+    let bytes = GhostByteMap::Bytes(GhostRadix::of_seq(Seq::from([
         0x1eu8, 0x20u8, 0x03u8, 0xd5u8,
         0xc0u8, 0x03u8, 0x5fu8, 0xd6u8,
-    ]));
+    ])));
     let text_seg = GhostSegment {
         name: GhostName(1u64),
         vaddr: 0x40_1000,
